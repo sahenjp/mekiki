@@ -1,0 +1,69 @@
+---
+name: mekiki
+description: "JP/EN: Use when choosing OSS libraries or tools, comparing GitHub repositories, or verifying packages against slopsquatting before installation. OSSライブラリ・ツールの選定、GitHubリポジトリ比較、インストール前のスロップスクワッティング検証に使う。Do not use for simple API syntax lookup of an already-chosen library (use docs or Context7), or for writing code directly."
+---
+
+# Mekiki
+
+`mekiki` (目利き, sharp eye) is a read-only research and supply-chain gate for selecting open-source software. It produces evidence-backed candidates and never installs a package or executes repository code.
+
+## Workflow
+
+### Stage 0: Requirement Lock
+
+Before searching, record the language and runtime, deployment target, allowed licenses, priority profile (`production-safe`, `fast-modern`, or `minimal-deps`), required features, and unacceptable constraints. Treat missing requirements as unknown rather than guessing.
+
+### Stage 1: Clean-Room Multi-Angle Discovery
+
+Remove internal project names, secrets, customer names, URLs, and filesystem paths. Convert the requirement into abstract technical terms. Run `oss_discover` with two or three orthogonal angles, such as capability, ecosystem, and operational constraint. Keep the raw evidence and query angle attached to each result. Do not summarize away uncertainty.
+
+### Stage 2: Batch Compare and Non-Clone Inspect
+
+Run `oss_compare` on the top three to five candidates. Compare maintenance, dependencies, security signals, registry identity, license, and documented trade-offs. When a finalist is a legacy, archived, or bloated library, run `oss_alternatives` to find maintained replacements in the same ecosystem. Run `oss_inspect` on the top one or two finalists. Check the latest release or changelog for deprecations, inspect manifests, and review keyword-filtered issues and pull requests for blockers. Inspection never clones or builds a repository.
+
+### Stage 3: Mandatory Anti-Slopsquatting Verification
+
+Run `oss_verify` for every repository or package that will be recommended. Require `PASS` for a production recommendation. Explain every `WARN`, and reject `FAIL`. Never invent download counts, dates, licenses, or CVE status. Never automatically run `npm install`, `cargo add`, or `pip install`.
+
+## Direct MCP usage
+
+Call the five focused tools directly when the harness exposes MCP:
+
+- `oss_discover` for parallel discovery.
+- `oss_compare` for batched repository and package comparison.
+- `oss_inspect` for deep, non-clone inspection of one repository.
+- `oss_verify` for the final anti-slopsquatting and fact-verification gate. It checks deprecated or yanked package status alongside slopsquatting, OSV advisories, OpenSSF Scorecard, license, and install-hook signals.
+- `oss_alternatives` for maintained replacements of legacy, archived, or bloated libraries.
+
+For a shareable deliverable, `mekiki report` or `mekiki compare --html report.html` writes a self-contained HTML comparison report.
+
+The tools use the `standard`, `strict`, `self-hosted`, or `offline` privacy profile as appropriate. Pass only cleaned, abstract queries.
+
+For GitHub access, set `GITHUB_TOKEN` or `GH_TOKEN`, or authenticate with `gh auth login`. Without a token, the fallback uses the unauthenticated REST limit of 60 requests per hour. GraphQL is unavailable in that mode, so results contain reduced metadata and are more likely to hit rate limits.
+
+The daemon token defaults to `~/.config/mekiki/daemon.token` on Linux and other Unix systems, and `~/Library/Application Support/mekiki/daemon.token` on macOS. Set `MEKIKI_TOKEN_FILE` to use another location.
+
+## CLI bridge fallback
+
+For a harness without MCP, use the standard-library bridge from this skill directory:
+
+```sh
+python3 "<skill_dir>/scripts/mekiki_bridge.py" discover --query "structured logging Rust" --json
+python3 "<skill_dir>/scripts/mekiki_bridge.py" compare --repo owner/repo --repo owner/other --json
+python3 "<skill_dir>/scripts/mekiki_bridge.py" inspect --repo owner/repo --json
+python3 "<skill_dir>/scripts/mekiki_bridge.py" verify --repo owner/repo --json
+python3 "<skill_dir>/scripts/mekiki_bridge.py" alternatives --target owner/repo --language Rust --json
+python3 "<skill_dir>/scripts/mekiki_bridge.py" compare --repo owner/repo --repo owner/other --html report.html
+```
+
+The bridge supports `alternatives` and `compare --html` in the CLI fallback. It first tries the localhost daemon and falls back to the `mekiki` binary. Treat transport errors as unverified evidence.
+
+## Output template
+
+- **Primary Pick**: repository/package, fit, and verification result.
+- **Runner-up / Lightweight Alternative**: the best trade-off for a different priority.
+- **Rejected Candidates and Reasons**: concrete evidence, including failed gates.
+- **Verified Security / Supply-Chain Summary**: package identity, license, OSV, Scorecard, hooks, and archive status.
+- **Unverified Caveats**: checks not run, such as a local runtime benchmark.
+
+See [rubric.md](references/rubric.md) for scoring and [queries.md](references/queries.md) for clean-room query expansion.

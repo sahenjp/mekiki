@@ -1,0 +1,792 @@
+use clap::Parser;
+use mekiki::cache::Cache;
+use mekiki::cli::{Cli, Command};
+use mekiki::clients::{RepoDetails, RepoSummary, depsdev::DepsDevSignal, registries::RegistryInfo};
+use mekiki::config::{Policy, PrivacyProfile, RuntimeConfig};
+use mekiki::engine::{CompareItem, DiscoverParams, Engine, VerifyParams, compare_markdown};
+use mekiki::mcp::http::{DaemonState, build_router};
+use mekiki::mcp::{handle_jsonrpc_line, handle_request};
+use mekiki::scoring::{ScoreBreakdown, ScoredCandidate};
+use mekiki::verify::VerifyStatus;
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+fn offline_engine() -> Engine {
+    let cfg = RuntimeConfig {
+        privacy: PrivacyProfile::Offline,
+        policy: Policy::default().unwrap(),
+        search_url: None,
+        cache_path: PathBuf::from(":memory:"),
+        allow_unauth_github: true,
+    };
+    Engine::with_cache(cfg, Arc::new(Cache::open_in_memory().unwrap()))
+}
+
+#[tokio::test]
+async fn mcp_initialize_notification_and_tools_list() {
+    let engine = offline_engine();
+
+    let init = handle_request(
+        &engine,
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(init["result"]["protocolVersion"], "2024-11-05");
+    assert_eq!(init["result"]["serverInfo"]["name"], "mekiki");
+
+    let notif = handle_request(
+        &engine,
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+    )
+    .await;
+    assert!(notif.is_none());
+
+    let list = handle_request(
+        &engine,
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+    )
+    .await
+    .unwrap();
+    let tools = list["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 5);
+    let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+    for expected in [
+        "oss_discover",
+        "oss_compare",
+        "oss_inspect",
+        "oss_verify",
+        "oss_alternatives",
+    ] {
+        assert!(names.contains(&expected), "missing tool {expected}");
+    }
+    for t in tools {
+        assert_eq!(t["inputSchema"]["type"], "object");
+    }
+}
+
+/// Join two fragments at runtime so no source line contains a contiguous
+/// provider secret prefix plus token body. These are synthetic test values.
+fn synthetic(a: &str, b: &str) -> String {
+    format!("{a}{b}")
+}
+
+#[tokio::test]
+async fn mcp_discover_secret_is_error_and_never_echoed() {
+    let engine = offline_engine();
+    let secret = synthetic("gh", "p_abcdefghijklmnopqrstuvwxyz1234567890");
+    let resp = handle_request(
+        &engine,
+        json!({
+            "jsonrpc":"2.0","id":7,
+            "method":"tools/call",
+            "params":{"name":"oss_discover","arguments":{"query":secret}}
+        }),
+    )
+    .await
+    .unwrap();
+    let result = &resp["result"];
+    assert_eq!(result["isError"], true);
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert!(
+        !text.contains(secret.as_str()),
+        "secret leaked in error: {text}"
+    );
+    assert!(!text.contains("ghp_"), "token prefix leaked: {text}");
+}
+
+#[tokio::test]
+async fn mcp_privacy_override_cannot_relax() {
+    let engine = offline_engine();
+
+    // Offline (3) -> Standard (0) is a relaxation and must be rejected.
+    let resp = handle_request(
+        &engine,
+        json!({
+            "jsonrpc":"2.0","id":11,
+            "method":"tools/call",
+            "params":{"name":"oss_discover","arguments":{"query":"rust csv parser","privacy":"standard"}}
+        }),
+    )
+    .await
+    .unwrap();
+    let result = &resp["result"];
+    assert_eq!(result["isError"], true);
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("cannot relax configured privacy profile"),
+        "{text}"
+    );
+
+    // Strict (2) and SelfHosted (1) are also relaxations from Offline.
+    for p in ["strict", "self-hosted"] {
+        let resp = handle_request(
+            &engine,
+            json!({
+                "jsonrpc":"2.0","id":12,
+                "method":"tools/call",
+                "params":{"name":"oss_discover","arguments":{"query":"rust csv parser","privacy":p}}
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp["result"]["isError"], true, "privacy {p}");
+    }
+
+    // Equal-or-stricter overrides are allowed: Offline -> Offline runs normally.
+    let resp = handle_request(
+        &engine,
+        json!({
+            "jsonrpc":"2.0","id":13,
+            "method":"tools/call",
+            "params":{"name":"oss_discover","arguments":{"query":"rust csv parser","privacy":"offline"}}
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp["result"]["isError"], false);
+}
+
+#[tokio::test]
+async fn mcp_unknown_method_returns_jsonrpc_error() {
+    let engine = offline_engine();
+    let resp = handle_request(
+        &engine,
+        json!({"jsonrpc":"2.0","id":9,"method":"bogus/method"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp["error"]["code"], -32601);
+}
+
+#[tokio::test]
+async fn engine_verify_offline_accepts_rubygems_and_go() {
+    let engine = offline_engine();
+    for (eco, label) in [
+        ("rubygems", "rubygems"),
+        ("ruby", "rubygems"),
+        ("gem", "rubygems"),
+        ("go", "go"),
+        ("golang", "go"),
+    ] {
+        let report = engine
+            .verify(VerifyParams {
+                target: "rake".to_owned(),
+                ecosystem: Some(eco.to_owned()),
+                repo: None,
+            })
+            .await
+            .unwrap_or_else(|e| panic!("ecosystem {eco} rejected: {e}"));
+        assert_eq!(report.ecosystem, label, "ecosystem {eco}");
+    }
+}
+
+#[tokio::test]
+async fn engine_verify_package_auto_resolves_registry_github_repo_from_cache() {
+    let cache = Arc::new(Cache::open_in_memory().unwrap());
+    let registry = RegistryInfo {
+        ecosystem: "npm".into(),
+        package: "zod".into(),
+        exists: true,
+        latest_version: Some("3.22.4".into()),
+        created_at: Some("2020-01-01T00:00:00Z".into()),
+        downloads_recent: Some(20_000_000),
+        repo_url: Some("https://github.com/colinhacks/zod".into()),
+        license: Some("MIT".into()),
+        fetch_attempted: true,
+        ..Default::default()
+    };
+    let details = RepoDetails {
+        summary: RepoSummary {
+            slug: "colinhacks/zod".into(),
+            name: "zod".into(),
+            url: "https://github.com/colinhacks/zod".into(),
+            license_spdx: Some("MIT".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let deps = DepsDevSignal {
+        package: "zod".into(),
+        ecosystem: "npm".into(),
+        transitive_deps: Some(0),
+        osc_score: Some(7.5),
+        osc_checks: vec![],
+        vuln_count: 0,
+        advisory_ids: vec![],
+    };
+    cache
+        .put(
+            "registry:npm:zod",
+            "registry",
+            &serde_json::to_string(&registry).unwrap(),
+            None,
+            3600,
+        )
+        .unwrap();
+    cache
+        .put(
+            "repo:colinhacks/zod",
+            "repo",
+            &serde_json::to_string(&details).unwrap(),
+            None,
+            3600,
+        )
+        .unwrap();
+    cache
+        .put(
+            "depsdev:npm:zod:colinhacks/zod",
+            "depsdev",
+            &serde_json::to_string(&Some(deps)).unwrap(),
+            None,
+            3600,
+        )
+        .unwrap();
+
+    let engine = Engine::with_cache(
+        RuntimeConfig {
+            privacy: PrivacyProfile::Standard,
+            policy: Policy::default().unwrap(),
+            search_url: None,
+            cache_path: PathBuf::from(":memory:"),
+            allow_unauth_github: true,
+        },
+        cache,
+    );
+    let report = engine
+        .verify(VerifyParams {
+            target: "zod".to_owned(),
+            ecosystem: Some("npm".to_owned()),
+            repo: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.resolved_repo.as_deref(), Some("colinhacks/zod"));
+    assert_eq!(report.status, VerifyStatus::Pass, "{report:?}");
+}
+
+#[tokio::test]
+async fn mcp_verify_rubygems_and_go_accepted_offline() {
+    let engine = offline_engine();
+    for (eco, label) in [("rubygems", "rubygems"), ("go", "go")] {
+        let resp = handle_request(
+            &engine,
+            json!({
+                "jsonrpc":"2.0","id":31,
+                "method":"tools/call",
+                "params":{"name":"oss_verify","arguments":{"target":"rake","ecosystem":eco}}
+            }),
+        )
+        .await
+        .unwrap();
+        let result = &resp["result"];
+        assert_eq!(result["isError"], false, "ecosystem {eco}: {result}");
+        assert_eq!(result["structuredContent"]["ecosystem"], label);
+    }
+}
+
+#[tokio::test]
+async fn engine_offline_discover_doctor_and_cache() {
+    let engine = offline_engine();
+
+    let result = engine
+        .discover(DiscoverParams {
+            query: "rust csv parser".to_owned(),
+            language: None,
+            profile: None,
+            limit: Some(5),
+        })
+        .await
+        .unwrap();
+    assert!(result.candidates.is_empty());
+    assert_eq!(result.privacy, PrivacyProfile::Offline);
+
+    let doctor = engine.doctor().await;
+    assert_eq!(doctor.privacy, PrivacyProfile::Offline);
+    assert!(!doctor.search_url_configured);
+    assert!(doctor.search_url_ready.is_none());
+    assert!(doctor.cache_stats.entries >= 0);
+
+    engine.cache().put("k", "ns", "{}", None, 60).unwrap();
+    let stats = engine.cache().stats().unwrap();
+    assert_eq!(stats.entries, 1);
+    assert_eq!(stats.fresh_entries, 1);
+    engine.cache().clear().unwrap();
+    assert_eq!(engine.cache().stats().unwrap().entries, 0);
+}
+
+fn markdown_compare_item(slug: &str, stars: u64, score: f64) -> CompareItem {
+    let summary = RepoSummary {
+        slug: slug.into(),
+        name: slug.rsplit('/').next().unwrap_or(slug).into(),
+        stars,
+        ..Default::default()
+    };
+    CompareItem {
+        detail: RepoDetails {
+            summary: summary.clone(),
+            ..Default::default()
+        },
+        ecosystem: Some("crates".into()),
+        package: summary.name.clone(),
+        deps: None,
+        registry: None,
+        scored: ScoredCandidate {
+            summary,
+            total_score: score,
+            breakdown: ScoreBreakdown::default(),
+            risk_flags: vec![],
+        },
+    }
+}
+
+#[test]
+fn compare_markdown_sorts_and_renders_rich_evidence() {
+    let mut low = markdown_compare_item("low/tool", 42, 20.0);
+    low.registry = Some(RegistryInfo {
+        ecosystem: "crates".into(),
+        package: "tool".into(),
+        exists: true,
+        downloads_recent: Some(45_300),
+        ..Default::default()
+    });
+
+    let mut high = markdown_compare_item("high/tool", 25_000, 88.4);
+    high.detail.summary.license_spdx = Some("MIT".into());
+    high.scored.summary.license_spdx = Some("MIT".into());
+    high.registry = Some(RegistryInfo {
+        ecosystem: "crates".into(),
+        package: "tool".into(),
+        exists: true,
+        latest_version: Some("1.2.0".into()),
+        downloads_total: Some(1_200_000),
+        license: Some("MIT".into()),
+        ..Default::default()
+    });
+    high.deps = Some(DepsDevSignal {
+        package: "tool".into(),
+        ecosystem: "crates".into(),
+        transitive_deps: Some(7),
+        osc_score: Some(6.9),
+        osc_checks: vec![],
+        vuln_count: 0,
+        advisory_ids: vec![],
+    });
+
+    let items = vec![low, high];
+    let md = compare_markdown("production-safe", PrivacyProfile::Standard, &items);
+    assert!(
+        md.contains(
+            "| # | Repository | Score | Stars | License | Latest | Downloads | Deps | CVEs | Scorecard | Risk flags |"
+        ),
+        "{md}"
+    );
+    let high_first = md.find("| 1 | high/tool").unwrap_or(usize::MAX);
+    let low_second = md.find("| 2 | low/tool").unwrap_or(usize::MAX);
+    assert!(high_first < low_second, "{md}");
+    let high_row = md.lines().find(|l| l.contains("high/tool")).unwrap();
+    assert!(
+        high_row.contains("88.4 | 25000 | MIT | 1.2.0 | 1.2M | 7 | 0 | 6.9 | -"),
+        "{high_row}"
+    );
+    let low_row = md.lines().find(|l| l.contains("low/tool")).unwrap();
+    assert!(low_row.contains("45.3k"), "{low_row}");
+}
+
+async fn spawn_daemon(engine: Engine, token: &str) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let state = Arc::new(DaemonState::new(engine, token.to_owned(), port));
+    let router = build_router(state);
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    (format!("http://127.0.0.1:{port}"), handle)
+}
+
+#[tokio::test]
+async fn http_daemon_host_origin_auth_and_mcp() {
+    let engine = offline_engine();
+    let (base, _server) = spawn_daemon(engine, "test-token-0123456789abcdef0123456789abcdef").await;
+    let client = reqwest::Client::new();
+
+    // Anti-DNS-rebinding: foreign Host header rejected.
+    let res = client
+        .get(format!("{base}/healthz"))
+        .header("host", "evil.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 403);
+
+    // Anti-CSRF: any Origin header rejected.
+    let res = client
+        .get(format!("{base}/healthz"))
+        .header("origin", "https://evil.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 403);
+
+    // Valid Host on healthz.
+    let res = client.get(format!("{base}/healthz")).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["api_version"], 1);
+    assert_eq!(body["status"], "ok");
+
+    // /mcp requires Bearer auth.
+    let mcp_body = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}});
+    let res = client
+        .post(format!("{base}/mcp"))
+        .json(&mcp_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 401);
+
+    let res = client
+        .post(format!("{base}/mcp"))
+        .header("authorization", "Bearer wrong-token")
+        .json(&mcp_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 401);
+
+    // Authenticated initialize + tools/list.
+    let res = client
+        .post(format!("{base}/mcp"))
+        .header(
+            "authorization",
+            "Bearer test-token-0123456789abcdef0123456789abcdef",
+        )
+        .json(&mcp_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["result"]["serverInfo"]["name"], "mekiki");
+
+    let tools_body = json!({"jsonrpc":"2.0","id":2,"method":"tools/list"});
+    let res = client
+        .post(format!("{base}/mcp"))
+        .header(
+            "authorization",
+            "Bearer test-token-0123456789abcdef0123456789abcdef",
+        )
+        .json(&tools_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["result"]["tools"].as_array().unwrap().len(), 5);
+
+    // Non-POST on /mcp is rejected.
+    let res = client.get(format!("{base}/mcp")).send().await.unwrap();
+    assert_eq!(res.status(), 405);
+}
+
+#[tokio::test]
+async fn http_batch_and_notification_accepted() {
+    let engine = offline_engine();
+    let (base, _server) = spawn_daemon(engine, "tok").await;
+    let client = reqwest::Client::new();
+    let auth = "Bearer tok";
+
+    // Batch of two requests.
+    let batch = json!([
+        {"jsonrpc":"2.0","id":1,"method":"ping"},
+        {"jsonrpc":"2.0","id":2,"method":"ping"}
+    ]);
+    let res = client
+        .post(format!("{base}/mcp"))
+        .header("authorization", auth)
+        .json(&batch)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body.as_array().unwrap().len(), 2);
+
+    // Pure notification batch -> 202 Accepted, empty body.
+    let notif = json!([{"jsonrpc":"2.0","method":"notifications/initialized"}]);
+    let res = client
+        .post(format!("{base}/mcp"))
+        .header("authorization", auth)
+        .json(&notif)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 202);
+}
+
+#[tokio::test]
+async fn token_file_created_with_owner_only_perms() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("daemon.token");
+    let token = mekiki::mcp::http::load_or_create_token(&path).unwrap();
+    assert_eq!(token.len(), 64);
+    assert!(token.chars().all(|c| c.is_ascii_hexdigit()));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // Second load returns the same token.
+    let again = mekiki::mcp::http::load_or_create_token(&path).unwrap();
+    assert_eq!(token, again);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn token_file_symlink_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real.token");
+    std::fs::write(&real, "s3cret-token").unwrap();
+    let link = dir.path().join("link.token");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+
+    let err = mekiki::mcp::http::load_or_create_token(&link).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+}
+
+#[tokio::test]
+async fn http_daemon_loopback_v6_and_port_hosts() {
+    let engine = offline_engine();
+    let (base, _server) = spawn_daemon(engine, "tok").await;
+    let port = base.rsplit(':').next().unwrap().to_owned();
+    let client = reqwest::Client::new();
+
+    for host in [
+        format!("127.0.0.1:{port}"),
+        "LOCALHOST".to_owned(),
+        format!("localhost:{port}"),
+        "[::1]".to_owned(),
+        format!("[::1]:{port}"),
+        "::1".to_owned(),
+    ] {
+        let res = client
+            .get(format!("{base}/healthz"))
+            .header("host", &host)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200, "host {host} should be allowed");
+    }
+
+    for host in [
+        "127.0.0.1:1".to_owned(),
+        "[::1]:1".to_owned(),
+        "example.com".to_owned(),
+    ] {
+        let res = client
+            .get(format!("{base}/healthz"))
+            .header("host", &host)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 403, "host {host} should be forbidden");
+    }
+}
+
+#[tokio::test]
+async fn http_mcp_body_size_limit() {
+    let engine = offline_engine();
+    let (base, _server) = spawn_daemon(engine, "tok").await;
+    let client = reqwest::Client::new();
+
+    let oversized = vec![b' '; 1_048_577];
+    let res = client
+        .post(format!("{base}/mcp"))
+        .header("authorization", "Bearer tok")
+        .header("content-type", "application/json")
+        .body(oversized)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 413);
+}
+
+#[tokio::test]
+async fn mcp_alternatives_offline_returns_clean_result() {
+    let engine = offline_engine();
+    let resp = handle_request(
+        &engine,
+        json!({
+            "jsonrpc":"2.0","id":21,
+            "method":"tools/call",
+            "params":{"name":"oss_alternatives","arguments":{"target":"rust csv parser","limit":3}}
+        }),
+    )
+    .await
+    .unwrap();
+    let result = &resp["result"];
+    assert_eq!(result["isError"], false);
+    let structured = &result["structuredContent"];
+    assert_eq!(structured["target"], "rust csv parser");
+    assert_eq!(structured["privacy"], "Offline");
+    assert!(!structured["derived_queries"].as_array().unwrap().is_empty());
+    assert!(structured["candidates"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn mcp_alternatives_secret_target_is_error_and_never_echoed() {
+    let engine = offline_engine();
+    let secret = synthetic("gh", "p_abcdefghijklmnopqrstuvwxyz1234567890");
+    let resp = handle_request(
+        &engine,
+        json!({
+            "jsonrpc":"2.0","id":22,
+            "method":"tools/call",
+            "params":{"name":"oss_alternatives","arguments":{"target":secret}}
+        }),
+    )
+    .await
+    .unwrap();
+    let result = &resp["result"];
+    assert_eq!(result["isError"], true);
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert!(
+        !text.contains(secret.as_str()),
+        "secret leaked in error: {text}"
+    );
+    assert!(!text.contains("ghp_"), "token prefix leaked: {text}");
+}
+
+#[test]
+fn cli_parse_alternatives() {
+    let cli = Cli::try_parse_from([
+        "mekiki",
+        "alternatives",
+        "owner/repo",
+        "--language",
+        "Rust",
+        "--profile",
+        "fast-modern",
+        "--limit",
+        "5",
+    ])
+    .unwrap();
+    match cli.command {
+        Command::Alternatives {
+            target_pos,
+            target,
+            language,
+            profile,
+            limit,
+        } => {
+            assert_eq!(target_pos.as_deref(), Some("owner/repo"));
+            assert!(target.is_none());
+            assert_eq!(language.as_deref(), Some("Rust"));
+            assert_eq!(profile.as_deref(), Some("fast-modern"));
+            assert_eq!(limit, 5);
+        }
+        _ => panic!("expected alternatives command"),
+    }
+
+    let cli = Cli::try_parse_from(["mekiki", "alternatives", "--target", "serde"]).unwrap();
+    match cli.command {
+        Command::Alternatives {
+            target_pos,
+            target,
+            limit,
+            ..
+        } => {
+            assert!(target_pos.is_none());
+            assert_eq!(target.as_deref(), Some("serde"));
+            assert_eq!(limit, 8);
+        }
+        _ => panic!("expected alternatives command"),
+    }
+}
+
+#[test]
+fn cli_parse_compare_html() {
+    let cli = Cli::try_parse_from([
+        "mekiki", "compare", "--repo", "owner/a", "owner/b", "--html", "out.html",
+    ])
+    .unwrap();
+    match cli.command {
+        Command::Compare {
+            repos_flag,
+            repos_pos,
+            html,
+            ..
+        } => {
+            assert_eq!(repos_flag, vec!["owner/a".to_owned()]);
+            assert_eq!(repos_pos, vec!["owner/b".to_owned()]);
+            assert_eq!(html.as_deref(), Some("out.html"));
+        }
+        _ => panic!("expected compare command"),
+    }
+}
+
+#[test]
+fn cli_parse_report() {
+    let cli = Cli::try_parse_from([
+        "mekiki",
+        "report",
+        "owner/a",
+        "--repo",
+        "owner/b",
+        "--out",
+        "custom.html",
+    ])
+    .unwrap();
+    match cli.command {
+        Command::Report {
+            repos_flag,
+            repos_pos,
+            out,
+            ..
+        } => {
+            assert_eq!(repos_flag, vec!["owner/b".to_owned()]);
+            assert_eq!(repos_pos, vec!["owner/a".to_owned()]);
+            assert_eq!(out, "custom.html");
+        }
+        _ => panic!("expected report command"),
+    }
+
+    let cli = Cli::try_parse_from(["mekiki", "report", "owner/a"]).unwrap();
+    match cli.command {
+        Command::Report { out, .. } => assert_eq!(out, "report.html"),
+        _ => panic!("expected report command"),
+    }
+}
+
+#[test]
+fn cli_parse_setup() {
+    let cli = Cli::try_parse_from(["mekiki", "setup"]).unwrap();
+    match cli.command {
+        Command::Setup { client } => assert_eq!(client, "all"),
+        _ => panic!("expected setup command"),
+    }
+
+    let cli = Cli::try_parse_from(["mekiki", "setup", "--client", "codex"]).unwrap();
+    match cli.command {
+        Command::Setup { client } => assert_eq!(client, "codex"),
+        _ => panic!("expected setup command"),
+    }
+}
+
+#[tokio::test]
+async fn jsonrpc_line_parse_error_and_blank_notification() {
+    let engine = offline_engine();
+    let resp = handle_jsonrpc_line(&engine, "not json").await.unwrap();
+    assert_eq!(resp["error"]["code"], -32700);
+
+    // A bare notification line produces no response.
+    assert!(
+        handle_jsonrpc_line(&engine, r#"{"jsonrpc":"2.0","method":"ping"}"#)
+            .await
+            .is_none()
+    );
+}

@@ -1,0 +1,1075 @@
+use mekiki::{
+    cache::Cache,
+    clients::{RepoDetails, RepoSummary, depsdev::DepsDevSignal, github, registries::RegistryInfo},
+    config::{Policy, PrivacyProfile, RuntimeConfig},
+    engine::{
+        AlternativesParams, CompareItem, CompareResult, DiscoverParams, Engine, EngineError,
+        InspectParams, VerifyParams,
+    },
+    report::{escape_html, render_compare_html, write_compare_html},
+    scoring::{ScoreBreakdown, ScoredCandidate, score_repo},
+    security::{DlpError, net::SafeHttpClient},
+    verify::{VerificationInput, VerifyStatus, evaluate_verification},
+};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
+    let shifted = days_since_epoch + 719_468;
+    let era = if shifted >= 0 {
+        shifted
+    } else {
+        shifted - 146_096
+    } / 146_097;
+    let day_of_era = shifted - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let mut year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_shifted = (5 * day_of_year + 2) / 153;
+    let day = (day_of_year - (153 * month_shifted + 2) / 5 + 1) as u32;
+    let month = (month_shifted + if month_shifted < 10 { 3 } else { -9 }) as u32;
+    if month <= 2 {
+        year += 1;
+    }
+    (year, month, day)
+}
+
+fn days_ago_rfc3339(days: i64) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        - days * 86_400;
+    let day_number = now.div_euclid(86_400);
+    let second_of_day = now.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(day_number);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        second_of_day / 3_600,
+        (second_of_day % 3_600) / 60,
+        second_of_day % 60
+    )
+}
+
+fn cfg(privacy: PrivacyProfile) -> RuntimeConfig {
+    RuntimeConfig {
+        privacy,
+        policy: Policy::default().unwrap(),
+        search_url: None,
+        cache_path: PathBuf::from(":memory:"),
+        allow_unauth_github: true,
+    }
+}
+
+fn offline_engine() -> Engine {
+    Engine::with_cache(
+        cfg(PrivacyProfile::Offline),
+        Arc::new(Cache::open_in_memory().unwrap()),
+    )
+}
+
+#[test]
+fn safe_http_client_loopback_requires_exact_origin() {
+    let c = SafeHttpClient::new(Some("http://127.0.0.1:29483")).unwrap();
+    assert!(c.check("http://127.0.0.1:29483/search?q=test").is_ok());
+    assert!(c.check("http://127.0.0.1:8080/search?q=test").is_err());
+    assert!(c.check("http://169.254.169.254/latest/meta-data").is_err());
+    assert!(c.check("https://api.github.com/repos/a/b").is_ok());
+    assert!(c.check("http://example.com/").is_err());
+}
+
+fn fixture_summary() -> RepoSummary {
+    RepoSummary {
+        slug: "acme/csv-parser".into(),
+        name: "csv-parser".into(),
+        description: Some("fast csv parser for rust".into()),
+        url: "https://github.com/acme/csv-parser".into(),
+        stars: 120,
+        forks: 20,
+        created_at: Some(days_ago_rfc3339(800)),
+        updated_at: Some(days_ago_rfc3339(30)),
+        pushed_at: Some(days_ago_rfc3339(30)),
+        language: Some("Rust".into()),
+        license_spdx: Some("MIT".into()),
+        topics: vec!["csv".into(), "parser".into(), "rust".into()],
+        latest_release: Some("v1.2.0".into()),
+        latest_release_published_at: Some(days_ago_rfc3339(60)),
+        open_issues: 8,
+        closed_issues: 40,
+        merged_prs: 15,
+        ..Default::default()
+    }
+}
+
+fn fixture_detail() -> RepoDetails {
+    RepoDetails {
+        manifests: vec!["Cargo.toml".into()],
+        readme: Some("# csv-parser".into()),
+        commit_count: Some(900),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn scoring_profiles_weight_fit_differently() {
+    let policy = Policy::default().unwrap();
+    let summary = fixture_summary();
+    let detail = fixture_detail();
+    let safe = score_repo(
+        &summary,
+        Some(&detail),
+        None,
+        None,
+        "csv parser rust",
+        "production-safe",
+        &policy,
+    );
+    let minimal = score_repo(
+        &summary,
+        Some(&detail),
+        None,
+        None,
+        "csv parser rust",
+        "minimal-deps",
+        &policy,
+    );
+    assert!(safe.total_score > 0.0 && safe.total_score <= 100.0);
+    assert!(minimal.total_score > 0.0 && minimal.total_score <= 100.0);
+    assert!(minimal.breakdown.fit >= safe.breakdown.fit);
+    assert!(
+        minimal.total_score > safe.total_score,
+        "minimal_deps should favor fit-heavy match: {safe:?} vs {minimal:?}"
+    );
+}
+
+#[test]
+fn copyleft_license_flags_exact_and_suffixed_spdx_ids() {
+    let policy = Policy::default().unwrap();
+    let detail = fixture_detail();
+    for spdx in [
+        "GPL-3.0",
+        "AGPL-3.0",
+        "GPL-3.0-or-later",
+        "GPL-3.0-only",
+        "LGPL-2.1",
+    ] {
+        let mut summary = fixture_summary();
+        summary.license_spdx = Some(spdx.into());
+        let scored = score_repo(
+            &summary,
+            Some(&detail),
+            None,
+            None,
+            "csv parser rust",
+            "production-safe",
+            &policy,
+        );
+        assert!(
+            scored.risk_flags.contains(&"copyleft_license".to_owned()),
+            "{spdx} should be flagged copyleft: {:?}",
+            scored.risk_flags
+        );
+    }
+    for spdx in ["MIT", "Apache-2.0", "BSD-3-Clause"] {
+        let mut summary = fixture_summary();
+        summary.license_spdx = Some(spdx.into());
+        let scored = score_repo(
+            &summary,
+            Some(&detail),
+            None,
+            None,
+            "csv parser rust",
+            "production-safe",
+            &policy,
+        );
+        assert!(
+            !scored.risk_flags.contains(&"copyleft_license".to_owned()),
+            "{spdx} should not be flagged copyleft: {:?}",
+            scored.risk_flags
+        );
+    }
+}
+
+#[test]
+fn mature_stable_overrides_stale_for_high_star_bounded_issues() {
+    let policy = Policy::default().unwrap();
+    let mut summary = fixture_summary();
+    summary.slug = "big/established".into();
+    summary.stars = 5000;
+    summary.open_issues = 120;
+    summary.pushed_at = Some(days_ago_rfc3339(800));
+    summary.updated_at = summary.pushed_at.clone();
+    let scored = score_repo(
+        &summary,
+        None,
+        None,
+        None,
+        "established",
+        "production-safe",
+        &policy,
+    );
+    assert!(
+        scored.risk_flags.contains(&"mature_stable".to_owned()),
+        "flags: {:?}",
+        scored.risk_flags
+    );
+    assert!(!scored.risk_flags.contains(&"stale".to_owned()));
+
+    summary.stars = 50;
+    let low = score_repo(
+        &summary,
+        None,
+        None,
+        None,
+        "established",
+        "production-safe",
+        &policy,
+    );
+    assert!(
+        low.risk_flags.contains(&"stale".to_owned()),
+        "flags: {:?}",
+        low.risk_flags
+    );
+    assert!(!low.risk_flags.contains(&"mature_stable".to_owned()));
+}
+
+fn healthy_inputs<'a>(
+    target: &'a str,
+    repo: &'a RepoSummary,
+    detail: &'a RepoDetails,
+    registry: &'a RegistryInfo,
+    deps: &'a DepsDevSignal,
+    policy: &'a Policy,
+) -> VerificationInput<'a> {
+    VerificationInput {
+        target,
+        ecosystem: "crates",
+        resolved_repo: Some("acme/csv-parser"),
+        repo: Some(repo),
+        detail: Some(detail),
+        registry: Some(registry),
+        deps: Some(deps),
+        offline: false,
+        policy,
+    }
+}
+
+fn healthy_registry() -> RegistryInfo {
+    RegistryInfo {
+        ecosystem: "crates".into(),
+        package: "csv-parser".into(),
+        exists: true,
+        latest_version: Some("1.2.0".into()),
+        created_at: Some("2019-01-01T00:00:00Z".into()),
+        downloads_total: Some(2_000_000),
+        downloads_recent: Some(50_000),
+        repo_url: Some("https://github.com/acme/csv-parser".into()),
+        license: Some("MIT".into()),
+        deprecated_or_yanked: None,
+        install_hooks: vec![],
+        fetch_attempted: true,
+    }
+}
+
+fn healthy_deps() -> DepsDevSignal {
+    DepsDevSignal {
+        package: "csv-parser".into(),
+        ecosystem: "crates".into(),
+        transitive_deps: Some(2),
+        osc_score: Some(8.5),
+        osc_checks: vec![("Code-Review".into(), 9.0)],
+        vuln_count: 0,
+        advisory_ids: vec![],
+    }
+}
+
+#[test]
+fn verify_pass_on_healthy_candidate() {
+    let policy = Policy::default().unwrap();
+    let repo = fixture_summary();
+    let detail = fixture_detail();
+    let registry = healthy_registry();
+    let deps = healthy_deps();
+    let report = evaluate_verification(healthy_inputs(
+        "csv-parser",
+        &repo,
+        &detail,
+        &registry,
+        &deps,
+        &policy,
+    ));
+    assert_eq!(report.status, VerifyStatus::Pass, "{}", report.summary);
+    assert!(
+        report.checks.iter().all(|c| c.status == VerifyStatus::Pass),
+        "{:?}",
+        report.checks
+    );
+}
+
+#[test]
+fn verify_repository_only_github_passes_without_registry() {
+    let policy = Policy::default().unwrap();
+    let repo = fixture_summary();
+    let detail = fixture_detail();
+    let deps = healthy_deps();
+    let report = evaluate_verification(VerificationInput {
+        target: "acme/csv-parser",
+        ecosystem: "github",
+        resolved_repo: Some("acme/csv-parser"),
+        repo: Some(&repo),
+        detail: Some(&detail),
+        registry: None,
+        deps: Some(&deps),
+        offline: false,
+        policy: &policy,
+    });
+    assert_eq!(report.status, VerifyStatus::Pass, "{}", report.summary);
+    assert!(
+        report.checks.iter().all(|c| c.status == VerifyStatus::Pass),
+        "{:?}",
+        report.checks
+    );
+    let package_status = report
+        .checks
+        .iter()
+        .find(|c| c.name == "package_status")
+        .unwrap();
+    assert_eq!(
+        package_status.detail,
+        "not applicable (repository-only check)"
+    );
+}
+
+#[test]
+fn verify_fail_when_missing_or_archived() {
+    let policy = Policy::default().unwrap();
+    let repo = fixture_summary();
+    let detail = fixture_detail();
+    let mut registry = healthy_registry();
+    registry.exists = false;
+    let deps = healthy_deps();
+    let report = evaluate_verification(healthy_inputs(
+        "csv-parser",
+        &repo,
+        &detail,
+        &registry,
+        &deps,
+        &policy,
+    ));
+    assert_eq!(report.status, VerifyStatus::Fail);
+    assert!(
+        report
+            .checks
+            .iter()
+            .any(|c| c.name == "existence" && c.status == VerifyStatus::Fail)
+    );
+
+    let mut archived = fixture_summary();
+    archived.archived = true;
+    let registry = healthy_registry();
+    let report = evaluate_verification(healthy_inputs(
+        "csv-parser",
+        &archived,
+        &detail,
+        &registry,
+        &deps,
+        &policy,
+    ));
+    assert_eq!(report.status, VerifyStatus::Fail);
+    assert!(
+        report
+            .checks
+            .iter()
+            .any(|c| c.name == "archive_status" && c.status == VerifyStatus::Fail)
+    );
+    assert!(report.risk_flags.contains(&"archived".to_owned()));
+}
+
+#[test]
+fn verify_warn_on_repo_mismatch_and_slopsquat() {
+    let policy = Policy::default().unwrap();
+    let repo = fixture_summary();
+    let detail = fixture_detail();
+    let deps = healthy_deps();
+
+    let mut mismatched = healthy_registry();
+    mismatched.repo_url = Some("https://github.com/evil/impostor".into());
+    let report = evaluate_verification(healthy_inputs(
+        "csv-parser",
+        &repo,
+        &detail,
+        &mismatched,
+        &deps,
+        &policy,
+    ));
+    assert_eq!(report.status, VerifyStatus::Warn);
+    assert!(
+        report
+            .checks
+            .iter()
+            .any(|c| c.name == "repository_backlink" && c.status == VerifyStatus::Warn)
+    );
+
+    let mut young = healthy_registry();
+    young.created_at = Some(days_ago_rfc3339(10));
+    young.downloads_total = Some(50);
+    young.downloads_recent = Some(10);
+    let report = evaluate_verification(healthy_inputs(
+        "csv-parser",
+        &repo,
+        &detail,
+        &young,
+        &deps,
+        &policy,
+    ));
+    assert_eq!(report.status, VerifyStatus::Warn);
+    assert!(
+        report
+            .checks
+            .iter()
+            .any(|c| c.name == "slopsquatting" && c.status == VerifyStatus::Warn)
+    );
+    assert!(report.risk_flags.contains(&"slopsquat_suspect".to_owned()));
+}
+
+#[test]
+fn verify_warn_on_install_hooks_and_copyleft() {
+    let policy = Policy::default().unwrap();
+    let mut repo = fixture_summary();
+    repo.license_spdx = Some("GPL-3.0-only".into());
+    let detail = fixture_detail();
+    let mut registry = healthy_registry();
+    registry.install_hooks = vec!["postinstall".into()];
+    registry.license = Some("GPL-3.0-only".into());
+    let deps = healthy_deps();
+    let report = evaluate_verification(healthy_inputs(
+        "csv-parser",
+        &repo,
+        &detail,
+        &registry,
+        &deps,
+        &policy,
+    ));
+    assert_eq!(report.status, VerifyStatus::Warn);
+    assert!(
+        report
+            .checks
+            .iter()
+            .any(|c| c.name == "install_hooks" && c.status == VerifyStatus::Warn)
+    );
+    assert!(
+        report
+            .checks
+            .iter()
+            .any(|c| c.name == "license" && c.status == VerifyStatus::Warn)
+    );
+    assert!(
+        report
+            .risk_flags
+            .contains(&"install_hook_present".to_owned())
+    );
+    assert!(report.risk_flags.contains(&"copyleft_license".to_owned()));
+}
+
+#[test]
+fn minimal_deps_penalizes_heavy_transitive_dependencies() {
+    let policy = Policy::default().unwrap();
+    let summary = fixture_summary();
+    let detail = fixture_detail();
+    let mut light = healthy_deps();
+    light.transitive_deps = Some(3);
+    let mut heavy = healthy_deps();
+    heavy.transitive_deps = Some(200);
+
+    let light_score = score_repo(
+        &summary,
+        Some(&detail),
+        Some(&light),
+        None,
+        "csv parser rust",
+        "minimal-deps",
+        &policy,
+    );
+    let heavy_score = score_repo(
+        &summary,
+        Some(&detail),
+        Some(&heavy),
+        None,
+        "csv parser rust",
+        "minimal-deps",
+        &policy,
+    );
+    assert!(
+        light_score.total_score > heavy_score.total_score,
+        "light={light_score:?} heavy={heavy_score:?}"
+    );
+    assert!(
+        heavy_score
+            .risk_flags
+            .contains(&"heavy_dependencies".to_owned()),
+        "{:?}",
+        heavy_score.risk_flags
+    );
+}
+
+#[test]
+fn verify_missing_registry_link_uses_no_registry_repo_link_flag() {
+    let policy = Policy::default().unwrap();
+    let repo = fixture_summary();
+    let detail = fixture_detail();
+    let deps = healthy_deps();
+    let mut registry = healthy_registry();
+    registry.repo_url = None;
+    let report = evaluate_verification(healthy_inputs(
+        "csv-parser",
+        &repo,
+        &detail,
+        &registry,
+        &deps,
+        &policy,
+    ));
+    assert!(
+        report
+            .risk_flags
+            .contains(&"no_registry_repo_link".to_owned()),
+        "{:?}",
+        report.risk_flags
+    );
+    assert!(!report.risk_flags.contains(&"repo_link_mismatch".to_owned()));
+}
+
+/// Join two fragments at runtime so no source line contains a contiguous
+/// provider secret prefix plus token body. These are synthetic test values.
+fn synthetic(a: &str, b: &str) -> String {
+    format!("{a}{b}")
+}
+
+#[tokio::test]
+async fn engine_validates_arguments_before_network() {
+    let engine = offline_engine();
+    let ghp = synthetic("gh", "p_abcdefghijklmnopqrstuvwxyz1234567890");
+    let err = engine
+        .discover(DiscoverParams {
+            query: "csv parser".to_owned(),
+            language: Some(format!("rust {ghp}")),
+            profile: None,
+            limit: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, EngineError::Validation(DlpError::Secret)),
+        "{err:?}"
+    );
+
+    let err = engine
+        .inspect(InspectParams {
+            repo: "acme/csv-parser".to_owned(),
+            topic: None,
+            files: vec![format!("src/{ghp}.rs")],
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, EngineError::Validation(DlpError::Secret)),
+        "{err:?}"
+    );
+
+    let too_many = (0..21).map(|i| format!("src/file{i}.rs")).collect();
+    let err = engine
+        .inspect(InspectParams {
+            repo: "acme/csv-parser".to_owned(),
+            topic: None,
+            files: too_many,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, EngineError::Invalid(_)), "{err:?}");
+
+    let err = engine
+        .verify(VerifyParams {
+            target: format!("rust {ghp}"),
+            ecosystem: None,
+            repo: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, EngineError::Validation(DlpError::Secret)),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn engine_verify_offline_warns_instead_of_target_missing() {
+    let engine = offline_engine();
+    let report = engine
+        .verify(VerifyParams {
+            target: "csv-parser".to_owned(),
+            ecosystem: Some("crates".to_owned()),
+            repo: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.status, VerifyStatus::Warn, "{}", report.summary);
+    let existence = report
+        .checks
+        .iter()
+        .find(|c| c.name == "existence")
+        .unwrap();
+    assert_eq!(existence.status, VerifyStatus::Warn);
+    assert!(
+        !report.risk_flags.contains(&"target_missing".to_owned()),
+        "{:?}",
+        report.risk_flags
+    );
+}
+
+#[test]
+fn offline_clients_return_empty_without_network() {
+    let cache = Cache::open_in_memory().unwrap();
+    let offline = cfg(PrivacyProfile::Offline);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        assert!(
+            mekiki::clients::github::search_repos(&offline, &cache, "csv", None, 5)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            mekiki::clients::hn::search(&offline, &cache, "csv", 5)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            mekiki::clients::rustxng::search(&offline, &cache, "csv", None, 5)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let reg = mekiki::clients::registries::lookup(&offline, &cache, "crates", "serde")
+            .await
+            .unwrap();
+        assert!(!reg.exists);
+        assert!(
+            mekiki::clients::depsdev::signal(&offline, &cache, "cargo", "serde", None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let inspect = mekiki::clients::github::inspect_repo(&offline, "a/b", None, &[])
+            .await
+            .unwrap();
+        assert!(inspect.tree.is_empty() && inspect.issues.is_empty());
+    });
+}
+
+#[test]
+fn github_core_query_strips_noise_words() {
+    let q = github::core_search_query("fast rust csv parser simd", Some("rust")).unwrap();
+    assert_eq!(q, "csv parser language:rust sort:stars");
+    assert!(!q.contains("fast"));
+    assert!(
+        !q.split_whitespace()
+            .any(|t| t.eq_ignore_ascii_case("rust") && !t.contains(':'))
+    );
+    assert!(q.contains("language:rust"));
+    assert!(q.contains("sort:stars"));
+
+    assert!(github::core_search_query("fast awesome", None).is_none());
+}
+
+#[test]
+fn manifest_package_name_parses_go_mod() {
+    assert_eq!(
+        github::manifest_package_name(
+            "go.mod",
+            "// leading comment\nmodule github.com/gin-gonic/gin\n\ngo 1.21\n"
+        )
+        .as_deref(),
+        Some("github.com/gin-gonic/gin")
+    );
+    assert_eq!(
+        github::manifest_package_name(
+            "go.mod",
+            "// module fake.example/x\nmodule example.com/real/pkg // indirect note\n"
+        )
+        .as_deref(),
+        Some("example.com/real/pkg")
+    );
+    assert_eq!(github::manifest_package_name("go.mod", "go 1.21\n"), None);
+}
+
+#[test]
+fn report_escapes_untrusted_strings_and_urls() {
+    assert_eq!(
+        escape_html("<a href=\"x\">&'</a>"),
+        "&lt;a href=&quot;x&quot;&gt;&amp;&#39;&lt;/a&gt;"
+    );
+
+    let summary = RepoSummary {
+        slug: "evil/<script>alert(1)</script>".into(),
+        name: "x".into(),
+        url: "javascript:alert(1)".into(),
+        description: Some("<script>alert(1)</script>".into()),
+        ..Default::default()
+    };
+    let item = CompareItem {
+        detail: RepoDetails {
+            summary: summary.clone(),
+            readme: Some("<script>alert(2)</script>".into()),
+            ..Default::default()
+        },
+        ecosystem: Some("crates".into()),
+        package: "<img src=x onerror=alert(1)>".into(),
+        deps: None,
+        registry: None,
+        scored: ScoredCandidate {
+            summary,
+            total_score: 42.5,
+            breakdown: ScoreBreakdown::default(),
+            risk_flags: vec!["archived".into(), "high_vuln_count".into()],
+        },
+    };
+    let result = CompareResult {
+        profile: "production-safe".into(),
+        privacy: PrivacyProfile::Standard,
+        items: vec![item],
+        warnings: vec!["<script>warn</script>".into()],
+        summary_markdown: String::new(),
+    };
+
+    let html = render_compare_html(&result);
+    assert!(html.starts_with("<!DOCTYPE html>"));
+    assert!(html.trim_end().ends_with("</html>"));
+    assert!(!html.contains("<script"), "raw script tag leaked");
+    assert!(!html.contains("<link"), "external resource tag present");
+    assert!(!html.contains("javascript:alert(1)"));
+    assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nested/report.html");
+    write_compare_html(&result, &path).unwrap();
+    assert!(path.exists());
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(written, html);
+}
+
+#[test]
+fn default_policy_uses_scorecard_warn_threshold() {
+    let policy = Policy::default().unwrap();
+    assert_eq!(policy.risk.min_scorecard_warn, 6.0);
+}
+
+#[test]
+fn relevance_gated_scoring_prefers_canonical_exact_match() {
+    let policy = Policy::default().unwrap();
+    let mut canonical = fixture_summary();
+    canonical.slug = "BurntSushi/rust-csv".into();
+    canonical.name = "rust-csv".into();
+    canonical.description = Some("A fast CSV parser for Rust".into());
+    canonical.stars = 3_500;
+    canonical.forks = 180;
+    canonical.open_issues = 20;
+    canonical.closed_issues = 180;
+    canonical.merged_prs = 120;
+
+    let mut off_topic = fixture_summary();
+    off_topic.slug = "mega/runtime".into();
+    off_topic.name = "runtime".into();
+    off_topic.description = Some("A fast application runtime with optional csv import".into());
+    off_topic.topics = vec!["runtime".into(), "async".into()];
+    off_topic.stars = 25_000;
+    off_topic.forks = 2_000;
+    off_topic.open_issues = 20;
+    off_topic.closed_issues = 5_000;
+    off_topic.merged_prs = 4_000;
+
+    let query = "fast rust csv parser";
+    let canonical_score = score_repo(
+        &canonical,
+        None,
+        None,
+        None,
+        query,
+        "production-safe",
+        &policy,
+    );
+    let off_topic_score = score_repo(
+        &off_topic,
+        None,
+        None,
+        None,
+        query,
+        "production-safe",
+        &policy,
+    );
+    assert!(
+        canonical_score.breakdown.fit >= 3.5,
+        "canonical fit: {:?}",
+        canonical_score.breakdown
+    );
+    assert!(
+        off_topic_score.breakdown.fit < 3.5,
+        "off-topic fit: {:?}",
+        off_topic_score.breakdown
+    );
+    assert!(
+        canonical_score.total_score > off_topic_score.total_score,
+        "canonical={canonical_score:?} off_topic={off_topic_score:?}"
+    );
+}
+
+#[test]
+fn registry_latest_version_satisfies_release_readiness() {
+    let policy = Policy::default().unwrap();
+    let mut summary = fixture_summary();
+    summary.latest_release = None;
+    summary.latest_release_published_at = None;
+    let detail = fixture_detail();
+    let mut registry = healthy_registry();
+
+    let scored = score_repo(
+        &summary,
+        Some(&detail),
+        None,
+        Some(&registry),
+        "csv parser rust",
+        "production-safe",
+        &policy,
+    );
+    assert!(
+        !scored.risk_flags.contains(&"no_releases".to_owned()),
+        "flags: {:?}",
+        scored.risk_flags
+    );
+
+    registry.latest_version = None;
+    let scored = score_repo(
+        &summary,
+        Some(&detail),
+        None,
+        Some(&registry),
+        "csv parser rust",
+        "production-safe",
+        &policy,
+    );
+    assert!(
+        scored.risk_flags.contains(&"no_releases".to_owned()),
+        "flags: {:?}",
+        scored.risk_flags
+    );
+}
+
+#[test]
+fn verify_scorecard_uses_policy_warning_threshold() {
+    let policy = Policy::default().unwrap();
+    let repo = fixture_summary();
+    let detail = fixture_detail();
+    let registry = healthy_registry();
+    let mut deps = healthy_deps();
+
+    deps.osc_score = Some(6.9);
+    let report = evaluate_verification(healthy_inputs(
+        "csv-parser",
+        &repo,
+        &detail,
+        &registry,
+        &deps,
+        &policy,
+    ));
+    let scorecard = report
+        .checks
+        .iter()
+        .find(|c| c.name == "openssf_scorecard")
+        .unwrap();
+    assert_eq!(scorecard.status, VerifyStatus::Pass, "{scorecard:?}");
+
+    deps.osc_score = Some(4.5);
+    let report = evaluate_verification(healthy_inputs(
+        "csv-parser",
+        &repo,
+        &detail,
+        &registry,
+        &deps,
+        &policy,
+    ));
+    let scorecard = report
+        .checks
+        .iter()
+        .find(|c| c.name == "openssf_scorecard")
+        .unwrap();
+    assert_eq!(scorecard.status, VerifyStatus::Warn, "{scorecard:?}");
+    assert!(
+        scorecard.detail.contains("below 6.0"),
+        "{}",
+        scorecard.detail
+    );
+    assert!(report.risk_flags.contains(&"low_scorecard".to_owned()));
+}
+
+#[test]
+fn verify_missing_target_never_passes_install_hooks() {
+    let policy = Policy::default().unwrap();
+    let registry = RegistryInfo {
+        ecosystem: "crates".into(),
+        package: "missing-package".into(),
+        exists: false,
+        fetch_attempted: true,
+        ..Default::default()
+    };
+    let report = evaluate_verification(VerificationInput {
+        target: "missing-package",
+        ecosystem: "crates",
+        resolved_repo: None,
+        repo: None,
+        detail: None,
+        registry: Some(&registry),
+        deps: None,
+        offline: false,
+        policy: &policy,
+    });
+    assert_eq!(report.status, VerifyStatus::Fail);
+    let hooks = report
+        .checks
+        .iter()
+        .find(|c| c.name == "install_hooks")
+        .unwrap();
+    assert_eq!(hooks.status, VerifyStatus::Warn, "{hooks:?}");
+    assert_eq!(
+        hooks.detail,
+        "skipped: target does not exist or data unavailable"
+    );
+}
+
+#[test]
+fn verify_deprecated_or_yanked_package_warns_and_flags() {
+    let policy = Policy::default().unwrap();
+    let repo = fixture_summary();
+    let detail = fixture_detail();
+    let mut registry = healthy_registry();
+    registry.deprecated_or_yanked = Some("deprecated by upstream".into());
+    let deps = healthy_deps();
+    let report = evaluate_verification(healthy_inputs(
+        "csv-parser",
+        &repo,
+        &detail,
+        &registry,
+        &deps,
+        &policy,
+    ));
+    let status = report
+        .checks
+        .iter()
+        .find(|c| c.name == "package_status")
+        .unwrap();
+    assert_eq!(status.status, VerifyStatus::Warn, "{status:?}");
+    assert!(
+        status.detail.contains("deprecated by upstream"),
+        "{}",
+        status.detail
+    );
+    assert!(
+        report
+            .risk_flags
+            .contains(&"deprecated_or_yanked".to_owned()),
+        "{:?}",
+        report.risk_flags
+    );
+}
+
+#[test]
+fn report_marks_deprecated_or_yanked_registry() {
+    let summary = fixture_summary();
+    let mut registry = healthy_registry();
+    registry.deprecated_or_yanked = Some("deprecated by upstream".into());
+    let item = CompareItem {
+        detail: RepoDetails {
+            summary: summary.clone(),
+            ..Default::default()
+        },
+        ecosystem: Some("crates".into()),
+        package: "csv-parser".into(),
+        deps: None,
+        registry: Some(registry),
+        scored: ScoredCandidate {
+            summary,
+            total_score: 80.0,
+            breakdown: ScoreBreakdown::default(),
+            risk_flags: vec![],
+        },
+    };
+    let result = CompareResult {
+        profile: "production-safe".into(),
+        privacy: PrivacyProfile::Standard,
+        items: vec![item],
+        warnings: vec![],
+        summary_markdown: String::new(),
+    };
+    let html = render_compare_html(&result);
+    assert!(html.contains("Deprecated / Yanked"));
+    assert!(html.contains("deprecated by upstream"));
+    assert!(
+        html.contains("chip bad"),
+        "deprecated package should render a warning chip"
+    );
+}
+
+#[tokio::test]
+async fn engine_alternatives_offline_returns_empty_result() {
+    let engine = offline_engine();
+    let result = engine
+        .alternatives(AlternativesParams {
+            target: "csv parser".to_owned(),
+            language: None,
+            profile: None,
+            limit: None,
+        })
+        .await
+        .unwrap();
+    assert!(result.candidates.is_empty());
+    assert!(result.hn_mentions.is_empty());
+    assert!(result.web_hits.is_empty());
+    assert!(result.target_summary.is_none());
+    assert_eq!(result.privacy, PrivacyProfile::Offline);
+    assert_eq!(result.target, "csv parser");
+    assert!(
+        result
+            .derived_queries
+            .iter()
+            .any(|q| q.contains("alternative"))
+    );
+
+    let slug_result = engine
+        .alternatives(AlternativesParams {
+            target: "acme/csv-parser".to_owned(),
+            language: None,
+            profile: None,
+            limit: Some(4),
+        })
+        .await
+        .unwrap();
+    assert!(slug_result.candidates.is_empty());
+    assert!(slug_result.target_summary.is_none());
+
+    let err = engine
+        .alternatives(AlternativesParams {
+            target: "   ".to_owned(),
+            language: None,
+            profile: None,
+            limit: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, EngineError::Validation(DlpError::Empty)),
+        "{err:?}"
+    );
+}

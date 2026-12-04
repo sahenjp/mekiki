@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      - run: cargo build --release
+
+  python-bridge:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - run: python3 -m py_compile skills/mekiki/scripts/mekiki_bridge.py tests/test_bridge.py
+      - run: python3 -m unittest discover -s tests -p "test_*.py" -v
+
+  hygiene:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check tracked files for local paths and Unicode dashes
+        shell: bash
+        run: |
+          set -euo pipefail
+          pattern='\/home\/|[\x{2013}\x{2014}]'
+          matches=$(git ls-files -z | grep -zv -E '^(src/|tests/.*\.rs$)' | xargs -0r grep -nIP "$pattern" -- 2>&1 || true)
+          if [ -n "$matches" ]; then
+            printf '%s\n' "$matches" >&2
+            echo 'Tracked files contain local paths or Unicode dashes.' >&2
+            exit 1
+          fi
+
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+          arguments: --all-features --config deny.toml
+          command-arguments: licenses advisories bans

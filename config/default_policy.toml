@@ -1,0 +1,38 @@
+[dlp]
+max_query_len = 200
+block_local_paths = true
+block_emails = true
+block_private_ips = true
+block_high_entropy = true
+high_entropy_min_len = 24
+high_entropy_threshold = 4.2
+allowlist_tokens = ["jwt", "oauth", "token", "base64", "sha256", "apikey", "secret", "auth", "bearer", "password", "credential", "ssh"]
+
+[scoring.profiles.production_safe]
+maintenance = 30
+adoption = 15
+community = 20
+readiness = 25
+fit = 10
+
+[scoring.profiles.fast_modern]
+maintenance = 15
+adoption = 20
+community = 15
+readiness = 25
+fit = 25
+
+[scoring.profiles.minimal_deps]
+maintenance = 20
+adoption = 10
+community = 15
+readiness = 20
+fit = 35
+
+[risk]
+stale_days_warn = 365
+stale_days_mature_override_stars = 1000
+slopsquat_max_age_days = 45
+slopsquat_min_downloads = 500
+min_scorecard_warn = 6.0
+copyleft_spdx = ["GPL-2.0", "GPL-3.0", "AGPL-3.0", "SSPL-1.0", "LGPL-2.1", "LGPL-3.0"]

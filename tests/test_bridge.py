@@ -1,0 +1,163 @@
+import contextlib
+import http.server
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from unittest import mock
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+BRIDGE = ROOT / "skills/mekiki/scripts/mekiki_bridge.py"
+sys.path.insert(0, str(BRIDGE.parent))
+import mekiki_bridge as bridge
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    health_payload = {"api_version": 1, "status": "ok"}
+    mcp_payload = {"jsonrpc": "2.0", "id": 1, "result": {"structuredContent": {"ok": True}}}
+    request_headers = {}
+    request_body = None
+
+    def log_message(self, *_args):
+        pass
+
+    def do_GET(self):
+        if self.path == "/healthz":
+            self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers()
+            self.wfile.write(json.dumps(self.health_payload).encode())
+        else:
+            self.send_error(404)
+
+    def do_POST(self):
+        Handler.request_headers = dict(self.headers)
+        Handler.request_body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers()
+        self.wfile.write(json.dumps(self.mcp_payload).encode())
+
+
+@contextlib.contextmanager
+def server():
+    httpd = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True); thread.start()
+    try:
+        yield httpd, f"http://127.0.0.1:{httpd.server_port}"
+    finally:
+        httpd.shutdown(); thread.join(); httpd.server_close()
+
+
+class BridgeTests(unittest.TestCase):
+    def test_token_path_follows_platform_defaults(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            with mock.patch.dict(os.environ, {"HOME": str(root), "XDG_CONFIG_HOME": str(root / "xdg")}, clear=False):
+                with mock.patch.object(bridge.sys, "platform", "darwin"), mock.patch.object(bridge.os, "name", "posix"):
+                    self.assertEqual(bridge._token_path(), root / "Library/Application Support/mekiki/daemon.token")
+                with mock.patch.object(bridge.sys, "platform", "linux"), mock.patch.object(bridge.os, "name", "posix"):
+                    self.assertEqual(bridge._token_path(), root / "xdg/mekiki/daemon.token")
+            override = root / "custom.token"
+            with mock.patch.dict(os.environ, {"MEKIKI_TOKEN_FILE": str(override)}, clear=False):
+                self.assertEqual(bridge._token_path(), override)
+
+    def test_daemon_url_rejects_remote_unless_opted_in(self):
+        with mock.patch.dict(os.environ, {"MEKIKI_DAEMON_URL": "http://example.com:1"}, clear=False):
+            with self.assertRaises(SystemExit): bridge.daemon_url()
+        with mock.patch.dict(os.environ, {"MEKIKI_DAEMON_URL": "http://example.com:1", "MEKIKI_ALLOW_REMOTE_DAEMON": "1"}, clear=False):
+            self.assertEqual(bridge.daemon_url(), "http://example.com:1")
+
+    def test_health(self):
+        with server() as (_httpd, url):
+            env = dict(os.environ, MEKIKI_DAEMON_URL=url)
+            result = subprocess.run([sys.executable, str(BRIDGE), "health"], env=env, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(json.loads(result.stdout), Handler.health_payload)
+
+    def test_discover_daemon_auth_payload_and_error(self):
+        with tempfile.NamedTemporaryFile(mode="w", delete=False) as token_file:
+            token_file.write("secret")
+            token_path = token_file.name
+        try:
+            with server() as (_httpd, url):
+                env = dict(os.environ, MEKIKI_DAEMON_URL=url, MEKIKI_TOKEN_FILE=token_path)
+                result = subprocess.run([sys.executable, str(BRIDGE), "discover", "--query", "abc", "--language", "Rust", "--json"], env=env, text=True, capture_output=True)
+                self.assertEqual(result.returncode, 0)
+                self.assertEqual(json.loads(result.stdout), {"ok": True})
+                self.assertEqual(Handler.request_headers.get("Authorization"), "Bearer secret")
+                payload = json.loads(Handler.request_body)
+                self.assertEqual(payload["params"]["name"], "oss_discover")
+                self.assertEqual(payload["params"]["arguments"], {"query": "abc", "language": "Rust"})
+                Handler.mcp_payload = {"jsonrpc": "2.0", "id": 1, "result": {"isError": True, "content": [{"text": "bad"}]}}
+                failed = subprocess.run([sys.executable, str(BRIDGE), "discover", "abc"], env=env, text=True, capture_output=True)
+                self.assertNotEqual(failed.returncode, 0)
+        finally:
+            os.unlink(token_path)
+            Handler.mcp_payload = {"jsonrpc": "2.0", "id": 1, "result": {"structuredContent": {"ok": True}}}
+
+    def test_api_version_falls_back_to_env_binary(self):
+        with tempfile.TemporaryDirectory() as td:
+            out = pathlib.Path(td) / "args.json"
+            script = pathlib.Path(td) / "mekiki"
+            script.write_text("#!/usr/bin/env python3\nimport json, os, sys\njson.dump(sys.argv[1:], open(os.environ['OUT'], 'w'))\n")
+            script.chmod(0o755)
+            with server() as (_httpd, url):
+                Handler.health_payload = {"api_version": 2}
+                env = dict(os.environ, MEKIKI_DAEMON_URL=url, MEKIKI_BIN=str(script), OUT=str(out))
+                result = subprocess.run([sys.executable, str(BRIDGE), "discover", "--query", "x", "--json"], env=env, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(json.loads(out.read_text()), ["discover", "--query", "x", "--json"])
+            Handler.health_payload = {"api_version": 1, "status": "ok"}
+
+    def test_alternatives_daemon_payload(self):
+        with tempfile.NamedTemporaryFile(mode="w", delete=False) as token_file:
+            token_file.write("secret")
+            token_path = token_file.name
+        try:
+            with server() as (_httpd, url):
+                env = dict(os.environ, MEKIKI_DAEMON_URL=url, MEKIKI_TOKEN_FILE=token_path)
+                result = subprocess.run([sys.executable, str(BRIDGE), "alternatives", "--target", "owner/repo", "--language", "Rust", "--limit", "5", "--json"], env=env, text=True, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), {"ok": True})
+                payload = json.loads(Handler.request_body)
+                self.assertEqual(payload["params"]["name"], "oss_alternatives")
+                self.assertEqual(payload["params"]["arguments"], {"target": "owner/repo", "language": "Rust", "limit": 5})
+        finally:
+            os.unlink(token_path)
+
+    def test_compare_html_routes_to_cli_despite_daemon(self):
+        with tempfile.TemporaryDirectory() as td:
+            out = pathlib.Path(td) / "args.json"
+            script = pathlib.Path(td) / "mekiki"
+            script.write_text("#!/usr/bin/env python3\nimport json, os, sys\njson.dump(sys.argv[1:], open(os.environ['OUT'], 'w'))\n")
+            script.chmod(0o755)
+            report = str(pathlib.Path(td) / "report.html")
+            with server() as (_httpd, url):
+                Handler.health_payload = {"api_version": 1, "status": "ok"}
+                env = dict(os.environ, MEKIKI_DAEMON_URL=url, MEKIKI_BIN=str(script), OUT=str(out))
+                result = subprocess.run([sys.executable, str(BRIDGE), "compare", "--repo", "a/b", "--html", report, "--json"], env=env, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(out.read_text()), ["compare", "--repo", "a/b", "--html", report, "--json"])
+
+    def test_cli_argument_forwarding(self):
+        cases = [
+            (["discover", "--language", "Rust", "q"], ["discover", "--language", "Rust", "q"]),
+            (["compare", "--repo", "a/b", "c/d", "--profile", "fast"], ["compare", "--repo", "a/b", "--profile", "fast", "c/d"]),
+            (["compare", "--repo", "a/b", "--html", "report.html"], ["compare", "--repo", "a/b", "--html", "report.html"]),
+            (["alternatives", "--target", "a/b", "--language", "Rust", "--limit", "5"], ["alternatives", "--language", "Rust", "--limit", "5", "--target", "a/b"]),
+            (["alternatives", "a/b", "--profile", "fast"], ["alternatives", "--profile", "fast", "a/b"]),
+            (["inspect", "--repo", "a/b", "--topic", "x", "--file", "a", "--file", "b"], ["inspect", "--repo", "a/b", "--topic", "x", "--file", "a", "--file", "b"]),
+            (["verify", "a/b", "--ecosystem", "cargo", "--package", "pkg"], ["verify", "--ecosystem", "cargo", "--package", "pkg", "a/b"]),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            out = pathlib.Path(td) / "args.json"; script = pathlib.Path(td) / "mekiki"
+            script.write_text("#!/usr/bin/env python3\nimport json, os, sys\njson.dump(sys.argv[1:], open(os.environ['OUT'], 'w'))\n"); script.chmod(0o755)
+            env = dict(os.environ, MEKIKI_BIN=str(script), OUT=str(out), MEKIKI_DAEMON_URL="http://127.0.0.1:1")
+            for argv, expected in cases:
+                result = subprocess.run([sys.executable, str(BRIDGE), *argv], env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(out.read_text()), expected)
+
+
+if __name__ == "__main__": unittest.main()

@@ -1,0 +1,9 @@
+/target
+*.db
+*.db-wal
+*.db-shm
+.env
+report.html
+
+__pycache__/
+*.pyc

@@ -1,0 +1,168 @@
+use crate::{
+    cache::Cache,
+    config::{PrivacyProfile, RuntimeConfig},
+    security::{net::SafeHttpClient, sanitize_untrusted, scrub_secrets, validate_repo_slug},
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use thiserror::Error;
+pub mod depsdev;
+pub mod github;
+pub mod hn;
+pub mod registries;
+pub mod rustxng;
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RepoSummary {
+    pub slug: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub url: String,
+    pub stars: u64,
+    pub forks: u64,
+    pub archived: bool,
+    pub is_fork: bool,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+    pub pushed_at: Option<String>,
+    pub language: Option<String>,
+    pub license_spdx: Option<String>,
+    pub license_name: Option<String>,
+    pub topics: Vec<String>,
+    pub latest_release: Option<String>,
+    pub latest_release_published_at: Option<String>,
+    pub open_issues: u64,
+    pub closed_issues: u64,
+    pub merged_prs: u64,
+    #[serde(default)]
+    pub prompt_injection_suspected: bool,
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReleaseNote {
+    pub tag: String,
+    pub name: Option<String>,
+    pub published_at: Option<String>,
+    pub body: Option<String>,
+    #[serde(default)]
+    pub prompt_injection_suspected: bool,
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RepoDetails {
+    pub summary: RepoSummary,
+    pub readme: Option<String>,
+    pub releases: Vec<ReleaseNote>,
+    pub manifests: Vec<String>,
+    pub commit_count: Option<u64>,
+    pub install_hook_present: bool,
+    pub prompt_injection_suspected: bool,
+    #[serde(default)]
+    pub manifest_package: Option<String>,
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct IssueItem {
+    pub number: u64,
+    pub title: String,
+    pub body: Option<String>,
+    pub state: String,
+    pub url: Option<String>,
+    pub is_pull_request: bool,
+    pub created_at: Option<String>,
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TreeEntry {
+    pub path: String,
+    pub mode: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub size: Option<u64>,
+    pub sha: Option<String>,
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RepoInspect {
+    pub slug: String,
+    pub tree: Vec<TreeEntry>,
+    pub files: BTreeMap<String, String>,
+    pub issues: Vec<IssueItem>,
+    pub releases: Vec<ReleaseNote>,
+    pub manifests: Vec<String>,
+    pub install_hook_present: bool,
+    pub prompt_injection_suspected: bool,
+}
+#[derive(Debug, Error)]
+pub enum ClientError {
+    #[error("network: {0}")]
+    Network(#[from] crate::security::net::NetError),
+    #[error("invalid input: {0}")]
+    Invalid(String),
+    #[error("decode: {0}")]
+    Decode(String),
+}
+pub(crate) fn cache_json<T: Serialize>(
+    cache: &Cache,
+    key: &str,
+    namespace: &str,
+    value: &T,
+    ttl: i64,
+    etag: Option<&str>,
+) -> Result<(), ClientError> {
+    cache
+        .put(
+            key,
+            namespace,
+            &serde_json::to_string(value).map_err(|e| ClientError::Decode(e.to_string()))?,
+            etag,
+            ttl,
+        )
+        .map_err(|e| ClientError::Decode(e.to_string()))
+}
+pub(crate) fn parse_cached<T: for<'de> Deserialize<'de>>(
+    cache: &Cache,
+    key: &str,
+) -> Result<Option<T>, ClientError> {
+    cache
+        .get_fresh(key)
+        .map_err(|e| ClientError::Decode(e.to_string()))
+        .and_then(|v| {
+            v.map(|s| serde_json::from_str(&s).map_err(|e| ClientError::Decode(e.to_string())))
+                .transpose()
+        })
+}
+pub(crate) fn url_encode(value: &str) -> String {
+    url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
+}
+pub fn clean(value: &str, max: usize) -> (String, bool) {
+    let s = sanitize_untrusted(value, max);
+    (scrub_secrets(&s.text), s.injection_suspected)
+}
+pub(crate) fn client(cfg: &RuntimeConfig) -> Result<SafeHttpClient, ClientError> {
+    Ok(SafeHttpClient::new(cfg.search_url.as_deref())?)
+}
+pub(crate) fn online(profile: PrivacyProfile) -> bool {
+    profile != PrivacyProfile::Offline
+}
+pub(crate) fn github_repo_slug(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    let candidate = if let Some(rest) = s.strip_prefix("git@github.com:") {
+        format!("https://github.com/{rest}")
+    } else {
+        let stripped = s.strip_prefix("git+").unwrap_or(s);
+        if stripped.starts_with("github.com/") {
+            format!("https://{stripped}")
+        } else {
+            stripped.to_owned()
+        }
+    };
+    let url = url::Url::parse(&candidate).ok()?;
+    let host = url.host_str()?.to_ascii_lowercase();
+    if host != "github.com" && host != "www.github.com" {
+        return None;
+    }
+    let mut segments = url.path_segments()?.filter(|p| !p.is_empty());
+    let owner = segments.next()?;
+    let repo = segments.next()?.trim_end_matches(".git");
+    if repo.is_empty() {
+        return None;
+    }
+    let slug = format!("{owner}/{repo}");
+    validate_repo_slug(&slug).ok().map(|_| slug)
+}

@@ -1,0 +1,342 @@
+pub mod http;
+pub mod stdio;
+
+use crate::config::PrivacyProfile;
+use crate::engine::{
+    AlternativesParams, CompareParams, DiscoverParams, Engine, EngineError, InspectParams,
+    VerifyParams,
+};
+use crate::security::scrub_secrets;
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+const PROTOCOL_VERSION: &str = "2024-11-05";
+
+pub async fn handle_jsonrpc_line(engine: &Engine, line: &str) -> Option<Value> {
+    match serde_json::from_str::<Value>(line) {
+        Ok(v) => handle_request(engine, v).await,
+        Err(e) => Some(json!({
+            "jsonrpc": "2.0",
+            "id": Value::Null,
+            "error": {"code": -32700, "message": format!("parse error: {}", scrub_secrets(&e.to_string()))}
+        })),
+    }
+}
+
+pub async fn handle_request(engine: &Engine, req: Value) -> Option<Value> {
+    let Some(obj) = req.as_object() else {
+        return Some(json!({
+            "jsonrpc": "2.0",
+            "id": Value::Null,
+            "error": {"code": -32600, "message": "invalid request: expected object"}
+        }));
+    };
+    obj.get("id")?;
+    let id = obj.get("id").cloned().unwrap_or(Value::Null);
+    let method = obj
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+
+    let outcome: Result<Value, (i64, String)> = match method {
+        "initialize" => Ok(json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "mekiki", "version": env!("CARGO_PKG_VERSION")}
+        })),
+        "ping" => Ok(json!({})),
+        "tools/list" => Ok(tools_list()),
+        "tools/call" => Ok(call_tool(engine, obj).await),
+        _ => Err((-32601, format!("method not found: {method}"))),
+    };
+
+    Some(match outcome {
+        Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+        Err((code, message)) => {
+            json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+        }
+    })
+}
+
+fn tools_list() -> Value {
+    json!({
+        "tools": [
+            {
+                "name": "oss_discover",
+                "description": "Discover open-source candidates for a technical query across GitHub, Hacker News, and an optional self-hosted web search. Returns scored, deduplicated candidates with risk flags.",
+                "inputSchema": input_schema(
+                    json!({
+                        "query": {"type": "string", "description": "Cleaned, abstract technical query (no secrets, paths, or private data)"},
+                        "language": {"type": "string", "description": "Optional language filter, e.g. Rust, TypeScript, Python"},
+                        "profile": {"type": "string", "enum": ["production-safe", "fast-modern", "minimal-deps"], "description": "Scoring profile"},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 30, "description": "Maximum candidates to return (default 10)"},
+                        "privacy": {"type": "string", "enum": ["strict", "self-hosted", "standard", "offline"], "description": "Optional per-call privacy override"}
+                    }),
+                    &["query"]
+                )
+            },
+            {
+                "name": "oss_compare",
+                "description": "Compare 1-8 GitHub repositories side by side: maintenance, adoption, community, readiness, license, install hooks, registry identity, and dependency signals.",
+                "inputSchema": input_schema(
+                    json!({
+                        "repos": {"type": "array", "items": {"type": "string"}, "description": "Repository slugs in owner/repo form"},
+                        "repo": {"type": "string", "description": "Single repository slug alternative to repos"},
+                        "profile": {"type": "string", "enum": ["production-safe", "fast-modern", "minimal-deps"]},
+                        "privacy": {"type": "string", "enum": ["strict", "self-hosted", "standard", "offline"]}
+                    }),
+                    &[]
+                )
+            },
+            {
+                "name": "oss_inspect",
+                "description": "Deep read-only inspection of one GitHub repository: file tree, manifest files, issues, releases, and prompt-injection screening. Never clones or builds code.",
+                "inputSchema": input_schema(
+                    json!({
+                        "repo": {"type": "string", "description": "Repository slug in owner/repo form"},
+                        "topic": {"type": "string", "description": "Optional keyword filter for issues"},
+                        "file": {"type": "array", "items": {"type": "string"}, "description": "Optional repository-relative file paths to fetch"},
+                        "files": {"type": "array", "items": {"type": "string"}, "description": "Alias for file"},
+                        "privacy": {"type": "string", "enum": ["strict", "self-hosted", "standard", "offline"]}
+                    }),
+                    &["repo"]
+                )
+            },
+            {
+                "name": "oss_verify",
+                "description": "Final anti-slopsquatting verification gate for a package or repository: registry existence, repository backlink, package age vs downloads, known vulnerabilities, OpenSSF Scorecard, license, and install hooks.",
+                "inputSchema": input_schema(
+                    json!({
+                        "target": {"type": "string", "description": "Package name or owner/repo slug to verify"},
+                        "package": {"type": "string", "description": "Package name (alternative to target)"},
+                        "repo": {"type": "string", "description": "GitHub repository slug to cross-check, or target shorthand"},
+                        "ecosystem": {"type": "string", "enum": ["github", "crates", "npm", "pypi", "rubygems", "go", "auto"], "description": "Ecosystem hint (default auto)"},
+                        "privacy": {"type": "string", "enum": ["strict", "self-hosted", "standard", "offline"]}
+                    }),
+                    &[]
+                )
+            },
+            {
+                "name": "oss_alternatives",
+                "description": "Find open-source alternatives to a target repository or package. Derives search queries from the target, then returns scored, deduplicated alternatives with risk flags, plus Hacker News and web mentions.",
+                "inputSchema": input_schema(
+                    json!({
+                        "target": {"type": "string", "description": "Target repository slug in owner/repo form, or a descriptive name/package to find alternatives for"},
+                        "language": {"type": "string", "description": "Optional language filter, e.g. Rust, TypeScript, Python"},
+                        "profile": {"type": "string", "enum": ["production-safe", "fast-modern", "minimal-deps"], "description": "Scoring profile"},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 20, "description": "Maximum alternatives to return (default 8)"},
+                        "privacy": {"type": "string", "enum": ["strict", "self-hosted", "standard", "offline"], "description": "Optional per-call privacy override"}
+                    }),
+                    &["target"]
+                )
+            }
+        ]
+    })
+}
+
+fn input_schema(properties: Value, required: &[&str]) -> Value {
+    json!({
+        "type": "object",
+        "properties": properties,
+        "required": required,
+        "additionalProperties": true
+    })
+}
+
+async fn call_tool(engine: &Engine, req_obj: &serde_json::Map<String, Value>) -> Value {
+    let params = req_obj.get("params").cloned().unwrap_or_else(|| json!({}));
+    let name = params
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let arguments = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+
+    let scoped;
+    let engine = match privacy_override(&arguments) {
+        Ok(Some(profile)) => {
+            if privacy_rank(profile) < privacy_rank(engine.cfg.privacy) {
+                return error_result("cannot relax configured privacy profile");
+            }
+            if profile == engine.cfg.privacy {
+                engine
+            } else {
+                let mut cfg = engine.cfg.clone();
+                cfg.privacy = profile;
+                scoped = Engine::with_cache(cfg, Arc::clone(&engine.cache));
+                &scoped
+            }
+        }
+        Ok(None) => engine,
+        Err(msg) => return error_result(&msg),
+    };
+
+    let result: Result<Value, String> = match name {
+        "oss_discover" => run_discover(engine, arguments).await,
+        "oss_compare" => run_compare(engine, arguments).await,
+        "oss_inspect" => run_inspect(engine, arguments).await,
+        "oss_verify" => run_verify(engine, arguments).await,
+        "oss_alternatives" => run_alternatives(engine, arguments).await,
+        _ => Err(format!("unknown tool: {name}")),
+    };
+
+    match result {
+        Ok(value) => ok_result(value),
+        Err(msg) => error_result(&msg),
+    }
+}
+
+fn privacy_rank(profile: PrivacyProfile) -> u8 {
+    match profile {
+        PrivacyProfile::Standard => 0,
+        PrivacyProfile::SelfHosted => 1,
+        PrivacyProfile::Strict => 2,
+        PrivacyProfile::Offline => 3,
+    }
+}
+
+fn privacy_override(arguments: &Value) -> Result<Option<PrivacyProfile>, String> {
+    let Some(raw) = arguments.get("privacy").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    match raw.to_ascii_lowercase().replace(['_', '-'], "").as_str() {
+        "strict" => Ok(Some(PrivacyProfile::Strict)),
+        "selfhosted" => Ok(Some(PrivacyProfile::SelfHosted)),
+        "standard" => Ok(Some(PrivacyProfile::Standard)),
+        "offline" => Ok(Some(PrivacyProfile::Offline)),
+        _ => Err(format!("invalid privacy profile: {raw}")),
+    }
+}
+
+fn parse_args<T: for<'de> serde::Deserialize<'de>>(arguments: Value) -> Result<T, String> {
+    serde_json::from_value(arguments).map_err(|e| format!("invalid tool arguments: {e}"))
+}
+
+async fn run_discover(engine: &Engine, arguments: Value) -> Result<Value, String> {
+    let params: DiscoverParams = parse_args(arguments)?;
+    let result = engine
+        .discover(params)
+        .await
+        .map_err(|e| engine_error_text(&e))?;
+    serde_json::to_value(&result).map_err(|e| e.to_string())
+}
+
+async fn run_compare(engine: &Engine, arguments: Value) -> Result<Value, String> {
+    let mut params: CompareParams = parse_args(arguments.clone())?;
+    if params.repos.is_empty() {
+        params.repos = repo_list_arg(&arguments);
+    }
+    let result = engine
+        .compare(params)
+        .await
+        .map_err(|e| engine_error_text(&e))?;
+    serde_json::to_value(&result).map_err(|e| e.to_string())
+}
+
+fn repo_list_arg(arguments: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(arr) = arguments.get("repos").and_then(Value::as_array) {
+        out.extend(arr.iter().filter_map(Value::as_str).map(str::to_owned));
+    }
+    match arguments.get("repo") {
+        Some(Value::String(s)) => out.push(s.clone()),
+        Some(Value::Array(arr)) => {
+            out.extend(arr.iter().filter_map(Value::as_str).map(str::to_owned));
+        }
+        _ => {}
+    }
+    out
+}
+
+async fn run_inspect(engine: &Engine, arguments: Value) -> Result<Value, String> {
+    let mut args = arguments;
+    let repo = take_string(&mut args, "repo");
+    let topic = take_string(&mut args, "topic");
+    let files = take_string_list(&mut args, "file")
+        .into_iter()
+        .chain(take_string_list(&mut args, "files"))
+        .collect();
+    let Some(repo) = repo else {
+        return Err("missing required argument: repo".to_owned());
+    };
+    let params = InspectParams { repo, topic, files };
+    let result = engine
+        .inspect(params)
+        .await
+        .map_err(|e| engine_error_text(&e))?;
+    serde_json::to_value(&result).map_err(|e| e.to_string())
+}
+
+fn take_string(args: &mut Value, key: &str) -> Option<String> {
+    args.as_object_mut()
+        .and_then(|o| o.remove(key))
+        .and_then(|v| v.as_str().map(str::to_owned))
+}
+
+fn take_string_list(args: &mut Value, key: &str) -> Vec<String> {
+    let Some(v) = args.as_object_mut().and_then(|o| o.remove(key)) else {
+        return Vec::new();
+    };
+    match v {
+        Value::String(s) => vec![s],
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+async fn run_alternatives(engine: &Engine, arguments: Value) -> Result<Value, String> {
+    let params: AlternativesParams = parse_args(arguments)?;
+    let result = engine
+        .alternatives(params)
+        .await
+        .map_err(|e| engine_error_text(&e))?;
+    serde_json::to_value(&result).map_err(|e| e.to_string())
+}
+
+async fn run_verify(engine: &Engine, arguments: Value) -> Result<Value, String> {
+    let obj = arguments.as_object().cloned().unwrap_or_default();
+    let get = |key: &str| obj.get(key).and_then(Value::as_str).map(str::to_owned);
+    let target = get("target")
+        .or_else(|| get("package"))
+        .or_else(|| get("repo"));
+    let repo = get("repo");
+    let Some(target) = target else {
+        return Err("missing required argument: target (or package/repo)".to_owned());
+    };
+    let params = VerifyParams {
+        target,
+        ecosystem: get("ecosystem"),
+        repo,
+    };
+    let result = engine
+        .verify(params)
+        .await
+        .map_err(|e| engine_error_text(&e))?;
+    serde_json::to_value(&result).map_err(|e| e.to_string())
+}
+
+fn engine_error_text(err: &EngineError) -> String {
+    scrub_secrets(&err.to_string())
+}
+
+fn ok_result(value: Value) -> Value {
+    let text = serde_json::to_string_pretty(&value).unwrap_or_default();
+    json!({
+        "content": [{"type": "text", "text": text}],
+        "structuredContent": value,
+        "isError": false
+    })
+}
+
+fn error_result(message: &str) -> Value {
+    json!({
+        "content": [{"type": "text", "text": scrub_secrets(message)}],
+        "isError": true
+    })
+}
