@@ -73,7 +73,7 @@ mekiki serve --host 127.0.0.1 --port 18790 --idle-timeout 1800
 
 The daemon serves `/mcp` and `/healthz`, protecting `/mcp` requests with a Bearer token stored with mode `0600` at `~/.config/mekiki/daemon.token` on Linux and other Unix systems, and at `~/Library/Application Support/mekiki/daemon.token` on macOS. Set `MEKIKI_TOKEN_FILE` to change the location.
 
-To supplement discovery with self-hosted search, point `MEKIKI_SEARCH_URL` at a RustXNG or SearXNG instance. Engines default to `github,hackernews,reddit` and can be changed with `MEKIKI_SEARCH_ENGINES`.
+To supplement discovery with self-hosted search, point `MEKIKI_SEARCH_URL` at a RustXNG or SearXNG instance. Engines default to `github,hackernews,reddit` and can be changed with `MEKIKI_SEARCH_ENGINES`. Note that `mekiki` works standalone using GitHub, HN Algolia, `deps.dev`, and package registries directly, so `MEKIKI_SEARCH_URL` is optional; if the configured search instance is unreachable, it falls back to GitHub and Hacker News without failing the search.
 
 ## Security and privacy
 

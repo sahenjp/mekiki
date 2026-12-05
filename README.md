@@ -73,7 +73,7 @@ mekiki serve --host 127.0.0.1 --port 18790 --idle-timeout 1800
 
 デーモンは `/mcp` と `/healthz` を提供し、`/mcp` へのリクエストを Bearer トークンで保護します。トークンは Linux では `~/.config/mekiki/daemon.token`、macOS では `~/Library/Application Support/mekiki/daemon.token` に 0600 で保存され、`MEKIKI_TOKEN_FILE` で保存先を変えられます。
 
-`MEKIKI_SEARCH_URL` に RustXNG または SearXNG の URL を設定すると、セルフホストの検索で候補を補強できます。検索エンジンは `MEKIKI_SEARCH_ENGINES` で変更でき、既定値は `github,hackernews,reddit` です。
+`MEKIKI_SEARCH_URL` に RustXNG または SearXNG の URL を設定すると、セルフホストの検索で候補を補強できます。検索エンジンは `MEKIKI_SEARCH_ENGINES` で変更でき、既定値は `github,hackernews,reddit` です。なお、`mekiki` は GitHub、HN Algolia、`deps.dev`、各パッケージレジストリを直接参照して単体で動作するため、この設定は任意であり、設定した検索インスタンスに接続できないときは GitHub と Hacker News の結果に切り替えて検索を続けます。
 
 ## 安全性とプライバシー
 
