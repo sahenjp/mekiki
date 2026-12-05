@@ -42,6 +42,8 @@ fn dlp_queries_and_secrets() {
         synthetic("wh", "sec_abcdefghijklmnopqrstuvwxyz0123456789"),
         synthetic("sh", "pat_abcdefghijklmnopqrstuvwxyz0123456789"),
         synthetic("AK", "IA1234567890ABCDEF"),
+        synthetic("AS", "IA1234567890ABCDEF"),
+        synthetic("AI", "zaSyDaGmWKa4JsXZ-HjGw7ISLn1234567890123"),
         synthetic("ey", "Jabc.eyJdef.eyJghi"),
         synthetic("-----BEGIN RSA ", "PRIVATE KEY-----"),
         synthetic("-----BEGIN OPENSSH ", "PRIVATE KEY-----"),
@@ -89,6 +91,7 @@ fn dlp_rejects_local_paths_without_blocking_repo_slugs() {
         "/private/var/log",
         "/proc/self/environ",
         r"D:\secrets\env",
+        "D:/secrets/env",
         r"\\fileserver\share\key",
     ] {
         assert_eq!(validate_query(path, &p), Err(DlpError::LocalPath), "{path}");
@@ -119,10 +122,12 @@ fn slug_paths() {
         "./foo",
         "foo/.",
         "../foo",
-        &format!("{}/repo", "a".repeat(120)),
+        &format!("{}/repo", "a".repeat(145)),
     ] {
         assert!(validate_repo_slug(bad).is_err(), "{bad}");
     }
+    let long_valid = format!("{}/{}", "a".repeat(30), "b".repeat(80));
+    assert!(validate_repo_slug(&long_valid).is_ok());
     assert!(validate_repo_file_path("../etc/passwd").is_err());
     for bad in [
         "src/lib.rs?raw=1",
@@ -236,4 +241,17 @@ fn cache_lifecycle() {
     assert_eq!(c.stats().unwrap().entries, 1);
     c.clear().unwrap();
     assert_eq!(c.stats().unwrap().entries, 0);
+}
+
+#[test]
+fn network_blocks_ipv6_mapped_metadata_link_local_and_userinfo() {
+    assert!(SafeHttpClient::new(Some("http://[::ffff:169.254.169.254]/")).is_err());
+    assert!(SafeHttpClient::new(Some("http://[::ffff:0.0.0.0]/")).is_err());
+    assert!(SafeHttpClient::new(Some("http://[fe80::1]/")).is_err());
+    let c = SafeHttpClient::new(None).unwrap();
+    assert!(
+        c.check("https://user:pass@api.github.com/repos/a/b")
+            .is_err()
+    );
+    assert!(c.check("http://[fc00::1]/").is_err());
 }

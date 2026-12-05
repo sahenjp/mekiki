@@ -42,6 +42,8 @@ fn patterns() -> &'static [Regex] {
             r"\b(?:sk|rk)[-_](?:live|test|proj|ant)[-_][A-Za-z0-9]{16,}",
             r"\bsk-[A-Za-z0-9_-]{20,}",
             r"AKIA[0-9A-Z]{16}",
+            r"ASIA[0-9A-Z]{16}",
+            r"AIza[0-9A-Za-z_-]{35}",
             r"xox[baprs]-[A-Za-z0-9-]+",
             r"glpat-[A-Za-z0-9_\-]+",
             r"(?is)-----BEGIN [A-Z ]*PRIVATE KEY-----",
@@ -59,7 +61,7 @@ fn local_path_pattern() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
         Regex::new(
-            r"(?i)(?:/home/|/users/|/etc/|/var/|/tmp/|/root/|/private/|/proc/|/sys/|/opt/|/usr/|/mnt/|/volumes/|~/|~\\|\b[a-z]:\\|\\\\[a-z0-9_.-]+\\)",
+            r"(?i)(?:/home/|/users/|/etc/|/var/|/tmp/|/root/|/private/|/proc/|/sys/|/opt/|/usr/|/mnt/|/volumes/|~/|~\\|\b[a-z]:[/\\]|\\\\[a-z0-9_.-]+\\)",
         )
         .unwrap()
     })
@@ -142,7 +144,7 @@ pub fn validate_safe_arg(value: &str, cfg: &DlpPolicy) -> Result<String, DlpErro
     Ok(value.trim().to_owned())
 }
 pub fn validate_repo_slug(slug: &str) -> Result<(String, String), DlpError> {
-    if slug.chars().count() > 100
+    if slug.chars().count() > 140
         || slug.contains("..")
         || slug.matches('/').count() != 1
         || slug.chars().any(|c| c.is_control())
