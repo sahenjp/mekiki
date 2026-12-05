@@ -2,50 +2,80 @@
 
 日本語 | [English](README.en.md)
 
-`mekiki` v0.2.0 は、OSS の候補探索、比較、非クローン調査、スロップスクワッティング検証を行う MIT ライセンスの単一 Rust バイナリです。読み取り専用で動作し、パッケージを自動インストールしません。
+コーディングエージェントがライブラリを記憶だけから選ぶと、更新の止まったリポジトリや、実在しないパッケージ (スロップスクワッティング) を勧めてしまうことがあります。mekiki (目利き) は、GitHub、パッケージレジストリ (crates.io / npm / PyPI / RubyGems / Go は `go.mod` 経由)、deps.dev、Hacker News にその場で問い合わせて、検証済みの事実を元に OSS を選ぶための単一バイナリです。MCP サーバー、CLI、Agent Skill (`skills/mekiki`) のどれの形でも動きます。
 
-名前の由来は 目利き (mekiki) で、古いパッケージやスロップスクワッティングの偽パッケージから本物の OSS を見分ける鋭い目を意味します。
+## 何ができるか
 
-## クイックスタート
+| コマンド | MCP ツール | できること |
+|---|---|---|
+| `discover` | `oss_discover` | GitHub を並列検索し、HN と Web の結果で補って、関連性スコア付きの候補を一覧にします |
+| `compare` | `oss_compare` | 最大 8 リポジトリを Stars / License / Release / Downloads / Transitive Deps / CVEs / OpenSSF Scorecard で並べて比較します。`--html` や `report` で単一 HTML の比較表も出力します |
+| `inspect` | `oss_inspect` | クローンせずに、ツリー、マニフェスト、`CHANGELOG.md`、Issue を確認します |
+| `verify` | `oss_verify` | 実在確認、レジストリとの紐づき、作成からの経過日数とダウンロード数によるスロップスクワッティング検知、deprecated / yanked、CVE、Scorecard、インストールフックを一度に検証します |
+| `alternatives` | `oss_alternatives` | 古い、重い、アーカイブ済みのライブラリの代わりに、保守されている候補を探します |
 
-```sh
-cargo install --path .
-mekiki mcp
-mekiki discover --query "Rust async HTTP client"
-mekiki compare owner/repo owner/other
-mekiki inspect owner/repo
-mekiki verify owner/repo
-mekiki alternatives owner/repo --language Rust
-mekiki report
+## 出力イメージ
+
+```console
+$ mekiki compare tokio-rs/tokio BurntSushi/rust-csv
+# OSS comparison (profile: production-safe, privacy: Standard)
+
+| # | Repository | Score | Stars | License | Latest | Downloads | Deps | CVEs | Scorecard | Risk flags |
+|---|---|---:|---:|---|---|---:|---:|---:|---:|---|
+| 1 | tokio-rs/tokio | 92.2 | 33943 | MIT | tokio-1.54.1 | 1297M | 0 | 0 | 6.9 | - |
+| 2 | BurntSushi/rust-csv | 75.5 | 1968 | Unlicense | 1.4.0 | 312.6M | 0 | 0 | 3.2 | - |
 ```
 
-永続 daemon は次のように起動します。
+## インストール
+
+[GitHub Releases](https://github.com/sahenjp/mekiki/releases/latest) からビルド済みバイナリをダウンロードできます。Linux x86_64 / arm64、macOS arm64、Windows x86_64 用のバイナリと `SHA256SUMS.txt` を公開しています。
+
+ソースからビルドする場合は、Rust のツールチェインを使います。
+
+```sh
+cargo install --git https://github.com/sahenjp/mekiki
+# またはクローンしたディレクトリで
+cargo install --path .
+```
+
+GitHub API の認証には、`GITHUB_TOKEN` か `GH_TOKEN` を環境変数に設定するか、`gh auth login` を済ませておいてください。認証があると GraphQL のバッチ取得で多くのメタデータを取れます。設定がなければ無認証の REST API にフォールバックし、60 リクエスト/時の制限がかかります。
+
+## 使い方
+
+```sh
+mekiki discover "Rust async HTTP client" --language Rust
+mekiki compare tokio-rs/tokio BurntSushi/rust-csv
+mekiki inspect tokio-rs/tokio
+mekiki verify serde --ecosystem crates
+mekiki alternatives BurntSushi/rust-csv --language Rust
+mekiki report tokio-rs/tokio BurntSushi/rust-csv --out report.html
+```
+
+どのコマンドも `--json` を付けると JSON で結果を返します。`mekiki doctor` で環境と接続先を診断できます。
+
+## MCP サーバーと Agent Skill
+
+`mekiki mcp` は標準入出力で MCP サーバーを起動します。`mekiki setup --client all` は、Claude Code、Codex、Cursor、Claude Desktop に登録するための設定スニペットを表示します (`claude-code`、`codex`、`cursor`、`claude-desktop` を個別に指定できます)。
+
+Agent Skill の `skills/mekiki` を、使っているハーネスのスキルディレクトリに置くと、選定手順と照会のガイドが組み込まれます。
+
+常駐させたいときは HTTP デーモンを使います。
 
 ```sh
 mekiki serve --host 127.0.0.1 --port 18790 --idle-timeout 1800
 ```
 
-MCP は標準入力と標準出力を使います。daemon は `/mcp` と `/healthz` を提供し、インストールごとの Bearer トークンを Linux では `~/.config/mekiki/daemon.token`、macOS では `~/Library/Application Support/mekiki/daemon.token` に `0600` で保存します。`MEKIKI_TOKEN_FILE` で保存先を変更できます。Claude Code、Codex、Cursor、Claude Desktop などの MCP クライアントへの登録用に、`mekiki setup --client all` は貼り付け可能な設定スニペットを表示します（個別には `claude-code`、`codex`、`cursor`、`claude-desktop`）。ユーザー設定ファイルは編集しません。`skills/mekiki` をスキルディレクトリとして配置します。RustXNG または SearXNG は `MEKIKI_SEARCH_URL` で有効化できます。検索エンジンは `MEKIKI_SEARCH_ENGINES`（任意、既定値 `github,hackernews,reddit`）で上書きできます。
+デーモンは `/mcp` と `/healthz` を提供し、Bearer トークンで保護します。トークンは Linux では `~/.config/mekiki/daemon.token`、macOS では `~/Library/Application Support/mekiki/daemon.token` に 0600 で保存され、`MEKIKI_TOKEN_FILE` で保存先を変えられます。
 
-`mekiki report` と `mekiki compare --html report.html` は、依存を持たない自己完結型の HTML 比較レポートを出力します。探索では raw と core の GitHub 検索を並列実行し、HN と Web の slug を関連性で絞り込んで補完します。compare の表には Stars、License、Release、Downloads、Transitive Deps、CVEs、OpenSSF Scorecard を表示します。verify は npm 月間ダウンロード数と deprecated または yanked パッケージを検出し、inspect は利用可能な `CHANGELOG.md` を調査します。Scorecard の既定警告閾値は `min_scorecard_warn = 6.0` です。
+`MEKIKI_SEARCH_URL` に RustXNG または SearXNG の URL を設定すると、セルフホストの検索で候補を補強できます。検索エンジンは `MEKIKI_SEARCH_ENGINES` で変更でき、既定値は `github,hackernews,reddit` です。
 
-## コマンドと安全性
+## 安全性とプライバシー
 
-5 つの MCP ツールは `oss_discover`、`oss_compare`、`oss_inspect`、`oss_verify`、`oss_alternatives` です。`oss_alternatives` はレガシー、アーカイブ済み、または肥大化したライブラリの保守されている代替を同じエコシステム内で提案します。GitHub、HN Algolia、任意の RustXNG または SearXNG、deps.dev、各レジストリの情報を組み合わせます。対象エコシステムは Cargo（crates.io）、npm（registry.npmjs.org）、PyPI（pypi.org）、RubyGems（rubygems.org）、Go（`go.mod` のモジュール抽出と deps.dev）です。脆弱性シグナルは deps.dev の `advisoryKeys` と OpenSSF Scorecard から取得し、OSV API を直接呼び出しません。`MEKIKI_SEARCH_URL` で検索 endpoint を指定できます。
-
-GitHub には `GITHUB_TOKEN` または `GH_TOKEN` を設定するか、`gh auth login` を実行してください。未認証のフォールバックでは REST API の 60 requests/hour 制限が適用され、GraphQL は使えないため、メタデータが少なくなり、レート制限に達しやすくなります。MCP 呼び出しごとの `privacy` 指定は、サーバー設定より厳しくする場合だけ有効です。より緩いプロファイルへの変更はできません。
-
-5 層のゼロ流出設計は、送信 DLP、受信プロンプトインジェクション除去、読み取り専用実行、localhost daemon 防御、`strict`・`self-hosted`・`standard`・`offline` のプライバシープロファイルで構成されます。詳細は [SECURITY.md](SECURITY.md) を参照してください。
-
-```mermaid
-flowchart LR
-  A[CLI or MCP] --> B[mekiki Rust binary]
-  B --> C[GitHub and HN]
-  B --> D[deps.dev OSV Scorecard registries]
-  B --> E[DLP and sanitizer]
-  E --> F[shortlist report]
-```
+- 送信時には、秘密情報、トークン、ローカルパス、メールアドレス、プライベート IP を含むクエリをブロックし、クエリの長さを 200 文字までに制限します。リクエスト先は固定の allowlist に限られ、リダイレクトは無効です。
+- 受信したテキストからは、HTML コメント、不可視 Unicode (Tag Block 文字を含む)、画像ビーコンを除去します。プロンプトインジェクションのパターンを見つけたらフラグを付けて隔離し、キャッシュに残す前に秘密情報の形をした文字列を消去します。
+- プライバシープロファイルは `standard`、`self-hosted`、`strict`、`offline` の 4 種類です。MCP 呼び出しごとの `privacy` 指定は、サーバーの設定より厳しくする方向にだけ有効です。
+- 脅威モデルと残る限界の詳細は [SECURITY.md](SECURITY.md) にあります。
 
 ## ライセンス
 
-MIT License。詳細は [LICENSE](LICENSE) を参照してください。
+MIT ライセンスです。詳細は [LICENSE](LICENSE) を参照してください。

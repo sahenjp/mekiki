@@ -2,50 +2,80 @@
 
 [日本語](README.md) | English
 
-`mekiki` v0.2.0 is a MIT-licensed single Rust binary for OSS discovery, comparison, non-clone inspection, and anti-slopsquatting verification. It is read-only and never installs packages automatically.
+When coding agents pick libraries from memory, they suggest stale repositories or packages that do not exist at all (slopsquatting). mekiki (目利き, a connoisseur's eye) fetches live evidence from GitHub, package registries (crates.io, npm, PyPI, RubyGems, and Go via `go.mod`), deps.dev, and Hacker News in a single shot, so agents and developers can choose OSS on verified facts. It ships as a single binary that works as an MCP server, a CLI, and an Agent Skill (`skills/mekiki`).
 
-The name comes from 目利き (mekiki): a sharp eye for judging real OSS apart from stale or slopsquatted packages.
+## What it does
+
+| Command | MCP tool | What you get |
+|---|---|---|
+| `discover` | `oss_discover` | Parallel GitHub search, backfilled with HN and web hits, scored for relevance |
+| `compare` | `oss_compare` | Side-by-side comparison of up to 8 repos (Stars / License / Release / Downloads / Transitive Deps / CVEs / OpenSSF Scorecard); `--html` and `report` also write a single-file HTML table |
+| `inspect` | `oss_inspect` | Tree, manifests, `CHANGELOG.md`, and issues without cloning |
+| `verify` | `oss_verify` | One-shot check for existence, registry backlink, age and downloads (slopsquatting detection), deprecated / yanked status, CVEs, Scorecard, and install hooks |
+| `alternatives` | `oss_alternatives` | Maintained replacements for legacy, heavy, or archived libraries |
+
+## Example output
+
+```console
+$ mekiki compare tokio-rs/tokio BurntSushi/rust-csv
+# OSS comparison (profile: production-safe, privacy: Standard)
+
+| # | Repository | Score | Stars | License | Latest | Downloads | Deps | CVEs | Scorecard | Risk flags |
+|---|---|---:|---:|---|---|---:|---:|---:|---:|---|
+| 1 | tokio-rs/tokio | 92.2 | 33943 | MIT | tokio-1.54.1 | 1297M | 0 | 0 | 6.9 | - |
+| 2 | BurntSushi/rust-csv | 75.5 | 1968 | Unlicense | 1.4.0 | 312.6M | 0 | 0 | 3.2 | - |
+```
+
+## Install
+
+Grab a prebuilt binary from [GitHub Releases](https://github.com/sahenjp/mekiki/releases/latest): Linux x86_64 and arm64, macOS arm64, and Windows x86_64, each with a `SHA256SUMS.txt`.
+
+Or build from source with a Rust toolchain:
+
+```sh
+cargo install --git https://github.com/sahenjp/mekiki
+# or, from a clone:
+cargo install --path .
+```
+
+For GitHub authentication, set `GITHUB_TOKEN` or `GH_TOKEN`, or run `gh auth login`. With credentials, mekiki batches metadata over GraphQL. Without them, it falls back to unauthenticated REST limited to 60 requests per hour, with reduced metadata.
 
 ## Quick start
 
 ```sh
-cargo install --path .
-mekiki mcp
-mekiki discover --query "Rust async HTTP client"
-mekiki compare owner/repo owner/other
-mekiki inspect owner/repo
-mekiki verify owner/repo
-mekiki alternatives owner/repo --language Rust
-mekiki report
+mekiki discover "Rust async HTTP client" --language Rust
+mekiki compare tokio-rs/tokio BurntSushi/rust-csv
+mekiki inspect tokio-rs/tokio
+mekiki verify serde --ecosystem crates
+mekiki alternatives BurntSushi/rust-csv --language Rust
+mekiki report tokio-rs/tokio BurntSushi/rust-csv --out report.html
 ```
 
-Run the persistent daemon with:
+Every command accepts `--json` for machine-readable output. Run `mekiki doctor` to check your environment and connectivity.
+
+## MCP server and Agent Skill
+
+`mekiki mcp` runs the MCP server over stdio. `mekiki setup --client all` prints ready-to-paste config snippets for Claude Code, Codex, Cursor, and Claude Desktop (individually: `claude-code`, `codex`, `cursor`, `claude-desktop`).
+
+To use the Agent Skill, drop `skills/mekiki` into your harness's skills directory, or install it via the bundled `.claude-plugin/`.
+
+For a persistent daemon:
 
 ```sh
 mekiki serve --host 127.0.0.1 --port 18790 --idle-timeout 1800
 ```
 
-MCP uses stdio. The daemon exposes `/mcp` and `/healthz` and stores a per-install Bearer token at `~/.config/mekiki/daemon.token` on Linux and other Unix systems, or `~/Library/Application Support/mekiki/daemon.token` on macOS, with mode `0600`. Set `MEKIKI_TOKEN_FILE` to choose another location. Register `mekiki mcp` as an MCP server in Claude Code, Codex, Cursor, or another MCP host. `mekiki setup --client all` prints ready-to-paste snippets for Claude Code, Codex, Cursor, and Claude Desktop (or use `claude-code`, `codex`, `cursor`, or `claude-desktop` individually); it does not edit client configuration files. Install `skills/mekiki` as the selection skill. RustXNG or SearXNG can be enabled with `MEKIKI_SEARCH_URL`. Override the search engines with optional `MEKIKI_SEARCH_ENGINES`; the default is `github,hackernews,reddit`.
+The daemon serves `/mcp` and `/healthz` behind a Bearer token stored with mode `0600` at `~/.config/mekiki/daemon.token` on Linux and other Unix systems, and at `~/Library/Application Support/mekiki/daemon.token` on macOS. Set `MEKIKI_TOKEN_FILE` to choose another location.
 
-`mekiki report` and `mekiki compare --html report.html` write a self-contained HTML comparison report with no external dependencies. Discovery runs raw and core GitHub searches in parallel, then backfills HN and web slugs with relevance-gated scoring. Compare reports include Stars, License, Release, Downloads, Transitive Deps, CVEs, and OpenSSF Scorecard. Verify reports include npm monthly downloads and deprecated or yanked package detection. Inspect reads `CHANGELOG.md` when available. The default Scorecard warning threshold is `min_scorecard_warn = 6.0`.
+To boost discovery with a self-hosted search, point `MEKIKI_SEARCH_URL` at a RustXNG or SearXNG instance. Engines default to `github,hackernews,reddit` and can be changed with `MEKIKI_SEARCH_ENGINES`.
 
-## Commands and security
+## Security and privacy
 
-The five MCP tools are `oss_discover`, `oss_compare`, `oss_inspect`, `oss_verify`, and `oss_alternatives`. `oss_alternatives` suggests maintained replacements for legacy, archived, or bloated libraries within the same ecosystem. They combine GitHub, HN Algolia, optional search, deps.dev, and package registry metadata. Supported ecosystems are Cargo (crates.io), npm (registry.npmjs.org), PyPI (pypi.org), RubyGems (rubygems.org), and Go (`go.mod` module extraction plus deps.dev). Vulnerability signals come from deps.dev `advisoryKeys` and OpenSSF Scorecard; the service does not call the OSV API directly.
-
-For GitHub authentication, set `GITHUB_TOKEN` or `GH_TOKEN`, or run `gh auth login`. Without credentials, the fallback is limited to 60 unauthenticated REST requests per hour. GraphQL is unavailable in that mode, so metadata is reduced and rate-limit failures are more likely. Per-call MCP `privacy` overrides can only tighten the server's configured privacy profile; they cannot relax it.
-
-The five-layer zero-exfiltration design covers outbound DLP, inbound prompt-injection sanitization, strict read-only execution, localhost daemon hardening, and the `strict`, `self-hosted`, `standard`, and `offline` privacy profiles. See [SECURITY.md](SECURITY.md).
-
-```mermaid
-flowchart LR
-  A[CLI or MCP] --> B[mekiki Rust binary]
-  B --> C[GitHub and HN]
-  B --> D[deps.dev OSV Scorecard registries]
-  B --> E[DLP and sanitizer]
-  E --> F[shortlist report]
-```
+- Outbound DLP blocks secrets, tokens, local paths, emails, and private IPs, and caps queries at 200 characters. Requests go to a fixed host allowlist with redirects disabled.
+- Inbound sanitization strips HTML comments, invisible Unicode (including Tag Block characters), and image beacons, and flags and quarantines prompt-injection patterns. Secret-shaped strings are scrubbed before anything is cached.
+- Privacy profiles: `standard`, `self-hosted`, `strict`, and `offline`. Per-call MCP `privacy` overrides can only tighten the server's profile, never relax it.
+- See [SECURITY.md](SECURITY.md) for the full threat model and residual limits.
 
 ## License
 
-MIT License. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).
