@@ -2,7 +2,9 @@
 
 [日本語](README.md) | English
 
-When coding agents pick libraries from memory, they suggest stale repositories or packages that do not exist at all (slopsquatting). mekiki (目利き, a connoisseur's eye) fetches live evidence from GitHub, package registries (crates.io, npm, PyPI, RubyGems, and Go via `go.mod`), deps.dev, and Hacker News in a single shot, so agents and developers can choose OSS on verified facts. It ships as a single binary that works as an MCP server, a CLI, and an Agent Skill (`skills/mekiki`).
+When coding agents pick libraries from memory, they can suggest stale repositories or packages that do not exist (slopsquatting). mekiki queries GitHub, package registries (crates.io, npm, PyPI, RubyGems, and Go via `go.mod`), deps.dev, and Hacker News live so agents and developers can choose OSS on verified facts, all from a single binary. The name comes from the Japanese word "目利き" (a connoisseur's eye for judging quality).
+
+It works as an MCP server, a CLI, or an Agent Skill (`skills/mekiki`).
 
 ## What it does
 
@@ -14,7 +16,7 @@ When coding agents pick libraries from memory, they suggest stale repositories o
 | `verify` | `oss_verify` | One-shot check for existence, registry backlink, age and downloads (slopsquatting detection), deprecated / yanked status, CVEs, Scorecard, and install hooks |
 | `alternatives` | `oss_alternatives` | Maintained replacements for legacy, heavy, or archived libraries |
 
-## Example output
+### Example output
 
 ```console
 $ mekiki compare tokio-rs/tokio BurntSushi/rust-csv
@@ -28,9 +30,9 @@ $ mekiki compare tokio-rs/tokio BurntSushi/rust-csv
 
 ## Install
 
-Grab a prebuilt binary from [GitHub Releases](https://github.com/sahenjp/mekiki/releases/latest): Linux x86_64 and arm64, macOS arm64, and Windows x86_64, each with a `SHA256SUMS.txt`.
+Download a prebuilt binary from [GitHub Releases](https://github.com/sahenjp/mekiki/releases/latest): Linux x86_64 and arm64, macOS arm64, and Windows x86_64, each published with `SHA256SUMS.txt`.
 
-Or build from source with a Rust toolchain:
+To build from source, use a Rust toolchain:
 
 ```sh
 cargo install --git https://github.com/sahenjp/mekiki
@@ -38,9 +40,11 @@ cargo install --git https://github.com/sahenjp/mekiki
 cargo install --path .
 ```
 
-For GitHub authentication, set `GITHUB_TOKEN` or `GH_TOKEN`, or run `gh auth login`. With credentials, mekiki batches metadata over GraphQL. Without them, it falls back to unauthenticated REST limited to 60 requests per hour, with reduced metadata.
+### GitHub API authentication
 
-## Quick start
+Set `GITHUB_TOKEN` or `GH_TOKEN`, or run `gh auth login`. With credentials, mekiki batches metadata over GraphQL. Without them, it falls back to unauthenticated REST limited to 60 requests per hour, with reduced metadata.
+
+## Usage
 
 ```sh
 mekiki discover "Rust async HTTP client" --language Rust
@@ -57,7 +61,9 @@ Every command accepts `--json` for machine-readable output. Run `mekiki doctor` 
 
 `mekiki mcp` runs the MCP server over stdio. `mekiki setup --client all` prints ready-to-paste config snippets for Claude Code, Codex, Cursor, and Claude Desktop (individually: `claude-code`, `codex`, `cursor`, `claude-desktop`).
 
-To use the Agent Skill, drop `skills/mekiki` into your harness's skills directory, or install it via the bundled `.claude-plugin/`.
+Drop `skills/mekiki` into your harness's skills directory, or install it via the bundled `.claude-plugin/`, to load the selection workflow and lookup guide as an Agent Skill.
+
+## HTTP daemon and self-hosted search
 
 For a persistent daemon:
 
@@ -65,16 +71,19 @@ For a persistent daemon:
 mekiki serve --host 127.0.0.1 --port 18790 --idle-timeout 1800
 ```
 
-The daemon serves `/mcp` and `/healthz` behind a Bearer token stored with mode `0600` at `~/.config/mekiki/daemon.token` on Linux and other Unix systems, and at `~/Library/Application Support/mekiki/daemon.token` on macOS. Set `MEKIKI_TOKEN_FILE` to choose another location.
+The daemon serves `/mcp` and `/healthz`, protecting `/mcp` requests with a Bearer token stored with mode `0600` at `~/.config/mekiki/daemon.token` on Linux and other Unix systems, and at `~/Library/Application Support/mekiki/daemon.token` on macOS. Set `MEKIKI_TOKEN_FILE` to change the location.
 
-To boost discovery with a self-hosted search, point `MEKIKI_SEARCH_URL` at a RustXNG or SearXNG instance. Engines default to `github,hackernews,reddit` and can be changed with `MEKIKI_SEARCH_ENGINES`.
+To supplement discovery with self-hosted search, point `MEKIKI_SEARCH_URL` at a RustXNG or SearXNG instance. Engines default to `github,hackernews,reddit` and can be changed with `MEKIKI_SEARCH_ENGINES`.
 
 ## Security and privacy
 
-- Outbound DLP blocks secrets, tokens, local paths, emails, and private IPs, and caps queries at 200 characters. Requests go to a fixed host allowlist with redirects disabled.
-- Inbound sanitization strips HTML comments, invisible Unicode (including Tag Block characters), and image beacons, and flags and quarantines prompt-injection patterns. Secret-shaped strings are scrubbed before anything is cached.
-- Privacy profiles: `standard`, `self-hosted`, `strict`, and `offline`. Per-call MCP `privacy` overrides can only tighten the server's profile, never relax it.
-- See [SECURITY.md](SECURITY.md) for the full threat model and residual limits.
+- Outbound queries are capped at 200 characters and blocked if they contain secrets, tokens, local paths, email addresses, or private IPs.
+- Outbound requests go only to a fixed host allowlist with redirects disabled.
+- Inbound text is sanitized to strip HTML comments, invisible Unicode (including Tag Block characters), and image beacons.
+- Prompt-injection patterns are flagged and quarantined, and secret-shaped strings are scrubbed before anything is written to the cache.
+- Privacy profiles support `standard`, `self-hosted`, `strict`, and `offline`; per-call MCP `privacy` overrides can only tighten the server's configured profile, never relax it.
+
+See [SECURITY.md](SECURITY.md) for the full threat model and residual limits.
 
 ## License
 

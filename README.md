@@ -2,7 +2,9 @@
 
 日本語 | [English](README.en.md)
 
-コーディングエージェントがライブラリを記憶だけから選ぶと、更新の止まったリポジトリや、実在しないパッケージ (スロップスクワッティング) を勧めてしまうことがあります。mekiki (目利き) は、GitHub、パッケージレジストリ (crates.io / npm / PyPI / RubyGems / Go は `go.mod` 経由)、deps.dev、Hacker News にその場で問い合わせて、検証済みの事実を元に OSS を選ぶための単一バイナリです。MCP サーバー、CLI、Agent Skill (`skills/mekiki`) のどれの形でも動きます。
+コーディングエージェントがライブラリを記憶だけから選ぶと、更新の止まったリポジトリや実在しないパッケージ (スロップスクワッティング) を勧めてしまうことがあります。mekiki は GitHub、パッケージレジストリ (crates.io / npm / PyPI / RubyGems / Go は `go.mod` 経由)、deps.dev、Hacker News にその場で問い合わせ、検証済みの事実を元に OSS を選ぶための単一バイナリです。名前は品物の良し悪しを見分ける「目利き」に由来します。
+
+MCP サーバー、CLI、Agent Skill (`skills/mekiki`) のどの形でも動きます。
 
 ## 何ができるか
 
@@ -14,7 +16,7 @@
 | `verify` | `oss_verify` | 実在確認、レジストリとの紐づき、作成からの経過日数とダウンロード数によるスロップスクワッティング検知、deprecated / yanked、CVE、Scorecard、インストールフックを一度に検証します |
 | `alternatives` | `oss_alternatives` | 古い、重い、アーカイブ済みのライブラリの代わりに、保守されている候補を探します |
 
-## 出力イメージ
+### 出力イメージ
 
 ```console
 $ mekiki compare tokio-rs/tokio BurntSushi/rust-csv
@@ -38,7 +40,9 @@ cargo install --git https://github.com/sahenjp/mekiki
 cargo install --path .
 ```
 
-GitHub API の認証には、`GITHUB_TOKEN` か `GH_TOKEN` を環境変数に設定するか、`gh auth login` を済ませておいてください。認証があると GraphQL のバッチ取得で多くのメタデータを取れます。設定がなければ無認証の REST API にフォールバックし、60 リクエスト/時の制限がかかります。
+### GitHub API の認証
+
+GitHub API を認証して使うには、環境変数 `GITHUB_TOKEN` か `GH_TOKEN` を設定するか、`gh auth login` を実行します。認証があると GraphQL のバッチ取得で多くのメタデータを取れます。設定がなければ無認証の REST API にフォールバックし、上限は 60 リクエスト/時です。
 
 ## 使い方
 
@@ -55,9 +59,11 @@ mekiki report tokio-rs/tokio BurntSushi/rust-csv --out report.html
 
 ## MCP サーバーと Agent Skill
 
-`mekiki mcp` は標準入出力で MCP サーバーを起動します。`mekiki setup --client all` は、Claude Code、Codex、Cursor、Claude Desktop に登録するための設定スニペットを表示します (`claude-code`、`codex`、`cursor`、`claude-desktop` を個別に指定できます)。
+`mekiki mcp` は標準入出力で MCP サーバーを起動します。`mekiki setup --client all` は Claude Code、Codex、Cursor、Claude Desktop に登録するための設定スニペットを表示します (`claude-code`、`codex`、`cursor`、`claude-desktop` を個別に指定できます)。
 
-Agent Skill の `skills/mekiki` を、使っているハーネスのスキルディレクトリに置くと、選定手順と照会のガイドが組み込まれます。
+`skills/mekiki` を使っているハーネスのスキルディレクトリに置くか、同梱の `.claude-plugin/` からインストールすると、選定手順と照会のガイドが Agent Skill として組み込まれます。
+
+## HTTP デーモンとセルフホスト検索
 
 常駐させたいときは HTTP デーモンを使います。
 
@@ -65,16 +71,19 @@ Agent Skill の `skills/mekiki` を、使っているハーネスのスキルデ
 mekiki serve --host 127.0.0.1 --port 18790 --idle-timeout 1800
 ```
 
-デーモンは `/mcp` と `/healthz` を提供し、Bearer トークンで保護します。トークンは Linux では `~/.config/mekiki/daemon.token`、macOS では `~/Library/Application Support/mekiki/daemon.token` に 0600 で保存され、`MEKIKI_TOKEN_FILE` で保存先を変えられます。
+デーモンは `/mcp` と `/healthz` を提供し、`/mcp` へのリクエストを Bearer トークンで保護します。トークンは Linux では `~/.config/mekiki/daemon.token`、macOS では `~/Library/Application Support/mekiki/daemon.token` に 0600 で保存され、`MEKIKI_TOKEN_FILE` で保存先を変えられます。
 
 `MEKIKI_SEARCH_URL` に RustXNG または SearXNG の URL を設定すると、セルフホストの検索で候補を補強できます。検索エンジンは `MEKIKI_SEARCH_ENGINES` で変更でき、既定値は `github,hackernews,reddit` です。
 
 ## 安全性とプライバシー
 
-- 送信時には、秘密情報、トークン、ローカルパス、メールアドレス、プライベート IP を含むクエリをブロックし、クエリの長さを 200 文字までに制限します。リクエスト先は固定の allowlist に限られ、リダイレクトは無効です。
-- 受信したテキストからは、HTML コメント、不可視 Unicode (Tag Block 文字を含む)、画像ビーコンを除去します。プロンプトインジェクションのパターンを見つけたらフラグを付けて隔離し、キャッシュに残す前に秘密情報の形をした文字列を消去します。
-- プライバシープロファイルは `standard`、`self-hosted`、`strict`、`offline` の 4 種類です。MCP 呼び出しごとの `privacy` 指定は、サーバーの設定より厳しくする方向にだけ有効です。
-- 脅威モデルと残る限界の詳細は [SECURITY.md](SECURITY.md) にあります。
+- 送信クエリは 200 文字までに制限し、秘密情報、トークン、ローカルパス、メールアドレス、プライベート IP を含む場合はブロックします。
+- リクエスト先は固定の allowlist に限り、リダイレクトは無効です。
+- 受信したテキストから HTML コメント、不可視 Unicode (Tag Block 文字を含む)、画像ビーコンを除去します。
+- プロンプトインジェクションのパターンを見つけたらフラグを付けて隔離し、キャッシュに残す前に秘密情報の形をした文字列を消去します。
+- プライバシープロファイルは `standard`、`self-hosted`、`strict`、`offline` の 4 種類で、MCP 呼び出しごとの `privacy` 指定はサーバーの設定より厳しくする方向にだけ有効です。
+
+脅威モデルと残る限界の詳細は [SECURITY.md](SECURITY.md) にあります。
 
 ## ライセンス
 
