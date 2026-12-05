@@ -362,7 +362,12 @@ fn npm_install_hooks(package_json: &str) -> Vec<String> {
     NPM_HOOKS
         .iter()
         .copied()
-        .filter(|k| scripts.get(*k).is_some())
+        .filter(|k| {
+            scripts
+                .get(*k)
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        })
         .map(str::to_owned)
         .collect()
 }
@@ -655,9 +660,9 @@ fn ensure_graphql_data(body: &Value) -> Result<(), ClientError> {
 }
 
 fn graphql_search_document(q: &str, limit: usize) -> String {
-    let escaped = q.replace('\\', "\\\\").replace('"', "\\\"");
+    let encoded = serde_json::to_string(q).unwrap_or_else(|_| "\"\"".to_owned());
     format!(
-        "query {{ search(query: \"{escaped}\", type: REPOSITORY, first: {}) {{ nodes {{ ... on Repository {{ {SEARCH_REPO_FIELDS} }} }} }} }}",
+        "query {{ search(query: {encoded}, type: REPOSITORY, first: {}) {{ nodes {{ ... on Repository {{ {SEARCH_REPO_FIELDS} }} }} }} }}",
         limit.min(100)
     )
 }
@@ -809,7 +814,15 @@ async fn github_search_once(
             .get_json_with_etag::<Value>(&url, None, etag.as_deref())
             .await?;
         if unchanged {
-            return parse_cached(cache, key).map(|x| x.unwrap_or_default());
+            let cached = cache
+                .get_stale(key)
+                .map_err(|e| ClientError::Decode(e.to_string()))?
+                .map(|s| serde_json::from_str::<Vec<RepoSummary>>(&s))
+                .transpose()
+                .map_err(|e| ClientError::Decode(e.to_string()))?
+                .unwrap_or_default();
+            let _ = cache.touch(key, 900);
+            return Ok(cached);
         }
         let value = body.unwrap_or_default();
         let rows: Vec<RepoSummary> = value
@@ -879,7 +892,18 @@ pub async fn search_repos(
         let core_search =
             github_search_cached(&c, cfg, cache, &core_key, token.as_deref(), &core_q, limit);
         let (raw_results, core_results) = tokio::join!(raw_search, core_search);
-        (raw_results?, Some(core_results?))
+        match (raw_results, core_results) {
+            (Ok(r), Ok(c)) => (r, Some(c)),
+            (Ok(r), Err(e)) => {
+                tracing::warn!(error = %scrub_secrets(&e.to_string()), "github core search failed; using raw search results");
+                (r, None)
+            }
+            (Err(e), Ok(c)) => {
+                tracing::warn!(error = %scrub_secrets(&e.to_string()), "github raw search failed; using core search results");
+                (Vec::new(), Some(c))
+            }
+            (Err(e), Err(_)) => return Err(e),
+        }
     } else {
         (raw_search.await?, None)
     };
@@ -1190,6 +1214,20 @@ mod tests {
         assert!(doc.contains("nodes { ... on Repository {"));
         assert!(doc.contains("nameWithOwner"));
         assert!(doc.contains("first: 10"));
+
+        let escaped = graphql_search_document("line1\nline2\t\"quoted\"", 5);
+        assert!(!escaped.contains('\n'));
+        assert!(escaped.contains("\\n"));
+        assert!(escaped.contains("\\\"quoted\\\""));
+    }
+
+    #[test]
+    fn npm_install_hooks_ignores_null_and_blank_scripts() {
+        assert!(npm_install_hooks(r#"{"scripts":{"postinstall":null,"install":"  "}}"#).is_empty());
+        assert_eq!(
+            npm_install_hooks(r#"{"scripts":{"postinstall":"node setup.js","install":""}}"#),
+            vec!["postinstall".to_owned()]
+        );
     }
 
     #[test]

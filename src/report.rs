@@ -37,7 +37,7 @@ a:hover { text-decoration: underline; }
 table.scorecard { border-collapse: collapse; font-size: .82rem; margin-top: 4px; }
 table.scorecard th, table.scorecard td { padding: 3px 12px 3px 0; text-align: left; border-bottom: 1px solid #d8dee4; }
 table.scorecard th { color: #57606a; font-weight: 600; }
-pre.readme { background: #f6f8fa; border: 1px solid #d8dee4; border-radius: 8px; padding: 12px; overflow: auto; font-size: .8rem; white-space: pre-wrap; word-break: break-word; max-height: 320px; }
+details.readme pre { background: #f6f8fa; border: 1px solid #d8dee4; border-radius: 8px; padding: 12px; overflow: auto; font-size: .8rem; white-space: pre-wrap; word-break: break-word; max-height: 320px; }
 details summary { cursor: pointer; color: #0969da; font-size: .9rem; }
 .metrics { display: flex; gap: 28px; flex-wrap: wrap; margin: 14px 0 4px; }
 .metric .num { font-size: 1.5rem; font-weight: 700; }
@@ -54,7 +54,7 @@ details summary { cursor: pointer; color: #0969da; font-size: .9rem; }
   .chip.bad { background: #3d1419; border-color: #a40e26; color: #ffb3ba; }
   .desc { color: #b1bac4; }
   table.scorecard th, table.scorecard td { border-color: #30363d; }
-  pre.readme { background: #0d1117; border-color: #30363d; }
+  details.readme pre { background: #0d1117; border-color: #30363d; }
   .warn { background: #2d2306; border-color: #6e5000; color: #e6edf3; }
 }
 "#;
@@ -264,7 +264,12 @@ fn render_item(idx: usize, item: &CompareItem) -> String {
                 .map(|s| format!("{s:.1}"))
                 .unwrap_or_else(|| "-".into()),
         ));
-        h.push_str(&meta_row("Vulnerabilities", dep.vuln_count.to_string()));
+        let vuln_text = if dep.advisories_checked || dep.vuln_count > 0 {
+            dep.vuln_count.to_string()
+        } else {
+            "-".into()
+        };
+        h.push_str(&meta_row("Vulnerabilities", vuln_text));
         if !dep.advisory_ids.is_empty() {
             let shown: Vec<String> = dep
                 .advisory_ids

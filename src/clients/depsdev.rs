@@ -11,6 +11,10 @@ pub struct DepsDevSignal {
     pub osc_checks: Vec<(String, f64)>,
     pub vuln_count: usize,
     pub advisory_ids: Vec<String>,
+    #[serde(default)]
+    pub advisories_checked: bool,
+    #[serde(default)]
+    pub earliest_published_at: Option<String>,
 }
 
 fn system_name(ecosystem: &str) -> Option<&'static str> {
@@ -38,6 +42,37 @@ fn default_version(body: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn earliest_published_at(body: &Value) -> Option<String> {
+    body.get("versions")?
+        .as_array()?
+        .iter()
+        .filter_map(|v| v.get("publishedAt").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .min()
+        .map(str::to_owned)
+}
+
+fn parse_transitive_deps(body: &Value) -> Option<usize> {
+    let has_error = body
+        .get("error")
+        .and_then(Value::as_str)
+        .is_some_and(|e| !e.trim().is_empty());
+    if has_error {
+        return None;
+    }
+    let nodes = body.get("nodes").and_then(Value::as_array)?;
+    if nodes.is_empty() {
+        return None;
+    }
+    Some(
+        nodes
+            .iter()
+            .filter(|n| n.get("relation").and_then(Value::as_str) != Some("SELF"))
+            .count(),
+    )
+}
+
 async fn version_signal(
     c: &SafeHttpClient,
     system: &str,
@@ -50,26 +85,21 @@ async fn version_signal(
         url_encode(package),
         url_encode(version)
     );
-    if let Ok(v) = c.get_json::<Value>(&base, None).await
-        && let Some(keys) = v.get("advisoryKeys").and_then(Value::as_array)
-    {
-        signal.advisory_ids = keys
-            .iter()
-            .filter_map(|k| k.get("id").and_then(Value::as_str).map(str::to_owned))
-            .collect();
-        signal.vuln_count = signal.advisory_ids.len();
+    if let Ok(v) = c.get_json::<Value>(&base, None).await {
+        signal.advisories_checked = true;
+        if let Some(keys) = v.get("advisoryKeys").and_then(Value::as_array) {
+            signal.advisory_ids = keys
+                .iter()
+                .filter_map(|k| k.get("id").and_then(Value::as_str).map(str::to_owned))
+                .collect();
+            signal.vuln_count = signal.advisory_ids.len();
+        }
     }
     if let Ok(v) = c
         .get_json::<Value>(&format!("{base}:dependencies"), None)
         .await
-        && let Some(nodes) = v.get("nodes").and_then(Value::as_array)
     {
-        signal.transitive_deps = Some(
-            nodes
-                .iter()
-                .filter(|n| n.get("relation").and_then(Value::as_str) != Some("SELF"))
-                .count(),
-        );
+        signal.transitive_deps = parse_transitive_deps(&v);
     }
 }
 
@@ -130,6 +160,7 @@ pub async fn signal(
         );
         if let Ok(body) = c.get_json::<Value>(&url, None).await {
             found = true;
+            out.earliest_published_at = earliest_published_at(&body);
             if let Some(version) = default_version(&body) {
                 version_signal(&c, system, package, &version, &mut out).await;
             }
@@ -141,4 +172,50 @@ pub async fn signal(
     let result = found.then_some(out);
     cache_json(cache, &key, "depsdev", &result, 86400, None)?;
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parse_transitive_deps_returns_none_on_error_or_empty_nodes() {
+        let errored =
+            json!({"nodes": [], "edges": [], "error": "bytes/^1.2.1: no candidates found"});
+        assert_eq!(parse_transitive_deps(&errored), None);
+
+        let empty = json!({"nodes": [], "edges": [], "error": ""});
+        assert_eq!(parse_transitive_deps(&empty), None);
+
+        let zero_deps = json!({
+            "nodes": [{"versionKey": {"name": "zod"}, "relation": "SELF"}],
+            "error": ""
+        });
+        assert_eq!(parse_transitive_deps(&zero_deps), Some(0));
+
+        let with_deps = json!({
+            "nodes": [
+                {"relation": "SELF"},
+                {"relation": "DIRECT"},
+                {"relation": "INDIRECT"}
+            ]
+        });
+        assert_eq!(parse_transitive_deps(&with_deps), Some(2));
+    }
+
+    #[test]
+    fn earliest_published_at_picks_minimum_timestamp() {
+        let body = json!({
+            "versions": [
+                {"publishedAt": "2024-05-01T00:00:00Z"},
+                {"publishedAt": "2019-02-03T10:20:30Z"},
+                {"publishedAt": ""}
+            ]
+        });
+        assert_eq!(
+            earliest_published_at(&body).as_deref(),
+            Some("2019-02-03T10:20:30Z")
+        );
+    }
 }

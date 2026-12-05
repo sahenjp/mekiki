@@ -210,6 +210,12 @@ pub fn evaluate_verification(input: VerificationInput<'_>) -> VerifyReport {
     let age_days = input
         .registry
         .and_then(|r| r.created_at.as_deref())
+        .or_else(|| {
+            input
+                .registry
+                .filter(|r| r.exists)
+                .and_then(|_| input.deps.and_then(|d| d.earliest_published_at.as_deref()))
+        })
         .and_then(|d| days_old(Some(d)));
     let downloads = input
         .registry
@@ -260,12 +266,7 @@ pub fn evaluate_verification(input: VerificationInput<'_>) -> VerifyReport {
     }
 
     match input.deps {
-        Some(d) if d.vuln_count == 0 => checks.push(check(
-            "known_vulnerabilities",
-            VerifyStatus::Pass,
-            "no known advisories",
-        )),
-        Some(d) => {
+        Some(d) if d.vuln_count > 0 => {
             checks.push(check(
                 "known_vulnerabilities",
                 VerifyStatus::Warn,
@@ -277,7 +278,12 @@ pub fn evaluate_verification(input: VerificationInput<'_>) -> VerifyReport {
             ));
             flags.push("known_vulnerabilities".to_owned());
         }
-        None => checks.push(check(
+        Some(d) if d.advisories_checked => checks.push(check(
+            "known_vulnerabilities",
+            VerifyStatus::Pass,
+            "no known advisories",
+        )),
+        _ => checks.push(check(
             "known_vulnerabilities",
             VerifyStatus::Warn,
             "dependency advisory data unavailable",
@@ -375,8 +381,21 @@ pub fn evaluate_verification(input: VerificationInput<'_>) -> VerifyReport {
         flags.push("install_hook_present".to_owned());
     }
 
-    if input.detail.is_some_and(|d| d.prompt_injection_suspected) {
+    let injection_suspected = summary.is_some_and(|s| s.prompt_injection_suspected)
+        || input.detail.is_some_and(|d| d.prompt_injection_suspected);
+    if injection_suspected {
+        checks.push(check(
+            "prompt_injection",
+            VerifyStatus::Warn,
+            "suspicious prompt-injection indicators detected in repository content",
+        ));
         flags.push("prompt_injection_suspected".to_owned());
+    } else {
+        checks.push(check(
+            "prompt_injection",
+            VerifyStatus::Pass,
+            "no prompt-injection indicators detected",
+        ));
     }
     if summary.is_some_and(|s| s.is_fork) {
         flags.push("fork".to_owned());
