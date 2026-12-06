@@ -2,8 +2,11 @@
 
 ## [Unreleased]
 
+## 0.2.1
+
 ### Added
 
+- Added GitHub Actions automation for dependency review, release drafting, and pull request labeling via `dependency-review`, `release-drafter`, and `labeler`.
 - CI now runs the Rust suite (`cargo clippy`, `cargo test`) on Linux, macOS, and Windows, with `cargo fmt --check` and the release build on Linux, plus `Swatinem/rust-cache` for faster runs.
 - CI now compiles and tests the Python bridge on Linux, macOS, and Windows using `python` so the same steps work on every OS.
 - CI now validates `.claude-plugin/plugin.json` and `.claude-plugin/marketplace.json` syntax and enforces version alignment with `Cargo.toml`.
@@ -16,11 +19,13 @@
 
 ### Changed
 
+- Grouped Dependabot cargo minor/patch and GitHub Actions update PRs to reduce dependency update noise.
 - Updated `.claude-plugin/marketplace.json` to the official Claude Code marketplace schema with a `$schema` declaration, owner metadata, and a structured `plugins` array.
 - `compare` and scoring now require matching repository URLs in registry matching, fetch OpenSSF Scorecard for non-registry repositories (for example C, C++, and Zig), and fall back to registry license metadata when GitHub reports `NOASSERTION` or `NONE`.
 
 ### Fixed
 
+- Fixed a flaky `cache_lifecycle` test by making cache expiry expectations deterministic.
 - `verify` now distinguishes GitHub API lookup failures (rate limit or network errors) from confirmed missing repositories, reporting `WARN` instead of a false `FAIL` or `target_missing`.
 - Hardened registry parsing and deps.dev signal extraction, and tightened verification checks for package status, scorecard, and advisory evaluation.
 - Fixed Python bridge `verify` behavior and Windows support, stdio transport flushing, and SSRF/DLP hardening for the safe HTTP client.

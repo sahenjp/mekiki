@@ -1,0 +1,32 @@
+security:
+  - changed-files:
+      - any-glob-to-any-file:
+          - src/security/**
+          - SECURITY.md
+          - config/**
+clients:
+  - changed-files:
+      - any-glob-to-any-file:
+          - src/clients/**
+mcp:
+  - changed-files:
+      - any-glob-to-any-file:
+          - src/mcp/**
+skill:
+  - changed-files:
+      - any-glob-to-any-file:
+          - skills/**
+          - .claude-plugin/**
+ci:
+  - changed-files:
+      - any-glob-to-any-file:
+          - .github/**
+docs:
+  - changed-files:
+      - any-glob-to-any-file:
+          - '*.md'
+          - docs/**
+tests:
+  - changed-files:
+      - any-glob-to-any-file:
+          - tests/**
