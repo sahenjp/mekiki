@@ -234,7 +234,7 @@ fn network_allowlist() {
 #[test]
 fn cache_lifecycle() {
     let c = Cache::open_in_memory().unwrap();
-    c.put("rust/foo", "repos", "{}", Some("e"), 1).unwrap();
+    c.put("rust/foo", "repos", "{}", Some("e"), 60).unwrap();
     assert_eq!(c.get_fresh("rust/foo").unwrap(), Some("{}".into()));
     assert_eq!(c.get_etag("rust/foo").unwrap(), Some("e".into()));
     assert!(c.touch("rust/foo", 30).unwrap());
