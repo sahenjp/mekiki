@@ -32,21 +32,29 @@ pub enum NetError {
 }
 const MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 
-async fn capped_body(response: reqwest::Response) -> Result<Vec<u8>, NetError> {
+async fn capped_body(mut response: reqwest::Response) -> Result<Vec<u8>, NetError> {
     if response
         .content_length()
         .is_some_and(|n| n > MAX_RESPONSE_BYTES)
     {
         return Err(NetError::Decode("response body exceeds 4 MiB limit".into()));
     }
-    let bytes = response
-        .bytes()
+    let capacity = response
+        .content_length()
+        .map(|n| n.min(MAX_RESPONSE_BYTES) as usize)
+        .unwrap_or(0);
+    let mut out = Vec::with_capacity(capacity);
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .map_err(|e| NetError::Request(scrub_secrets(&e.to_string())))?;
-    if bytes.len() as u64 > MAX_RESPONSE_BYTES {
-        return Err(NetError::Decode("response body exceeds 4 MiB limit".into()));
+        .map_err(|e| NetError::Request(scrub_secrets(&e.to_string())))?
+    {
+        if out.len().saturating_add(chunk.len()) as u64 > MAX_RESPONSE_BYTES {
+            return Err(NetError::Decode("response body exceeds 4 MiB limit".into()));
+        }
+        out.extend_from_slice(&chunk);
     }
-    Ok(bytes.to_vec())
+    Ok(out)
 }
 
 #[derive(Clone)]
@@ -271,25 +279,55 @@ impl SafeHttpClient {
         h
     }
 }
+fn parse_host_ip(host: &str) -> Option<std::net::IpAddr> {
+    let trimmed = host.trim_start_matches('[').trim_end_matches(']');
+    trimmed.parse().ok()
+}
+
+fn is_always_blocked_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_unspecified() || v4.is_link_local() || v4.is_broadcast() || v4.is_multicast()
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_always_blocked_ip(std::net::IpAddr::V4(mapped));
+            }
+            v6.is_unspecified() || v6.is_multicast() || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn is_private_or_loopback_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_private_or_loopback_ip(std::net::IpAddr::V4(mapped));
+            }
+            v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00
+        }
+    }
+}
+
 fn validate_url_parts(u: &Url, explicit: bool) -> Result<(), NetError> {
     if !matches!(u.scheme(), "http" | "https") {
         return Err(NetError::Url("scheme must be http or https".into()));
+    }
+    if !u.username().is_empty() || u.password().is_some() {
+        return Err(NetError::Disallowed(
+            "userinfo in URL is not allowed".into(),
+        ));
     }
     let h = u
         .host_str()
         .ok_or_else(|| NetError::Url("missing host".into()))?
         .to_ascii_lowercase();
-    let blocked_always = h == "169.254.169.254" || h == "0.0.0.0" || h == "::" || h == "[::]";
-    let private = h.starts_with("10.")
-        || h.starts_with("192.168.")
-        || h.strip_prefix("172.")
-            .and_then(|x| x.split('.').next())
-            .and_then(|x| x.parse::<u8>().ok())
-            .is_some_and(|n| (16..=31).contains(&n));
-    if blocked_always
-        || (private && !explicit)
-        || ((h == "127.0.0.1" || h == "localhost" || h == "::1") && !explicit)
-    {
+    if let Some(ip) = parse_host_ip(&h) {
+        if is_always_blocked_ip(ip) || (is_private_or_loopback_ip(ip) && !explicit) {
+            return Err(NetError::Disallowed(h));
+        }
+    } else if h == "localhost" && !explicit {
         return Err(NetError::Disallowed(h));
     }
     if u.scheme() == "http" && !explicit {

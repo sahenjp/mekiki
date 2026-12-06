@@ -29,7 +29,7 @@ pub async fn run_stdio(engine: Engine) {
         }
     });
 
-    thread::spawn(move || {
+    let writer = thread::spawn(move || {
         let mut out = std::io::stdout().lock();
         while let Some(line) = resp_rx.blocking_recv() {
             if out.write_all(line.as_bytes()).is_err()
@@ -48,4 +48,6 @@ pub async fn run_stdio(engine: Engine) {
             let _ = resp_tx.send(text);
         }
     }
+    drop(resp_tx);
+    let _ = writer.join();
 }

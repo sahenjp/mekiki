@@ -49,15 +49,36 @@ def server():
         httpd.shutdown(); thread.join(); httpd.server_close()
 
 
+def _make_fake_binary(directory: pathlib.Path) -> pathlib.Path:
+    if os.name == "nt":
+        helper = directory / "fake_mekiki.py"
+        helper.write_text("import json, os, sys\nopen(os.environ['OUT'], 'w').write(json.dumps(sys.argv[1:]))\n")
+        launcher = directory / "mekiki.cmd"
+        launcher.write_text(f'@echo off\r\n"{sys.executable}" "{helper}" %*\r\n')
+        return launcher
+    script = directory / "mekiki"
+    script.write_text("#!/usr/bin/env python3\nimport json, os, sys\njson.dump(sys.argv[1:], open(os.environ['OUT'], 'w'))\n")
+    script.chmod(0o755)
+    return script
+
+
 class BridgeTests(unittest.TestCase):
     def test_token_path_follows_platform_defaults(self):
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
-            with mock.patch.dict(os.environ, {"HOME": str(root), "XDG_CONFIG_HOME": str(root / "xdg")}, clear=False):
-                with mock.patch.object(bridge.sys, "platform", "darwin"), mock.patch.object(bridge.os, "name", "posix"):
+            env = {
+                "HOME": str(root),
+                "USERPROFILE": str(root),
+                "APPDATA": str(root / "AppData" / "Roaming"),
+                "XDG_CONFIG_HOME": str(root / "xdg"),
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                with mock.patch.object(bridge.sys, "platform", "darwin"), mock.patch.object(bridge, "_is_windows", return_value=False):
                     self.assertEqual(bridge._token_path(), root / "Library/Application Support/mekiki/daemon.token")
-                with mock.patch.object(bridge.sys, "platform", "linux"), mock.patch.object(bridge.os, "name", "posix"):
+                with mock.patch.object(bridge.sys, "platform", "linux"), mock.patch.object(bridge, "_is_windows", return_value=False):
                     self.assertEqual(bridge._token_path(), root / "xdg/mekiki/daemon.token")
+                with mock.patch.object(bridge.sys, "platform", "win32"), mock.patch.object(bridge, "_is_windows", return_value=True):
+                    self.assertEqual(bridge._token_path(), root / "AppData" / "Roaming" / "mekiki" / "daemon.token")
             override = root / "custom.token"
             with mock.patch.dict(os.environ, {"MEKIKI_TOKEN_FILE": str(override)}, clear=False):
                 self.assertEqual(bridge._token_path(), override)
@@ -99,9 +120,7 @@ class BridgeTests(unittest.TestCase):
     def test_api_version_falls_back_to_env_binary(self):
         with tempfile.TemporaryDirectory() as td:
             out = pathlib.Path(td) / "args.json"
-            script = pathlib.Path(td) / "mekiki"
-            script.write_text("#!/usr/bin/env python3\nimport json, os, sys\njson.dump(sys.argv[1:], open(os.environ['OUT'], 'w'))\n")
-            script.chmod(0o755)
+            script = _make_fake_binary(pathlib.Path(td))
             with server() as (_httpd, url):
                 Handler.health_payload = {"api_version": 2}
                 env = dict(os.environ, MEKIKI_DAEMON_URL=url, MEKIKI_BIN=str(script), OUT=str(out))
@@ -109,6 +128,21 @@ class BridgeTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0)
             self.assertEqual(json.loads(out.read_text()), ["discover", "--query", "x", "--json"])
             Handler.health_payload = {"api_version": 1, "status": "ok"}
+
+    def test_verify_daemon_positional_package_uses_target(self):
+        with tempfile.NamedTemporaryFile(mode="w", delete=False) as token_file:
+            token_file.write("secret")
+            token_path = token_file.name
+        try:
+            with server() as (_httpd, url):
+                env = dict(os.environ, MEKIKI_DAEMON_URL=url, MEKIKI_TOKEN_FILE=token_path)
+                result = subprocess.run([sys.executable, str(BRIDGE), "verify", "serde", "--ecosystem", "crates", "--json"], env=env, text=True, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                payload = json.loads(Handler.request_body)
+                self.assertEqual(payload["params"]["name"], "oss_verify")
+                self.assertEqual(payload["params"]["arguments"], {"target": "serde", "ecosystem": "crates"})
+        finally:
+            os.unlink(token_path)
 
     def test_alternatives_daemon_payload(self):
         with tempfile.NamedTemporaryFile(mode="w", delete=False) as token_file:
@@ -129,9 +163,7 @@ class BridgeTests(unittest.TestCase):
     def test_compare_html_routes_to_cli_despite_daemon(self):
         with tempfile.TemporaryDirectory() as td:
             out = pathlib.Path(td) / "args.json"
-            script = pathlib.Path(td) / "mekiki"
-            script.write_text("#!/usr/bin/env python3\nimport json, os, sys\njson.dump(sys.argv[1:], open(os.environ['OUT'], 'w'))\n")
-            script.chmod(0o755)
+            script = _make_fake_binary(pathlib.Path(td))
             report = str(pathlib.Path(td) / "report.html")
             with server() as (_httpd, url):
                 Handler.health_payload = {"api_version": 1, "status": "ok"}
@@ -151,8 +183,7 @@ class BridgeTests(unittest.TestCase):
             (["verify", "a/b", "--ecosystem", "cargo", "--package", "pkg"], ["verify", "--ecosystem", "cargo", "--package", "pkg", "a/b"]),
         ]
         with tempfile.TemporaryDirectory() as td:
-            out = pathlib.Path(td) / "args.json"; script = pathlib.Path(td) / "mekiki"
-            script.write_text("#!/usr/bin/env python3\nimport json, os, sys\njson.dump(sys.argv[1:], open(os.environ['OUT'], 'w'))\n"); script.chmod(0o755)
+            out = pathlib.Path(td) / "args.json"; script = _make_fake_binary(pathlib.Path(td))
             env = dict(os.environ, MEKIKI_BIN=str(script), OUT=str(out), MEKIKI_DAEMON_URL="http://127.0.0.1:1")
             for argv, expected in cases:
                 result = subprocess.run([sys.executable, str(BRIDGE), *argv], env=env, capture_output=True, text=True)

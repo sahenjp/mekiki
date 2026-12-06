@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Zero-dependency bridge from skill calls to the mekiki daemon or binary."""
 from __future__ import annotations
-import argparse, json, os, shutil, subprocess, sys, urllib.error, urllib.parse, urllib.request
+import argparse, json, math, os, shutil, subprocess, sys, urllib.error, urllib.parse, urllib.request
 from pathlib import Path
 
 DEFAULT_URL = "http://127.0.0.1:18790"
@@ -32,14 +32,19 @@ def health(url: str) -> dict | None:
     except (OSError, urllib.error.URLError, ValueError):
         return None
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
 def _token_path() -> Path:
     override = os.environ.get("MEKIKI_TOKEN_FILE")
     if override:
         return Path(override).expanduser()
     if sys.platform == "darwin":
         return Path("~/Library/Application Support/mekiki/daemon.token").expanduser()
-    if os.name == "nt":
-        return Path(os.environ.get("APPDATA", r"~\AppData\Roaming")) / "mekiki" / "daemon.token"
+    if _is_windows():
+        appdata = os.environ.get("APPDATA")
+        base = Path(appdata) if appdata else Path("~").expanduser() / "AppData" / "Roaming"
+        return base / "mekiki" / "daemon.token"
     config_dir = os.environ.get("XDG_CONFIG_HOME") or "~/.config"
     return Path(config_dir).expanduser() / "mekiki" / "daemon.token"
 
@@ -53,7 +58,15 @@ def token() -> str | None:
 
 def binary() -> str | None:
     root = Path(__file__).resolve().parents[3]
-    choices = [os.environ.get("MEKIKI_BIN"), shutil.which("mekiki"), str(root / "target/release/mekiki"), str(root / "target/debug/mekiki"), "target/release/mekiki", "target/debug/mekiki"]
+    exe = "mekiki.exe" if _is_windows() else "mekiki"
+    choices = [
+        os.environ.get("MEKIKI_BIN"),
+        shutil.which("mekiki"),
+        str(root / "target" / "release" / exe),
+        str(root / "target" / "debug" / exe),
+        str(Path("target") / "release" / exe),
+        str(Path("target") / "debug" / exe),
+    ]
     # Treat the environment override like the repository-relative candidates:
     # an absolute path is useful only when it actually points at a binary.
     return next((p for p in choices if p and os.path.exists(p)), None)
@@ -84,6 +97,16 @@ def _daemon_output(payload: dict) -> int:
         print(json.dumps(content, ensure_ascii=False))
     return 0
 
+def _daemon_timeout() -> float:
+    raw = os.environ.get("MEKIKI_DAEMON_TIMEOUT")
+    if not raw:
+        return 30.0
+    try:
+        value = float(raw)
+        return value if math.isfinite(value) and value > 0 else 30.0
+    except ValueError:
+        return 30.0
+
 def call_daemon(url: str, method: str, arguments: dict) -> int:
     auth = token()
     if not auth:
@@ -91,7 +114,7 @@ def call_daemon(url: str, method: str, arguments: dict) -> int:
     payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "oss_" + method, "arguments": arguments}}).encode()
     headers = {"Content-Type": "application/json", "Authorization": "Bearer " + auth}
     try:
-        with request(url + "/mcp", "POST", payload, headers, 10.0) as response:
+        with request(url + "/mcp", "POST", payload, headers, _daemon_timeout()) as response:
             return _daemon_output(json.loads(response.read().decode("utf-8")))
     except (OSError, urllib.error.URLError) as exc:
         die("daemon request failed: " + str(exc))
@@ -137,14 +160,22 @@ def _arguments(args: argparse.Namespace) -> dict:
             if getattr(args, key, None) is not None: result[key] = getattr(args, key)
         return result
     result = {}
-    repo = getattr(args, "repo", None) or (args.values[0] if args.values else None)
-    if repo is not None: result["repo"] = repo
     if args.command == "inspect":
+        repo = args.repo or (args.values[0] if args.values else None)
+        if repo is not None: result["repo"] = repo
         if args.topic is not None: result["topic"] = args.topic
         if args.file: result["file"] = args.file
     else:
-        for key in ("ecosystem", "package"):
-            if getattr(args, key, None) is not None: result[key] = getattr(args, key)
+        if args.repo is not None: result["repo"] = args.repo
+        if args.package is not None: result["package"] = args.package
+        if args.values:
+            if args.package is None and args.repo is None:
+                result["target"] = args.values[0]
+            elif args.repo is None:
+                result["repo"] = args.values[0]
+            elif args.package is None:
+                result["target"] = args.values[0]
+        if args.ecosystem is not None: result["ecosystem"] = args.ecosystem
     if args.privacy is not None: result["privacy"] = args.privacy
     return result
 
