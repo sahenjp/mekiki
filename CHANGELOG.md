@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `mekiki audit` CLI command and `oss_audit` MCP tool: one-pass verification of every direct dependency in a manifest (such as `Cargo.toml`, `package.json`, `go.mod`), with per-package `PASS` / `WARN` / `FAIL` results and an overall worst-case status. `mekiki audit <manifest> --sarif <path>` writes a SARIF 2.1.0 log for CI code scanning. Over MCP the manifest text is passed inline; the tool never reads filesystem paths.
+- Expanded registry coverage with the Go module proxy (proxy.golang.org), Packagist (repo.packagist.org), and NuGet (api.nuget.org).
+- Added typosquatting detection to `verify`: package names are compared against popular names in the same registry, so look-alike names are flagged before installation.
+- Added `docs/SCHEMA.md`, the versioned JSON output contract (v1.0.0) for CLI `--json` and all six MCP tools, including the SARIF 2.1.0 mapping and the semantic-versioning compatibility policy.
+- Added a Homebrew formula template (`packaging/homebrew/mekiki.rb.tmpl`) and an opt-in release job that renders `Formula/mekiki.rb` from the published checksums and pushes it to the tap configured in `vars.HOMEBREW_TAP_REPO`; the job is skipped cleanly when the variable is unset.
+
 ## 0.2.1
 
 ### Added

@@ -18,6 +18,9 @@ const HOSTS: &[&str] = &[
     "api.npmjs.org",
     "pypi.org",
     "rubygems.org",
+    "proxy.golang.org",
+    "repo.packagist.org",
+    "api.nuget.org",
 ];
 #[derive(Debug, Error)]
 pub enum NetError {

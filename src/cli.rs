@@ -10,6 +10,7 @@ use crate::security::{scrub_secrets, validate_repo_slug};
 use crate::verify::VerifyStatus;
 use clap::{Parser, Subcommand};
 use serde::Serialize;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -116,6 +117,13 @@ pub enum Command {
         package: Option<String>,
         #[arg(long)]
         repo: Option<String>,
+    },
+    /// Audit dependencies listed in a manifest file
+    Audit {
+        #[arg(value_name = "PATH")]
+        path: PathBuf,
+        #[arg(long, value_name = "PATH")]
+        sarif: Option<PathBuf>,
     },
     /// Print ready-to-paste MCP setup snippets for supported clients
     Setup {
@@ -413,6 +421,64 @@ pub async fn run() -> ExitCode {
                 }
                 out
             })
+        }
+        Command::Audit { path, sarif } => {
+            let metadata = match std::fs::metadata(&path) {
+                Ok(m) => m,
+                Err(e) => {
+                    return fail(&format!(
+                        "failed to read manifest {}: {}",
+                        path.display(),
+                        scrub_secrets(&e.to_string())
+                    ));
+                }
+            };
+            if metadata.len() > 256 * 1024 {
+                return fail("manifest exceeds 256 KiB limit");
+            }
+            let content = match std::fs::read_to_string(&path) {
+                Ok(c) if c.len() <= 256 * 1024 => c,
+                Ok(_) => return fail("manifest exceeds 256 KiB limit"),
+                Err(e) => {
+                    return fail(&format!(
+                        "failed to read manifest {}: {}",
+                        path.display(),
+                        scrub_secrets(&e.to_string())
+                    ));
+                }
+            };
+            let source = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            let targets = match crate::audit::parse_manifest(&source, &content) {
+                Ok(t) => t,
+                Err(e) => return fail(&e),
+            };
+            match engine.audit(source, targets).await {
+                Ok(report) => {
+                    if let Some(sarif_path) = sarif
+                        && let Err(e) =
+                            std::fs::write(&sarif_path, crate::audit::render_audit_sarif(&report))
+                    {
+                        return fail(&format!(
+                            "failed to write SARIF report {}: {}",
+                            sarif_path.display(),
+                            scrub_secrets(&e.to_string())
+                        ));
+                    }
+                    if json {
+                        match serde_json::to_string_pretty(&report) {
+                            Ok(text) => println!("{text}"),
+                            Err(e) => return fail(&e.to_string()),
+                        }
+                    } else {
+                        print!("{}", crate::audit::render_audit_markdown(&report));
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(&scrub_secrets(&e.to_string())),
+            }
         }
         Command::Setup { client } => match setup_snippets(&client) {
             Ok(snippets) => {

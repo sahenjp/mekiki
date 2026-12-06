@@ -2,7 +2,7 @@
 
 日本語 | [English](README.en.md)
 
-コーディングエージェントがライブラリを記憶だけから選ぶと、更新の止まったリポジトリや実在しないパッケージ (スロップスクワッティング) を勧めてしまうことがあります。mekiki は GitHub、パッケージレジストリ (crates.io / npm / PyPI / RubyGems / Go は `go.mod` 経由)、deps.dev、Hacker News にその場で問い合わせ、検証済みの事実を元に OSS を選ぶための単一バイナリです。名前は品物の良し悪しを見分ける「目利き」に由来します。
+コーディングエージェントがライブラリを記憶だけから選ぶと、更新の止まったリポジトリや実在しないパッケージ (スロップスクワッティング) を勧めてしまうことがあります。mekiki は GitHub、パッケージレジストリ (crates.io / npm / PyPI / RubyGems / Packagist / NuGet。Go は `go.mod` と Go プロキシ経由)、deps.dev、Hacker News にその場で問い合わせ、検証済みの事実を元に OSS を選ぶための単一バイナリです。名前は品物の良し悪しを見分ける「目利き」に由来します。
 
 MCP サーバー、CLI、Agent Skill (`skills/mekiki`) のどの形でも動きます。
 
@@ -13,8 +13,9 @@ MCP サーバー、CLI、Agent Skill (`skills/mekiki`) のどの形でも動き�
 | `discover` | `oss_discover` | GitHub を並列検索し、HN と Web の結果で補って、関連性スコア付きの候補を一覧にします |
 | `compare` | `oss_compare` | 最大 8 リポジトリを Stars / License / Release / Downloads / Transitive Deps / CVEs / OpenSSF Scorecard で並べて比較します。`--html` や `report` で単一 HTML の比較表も出力します |
 | `inspect` | `oss_inspect` | クローンせずに、ツリー、マニフェスト、`CHANGELOG.md`、Issue を確認します |
-| `verify` | `oss_verify` | 実在確認、レジストリとの紐づき、作成からの経過日数とダウンロード数によるスロップスクワッティング検知、deprecated / yanked、CVE、Scorecard、インストールフックを一度に検証します |
+| `verify` | `oss_verify` | 実在確認、レジストリとの紐づき、名前の類似によるタイポスクワッティング検知、作成からの経過日数とダウンロード数によるスロップスクワッティング検知、deprecated / yanked、CVE、Scorecard、インストールフックを一度に検証します |
 | `alternatives` | `oss_alternatives` | 古い、重い、アーカイブ済みのライブラリの代わりに、保守されている候補を探します |
+| `audit` | `oss_audit` | マニフェスト (`Cargo.toml` など) の直接依存を一括検証します。`--sarif` で SARIF 2.1.0 のレポートを書き出せます |
 
 ### 出力イメージ
 
@@ -51,6 +52,7 @@ mekiki discover "Rust async HTTP client" --language Rust
 mekiki compare tokio-rs/tokio BurntSushi/rust-csv
 mekiki inspect tokio-rs/tokio
 mekiki verify serde --ecosystem crates
+mekiki audit Cargo.toml --sarif audit.sarif
 mekiki alternatives BurntSushi/rust-csv --language Rust
 mekiki report tokio-rs/tokio BurntSushi/rust-csv --out report.html
 ```
@@ -87,7 +89,7 @@ mekiki serve --host 127.0.0.1 --port 18790 --idle-timeout 1800
 
 ## 開発・コントリビューション
 
-開発環境のセットアップ、検証コマンド、セキュリティ上の不変条件は [CONTRIBUTING.md](CONTRIBUTING.md) にまとめています。内部構造や新しいレジストリの追加手順は [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) を参照してください。
+開発環境のセットアップ、検証コマンド、セキュリティ上の不変条件は [CONTRIBUTING.md](CONTRIBUTING.md) にまとめています。内部構造や新しいレジストリの追加手順は [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) を、JSON 出力の契約は [docs/SCHEMA.md](docs/SCHEMA.md) を参照してください。
 
 ## クレジット
 

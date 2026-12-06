@@ -2,7 +2,7 @@
 
 [日本語](README.md) | English
 
-When coding agents pick libraries from memory, they can suggest stale repositories or packages that do not exist (slopsquatting). mekiki queries GitHub, package registries (crates.io, npm, PyPI, RubyGems, and Go via `go.mod`), deps.dev, and Hacker News live so agents and developers can choose OSS on verified facts, all from a single binary. The name comes from the Japanese word "目利き" (a connoisseur's eye for judging quality).
+When coding agents pick libraries from memory, they can suggest stale repositories or packages that do not exist (slopsquatting). mekiki queries GitHub, package registries (crates.io, npm, PyPI, RubyGems, Packagist, and NuGet, plus Go via `go.mod` and the Go module proxy), deps.dev, and Hacker News live so agents and developers can choose OSS on verified facts, all from a single binary. The name comes from the Japanese word "目利き" (a connoisseur's eye for judging quality).
 
 It works as an MCP server, a CLI, or an Agent Skill (`skills/mekiki`).
 
@@ -13,8 +13,9 @@ It works as an MCP server, a CLI, or an Agent Skill (`skills/mekiki`).
 | `discover` | `oss_discover` | Parallel GitHub search, backfilled with HN and web hits, scored for relevance |
 | `compare` | `oss_compare` | Side-by-side comparison of up to 8 repos (Stars / License / Release / Downloads / Transitive Deps / CVEs / OpenSSF Scorecard); `--html` and `report` also write a single-file HTML table |
 | `inspect` | `oss_inspect` | Tree, manifests, `CHANGELOG.md`, and issues without cloning |
-| `verify` | `oss_verify` | One-shot check for existence, registry backlink, age and downloads (slopsquatting detection), deprecated / yanked status, CVEs, Scorecard, and install hooks |
+| `verify` | `oss_verify` | One-shot check for existence, registry backlink, look-alike name (typosquatting) detection, age and downloads (slopsquatting detection), deprecated / yanked status, CVEs, Scorecard, and install hooks |
 | `alternatives` | `oss_alternatives` | Maintained replacements for legacy, heavy, or archived libraries |
+| `audit` | `oss_audit` | Verifies every direct dependency in a manifest (such as `Cargo.toml`) in one pass; `--sarif` writes a SARIF 2.1.0 report |
 
 ### Example output
 
@@ -51,6 +52,7 @@ mekiki discover "Rust async HTTP client" --language Rust
 mekiki compare tokio-rs/tokio BurntSushi/rust-csv
 mekiki inspect tokio-rs/tokio
 mekiki verify serde --ecosystem crates
+mekiki audit Cargo.toml --sarif audit.sarif
 mekiki alternatives BurntSushi/rust-csv --language Rust
 mekiki report tokio-rs/tokio BurntSushi/rust-csv --out report.html
 ```
@@ -87,7 +89,7 @@ See [SECURITY.md](SECURITY.md) for the full threat model and residual limits.
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, verification commands, and security invariants. For internals and registry-extension guidance, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, verification commands, and security invariants. For internals and registry-extension guidance, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); for the JSON output contract, see [docs/SCHEMA.md](docs/SCHEMA.md).
 
 ## Credits
 

@@ -551,6 +551,72 @@ fn verify_warn_on_repo_mismatch_and_slopsquat() {
 }
 
 #[test]
+fn typosquatting_warns_for_close_popular_package_name() {
+    let policy = Policy::default().unwrap();
+    let report = evaluate_verification(VerificationInput {
+        target: "serd",
+        ecosystem: "crates",
+        resolved_repo: None,
+        repo: None,
+        detail: None,
+        registry: None,
+        deps: None,
+        offline: false,
+        repo_lookup_failed: false,
+        policy: &policy,
+    });
+    let typo = report
+        .checks
+        .iter()
+        .find(|c| c.name == "typosquatting")
+        .expect("typosquatting check missing");
+    assert_eq!(typo.status, VerifyStatus::Warn, "{typo:?}");
+    assert!(
+        typo.detail
+            .contains("package name closely resembles popular package `serde`"),
+        "{}",
+        typo.detail
+    );
+    assert!(
+        report
+            .risk_flags
+            .contains(&"typosquatting_suspected".to_owned()),
+        "{:?}",
+        report.risk_flags
+    );
+}
+
+#[test]
+fn typosquatting_passes_for_exact_popular_package_name() {
+    let policy = Policy::default().unwrap();
+    let report = evaluate_verification(VerificationInput {
+        target: "serde",
+        ecosystem: "crates",
+        resolved_repo: None,
+        repo: None,
+        detail: None,
+        registry: None,
+        deps: None,
+        offline: false,
+        repo_lookup_failed: false,
+        policy: &policy,
+    });
+    let typo = report
+        .checks
+        .iter()
+        .find(|c| c.name == "typosquatting")
+        .expect("typosquatting check missing");
+    assert_eq!(typo.status, VerifyStatus::Pass, "{typo:?}");
+    assert!(
+        !report
+            .risk_flags
+            .contains(&"typosquatting_suspected".to_owned()),
+        "{:?}",
+        report.risk_flags
+    );
+}
+
+#[test]
 fn verify_warn_on_install_hooks_and_copyleft() {
     let policy = Policy::default().unwrap();
     let mut repo = fixture_summary();
@@ -1302,4 +1368,142 @@ fn cache_get_stale_and_touch_preserve_expired_etag_entries() {
     assert!(stale.is_some());
     assert!(c.touch("discover-q:csv", 900).unwrap());
     assert_eq!(c.get_fresh("discover-q:csv").unwrap(), stale);
+}
+
+#[test]
+fn parse_manifest_extracts_cargo_dependencies() {
+    let targets = mekiki::audit::parse_manifest(
+        "Cargo.toml",
+        r#"
+[dependencies]
+serde = "1"
+tokio = { version = "1", features = ["macros"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[build-dependencies]
+cc = "1"
+"#,
+    )
+    .unwrap();
+    let names: Vec<(&str, &str)> = targets
+        .iter()
+        .map(|t| (t.ecosystem.as_str(), t.package.as_str()))
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            ("crates", "serde"),
+            ("crates", "tokio"),
+            ("crates", "tempfile"),
+            ("crates", "cc")
+        ]
+    );
+}
+
+#[test]
+fn parse_manifest_extracts_package_json_dependencies() {
+    let targets = mekiki::audit::parse_manifest(
+        "package.json",
+        r#"{"dependencies":{"react":"latest","lodash":"^4.0.0"},"devDependencies":{"typescript":"^5"}}"#,
+    )
+    .unwrap();
+    let names: Vec<(&str, &str)> = targets
+        .iter()
+        .map(|t| (t.ecosystem.as_str(), t.package.as_str()))
+        .collect();
+    assert_eq!(
+        names,
+        vec![("npm", "lodash"), ("npm", "react"), ("npm", "typescript")]
+    );
+}
+
+#[test]
+fn parse_manifest_extracts_pyproject_dependencies() {
+    let targets = mekiki::audit::parse_manifest(
+        "pyproject.toml",
+        r#"
+[project]
+dependencies = ["requests>=2", "numpy; python_version>'3.10'", "rich"]
+"#,
+    )
+    .unwrap();
+    let names: Vec<(&str, &str)> = targets
+        .iter()
+        .map(|t| (t.ecosystem.as_str(), t.package.as_str()))
+        .collect();
+    assert_eq!(
+        names,
+        vec![("pypi", "requests"), ("pypi", "numpy"), ("pypi", "rich")]
+    );
+}
+
+#[test]
+fn parse_manifest_extracts_go_requirements_and_deduplicates() {
+    let targets = mekiki::audit::parse_manifest(
+        "go.mod",
+        r#"
+module example.com/app
+
+go 1.22
+
+require github.com/gin-gonic/gin v1.10.0
+
+require (
+    github.com/stretchr/testify v1.9.0 // indirect
+    github.com/gin-gonic/gin v1.10.0
+)
+"#,
+    )
+    .unwrap();
+    let names: Vec<(&str, &str)> = targets
+        .iter()
+        .map(|t| (t.ecosystem.as_str(), t.package.as_str()))
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            ("go", "github.com/gin-gonic/gin"),
+            ("go", "github.com/stretchr/testify")
+        ]
+    );
+}
+
+#[test]
+fn render_audit_sarif_is_valid_json_and_sarif_210() {
+    let policy = Policy::default().unwrap();
+    let verification = evaluate_verification(VerificationInput {
+        target: "missing-package",
+        ecosystem: "crates",
+        resolved_repo: None,
+        repo: None,
+        detail: None,
+        registry: None,
+        deps: None,
+        offline: false,
+        repo_lookup_failed: false,
+        policy: &policy,
+    });
+    let report = mekiki::audit::AuditReport {
+        source: "Cargo.toml".into(),
+        total: 1,
+        passed: 0,
+        warned: 0,
+        failed: 1,
+        results: vec![verification],
+    };
+    let rendered = mekiki::audit::render_audit_sarif(&report);
+    let sarif: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+    assert_eq!(sarif["version"], "2.1.0");
+    assert!(sarif["$schema"].as_str().unwrap().contains("sarif"));
+    assert_eq!(sarif["runs"][0]["tool"]["driver"]["name"], "mekiki");
+    let results = sarif["runs"][0]["results"].as_array().unwrap();
+    assert_eq!(results.len(), 1);
+    assert!(results[0]["ruleId"].as_str().is_some());
+    assert!(results[0]["message"]["text"].as_str().is_some());
+    assert!(
+        mekiki::audit::render_audit_markdown(&report).contains("missing-package"),
+        "markdown should include package name"
+    );
 }

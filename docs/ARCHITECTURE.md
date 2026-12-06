@@ -1,6 +1,6 @@
 # Architecture
 
-This document is the working map of the `mekiki` codebase: what each module does, how data flows from a user query to a verified recommendation, and where to extend. Paths refer to files under `src/` unless noted. Behavior descriptions match the code as of `0.2.0`.
+This document is the working map of the `mekiki` codebase: what each module does, how data flows from a user query to a verified recommendation, and where to extend. Paths refer to files under `src/` unless noted. Behavior descriptions match the code as of the unreleased `0.3.0` line. The machine-readable output contract for every command and MCP tool is specified in [SCHEMA.md](SCHEMA.md).
 
 ## Overview
 
@@ -31,7 +31,7 @@ plus a zero-dependency Python bridge (`skills/mekiki/scripts/mekiki_bridge.py`) 
                      src/cache.rs (SQLite)
                               |
                               v
-                  src/scoring.rs + src/verify.rs + src/report.rs
+                  src/scoring.rs + src/verify.rs + src/audit.rs + src/report.rs
 ```
 
 ## Entrypoints
@@ -50,6 +50,7 @@ plus a zero-dependency Python bridge (`skills/mekiki/scripts/mekiki_bridge.py`) 
 | `report` | Comparison straight to an HTML file |
 | `inspect` | Deep read-only look at one repository |
 | `verify` | Anti-slopsquatting gate for a package or repository |
+| `audit` | Verify every direct dependency in a manifest file, optional SARIF 2.1.0 output |
 | `setup` | Print ready-to-paste MCP client snippets |
 | `cache stats\|clear` | Local cache management |
 | `doctor` | Environment and connectivity diagnostics |
@@ -58,13 +59,14 @@ Configuration comes from environment variables in `RuntimeConfig::from_env` (`sr
 
 ### MCP stdio (`src/mcp/stdio.rs`)
 
-Line-delimited JSON-RPC 2.0 on stdin/stdout. A dedicated reader thread feeds an async channel; a dedicated writer thread serializes responses and explicitly flushes stdout after every line, keeping protocol traffic clean of diagnostics (those go to stderr only). `src/mcp/mod.rs` implements `initialize`, `ping`, `tools/list`, and `tools/call` for five tools:
+Line-delimited JSON-RPC 2.0 on stdin/stdout. A dedicated reader thread feeds an async channel; a dedicated writer thread serializes responses and explicitly flushes stdout after every line, keeping protocol traffic clean of diagnostics (those go to stderr only). `src/mcp/mod.rs` implements `initialize`, `ping`, `tools/list`, and `tools/call` for six tools:
 
 - `oss_discover` - scored discovery across GitHub, HN, and optional self-hosted web search
 - `oss_compare` - compare 1 to 8 repositories
 - `oss_inspect` - non-clone inspection of one repository
 - `oss_verify` - final anti-slopsquatting and fact-verification gate
 - `oss_alternatives` - maintained replacements for a legacy or bloated target
+- `oss_audit` - batch verification of every direct dependency in a manifest; the manifest text is passed inline because the MCP surface never reads filesystem paths
 
 Every tool accepts an optional per-call `privacy` argument. The server ranks profiles (standard 0, self-hosted 1, strict 2, offline 3) and refuses any call that would relax the configured profile; tightening creates a scoped `Engine` view over the same cache. Errors and tool results pass through `scrub_secrets` before leaving the process.
 
@@ -116,6 +118,15 @@ The final gate. Input is a package name or `owner/repo` slug plus an ecosystem h
 4. When only a registry entry is known, resolves the repository from the registry's `repo_url` backlink, then fetches details and deps.dev signals for that repository.
 5. Hands everything to `verify::evaluate_verification` (below).
 
+### `audit`
+
+Implemented in `src/audit.rs`. The input is one dependency manifest: on the CLI a local file path (`Cargo.toml`, `package.json`, `requirements.txt`, `pyproject.toml`, `Gemfile`, `go.mod`, `composer.json`, and .NET project files); over MCP (`oss_audit`) the manifest text itself, because the MCP surface never reads filesystem paths.
+
+1. Parses the manifest and extracts the direct dependencies (name plus version requirement where the format records one). Unreadable or unparsable manifests fail fast with a plain error, before any network activity.
+2. Resolves each dependency to its registry ecosystem and runs the same evidence pipeline as `verify` (registry existence, typosquatting and slopsquatting checks, package status, CVEs, Scorecard, hooks), producing one `VerifyReport` per package.
+3. Emits an `AuditReport`: per-package `PASS` / `WARN` / `FAIL` status, an overall status equal to the worst package, and a deduplicated union of risk flags. The JSON shape is specified in [SCHEMA.md](SCHEMA.md).
+4. `mekiki audit <manifest> --sarif <path>` additionally renders the result as a SARIF 2.1.0 log (see Reports below) for CI code scanning.
+
 ### `doctor`
 
 Reports the binary version, whether a GitHub token is present, the active privacy profile, cache entry counts, and whether the configured search URL answers `/readyz`. It is read-only and safe to run anywhere.
@@ -127,7 +138,7 @@ All clients go through `SafeHttpClient` (`src/security/net.rs`), never a raw req
 | Client | Upstream | Role |
 | --- | --- | --- |
 | `github.rs` | api.github.com, raw.githubusercontent.com | Raw and "core" repo searches run in parallel; `batch_compare_repos` uses GraphQL when a token is available and falls back to unauthenticated REST (60 req/h) otherwise; `inspect_repo` fetches trees, files, issues, releases; infers language hints and manifest package names |
-| `registries.rs` | crates.io, registry.npmjs.org, api.npmjs.org, pypi.org, rubygems.org | Registry existence, latest version, creation date, download counts, repo backlink, license, deprecated or yanked status, install hooks; `normalize_ecosystem` also accepts go and maven aliases |
+| `registries.rs` | crates.io, registry.npmjs.org, api.npmjs.org, pypi.org, rubygems.org, proxy.golang.org, repo.packagist.org, api.nuget.org | Registry existence, latest version, creation date, download counts, repo backlink, license, deprecated or yanked status, install hooks across crates, npm, PyPI, RubyGems, Go modules, PHP (Packagist), and .NET (NuGet); `normalize_ecosystem` also accepts go, packagist, nuget, and maven aliases |
 | `depsdev.rs` | api.deps.dev | Transitive dependency count, OpenSSF Scorecard score and per-check scores, OSV advisory count and IDs, earliest publish date |
 | `hn.rs` | hn.algolia.com | Community discussion signals, with filler-word filtering so marketing adjectives do not pollute queries |
 | `rustxng.rs` | self-hosted SearXNG (opt-in) | Web search fallback that only activates when `MEKIKI_SEARCH_URL` is set and the privacy profile is `standard` or `self-hosted`; extracts repo slugs from hits; default engines `github,hackernews,reddit`, overridable via `MEKIKI_SEARCH_ENGINES` |
@@ -200,6 +211,7 @@ Weights come from `config/default_policy.toml` per profile: `production-safe` (d
 
 - registry existence and identity for the resolved ecosystem
 - repository backlink: does the registry entry point back to the repository, and does the repository manifest name match
+- typosquatting: the requested package name is compared against popular package names in the same registry, and a close non-exact match raises a warning or failure so look-alike names are rejected before installation
 - slopsquatting: package age vs download count against `slopsquat_max_age_days` / `slopsquat_min_downloads`
 - package status: deprecated or yanked
 - known vulnerabilities: OSV advisory count and IDs from deps.dev
@@ -210,9 +222,9 @@ Weights come from `config/default_policy.toml` per profile: `production-safe` (d
 
 A production recommendation requires `PASS`; every `WARN` must be explained; `FAIL` rejects the candidate. The engine never fabricates counts, dates, licenses, or CVE status; missing evidence produces a warning, not an invented value.
 
-## Reports (`src/report.rs`)
+## Reports (`src/report.rs`, `src/audit.rs`)
 
-`compare_markdown` renders a compact evidence table (stars, license, release, downloads, transitive deps, CVEs, scorecard). `render_compare_html` / `write_compare_html` produce a self-contained HTML file with escaped untrusted text, suitable for sharing without a server.
+`compare_markdown` renders a compact evidence table (stars, license, release, downloads, transitive deps, CVEs, scorecard). `render_compare_html` / `write_compare_html` produce a self-contained HTML file with escaped untrusted text, suitable for sharing without a server. `mekiki audit --sarif` renders an `AuditReport` as a SARIF 2.1.0 log for CI code scanning: `FAIL` checks map to `error`, `WARN` checks to `warning`, and `PASS` checks are omitted; the full mapping is part of the output contract in [SCHEMA.md](SCHEMA.md).
 
 ## Adding a new ecosystem or registry
 

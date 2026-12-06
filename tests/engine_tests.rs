@@ -65,7 +65,7 @@ async fn mcp_initialize_notification_and_tools_list() {
     .await
     .unwrap();
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 5);
+    assert_eq!(tools.len(), 6);
     let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
     for expected in [
         "oss_discover",
@@ -73,6 +73,7 @@ async fn mcp_initialize_notification_and_tools_list() {
         "oss_inspect",
         "oss_verify",
         "oss_alternatives",
+        "oss_audit",
     ] {
         assert!(names.contains(&expected), "missing tool {expected}");
     }
@@ -184,6 +185,12 @@ async fn engine_verify_offline_accepts_rubygems_and_go() {
         ("gem", "rubygems"),
         ("go", "go"),
         ("golang", "go"),
+        ("packagist", "packagist"),
+        ("php", "packagist"),
+        ("composer", "packagist"),
+        ("nuget", "nuget"),
+        ("dotnet", "nuget"),
+        ("csharp", "nuget"),
     ] {
         let report = engine
             .verify(VerifyParams {
@@ -286,7 +293,12 @@ async fn engine_verify_package_auto_resolves_registry_github_repo_from_cache() {
 #[tokio::test]
 async fn mcp_verify_rubygems_and_go_accepted_offline() {
     let engine = offline_engine();
-    for (eco, label) in [("rubygems", "rubygems"), ("go", "go")] {
+    for (eco, label) in [
+        ("rubygems", "rubygems"),
+        ("go", "go"),
+        ("packagist", "packagist"),
+        ("nuget", "nuget"),
+    ] {
         let resp = handle_request(
             &engine,
             json!({
@@ -677,7 +689,7 @@ async fn http_daemon_host_origin_auth_and_mcp() {
         .unwrap();
     assert_eq!(res.status(), 200);
     let body: Value = res.json().await.unwrap();
-    assert_eq!(body["result"]["tools"].as_array().unwrap().len(), 5);
+    assert_eq!(body["result"]["tools"].as_array().unwrap().len(), 6);
 
     // Non-POST on /mcp is rejected.
     let res = client.get(format!("{base}/mcp")).send().await.unwrap();
@@ -906,6 +918,55 @@ async fn mcp_alternatives_secret_target_is_error_and_never_echoed() {
         "secret leaked in error: {text}"
     );
     assert!(!text.contains("ghp_"), "token prefix leaked: {text}");
+}
+
+#[tokio::test]
+async fn mcp_audit_accepts_inline_packages_and_rejects_file_paths() {
+    let engine = offline_engine();
+    let resp = handle_request(
+        &engine,
+        json!({
+            "jsonrpc":"2.0","id":41,
+            "method":"tools/call",
+            "params":{"name":"oss_audit","arguments":{"packages":[{"ecosystem":"crates","package":"serde"}]}}
+        }),
+    )
+    .await
+    .unwrap();
+    let result = &resp["result"];
+    assert_eq!(result["isError"], false, "{result}");
+    assert_eq!(result["structuredContent"]["total"], 1);
+    assert_eq!(result["structuredContent"]["results"][0]["target"], "serde");
+
+    let schema = handle_request(
+        &engine,
+        json!({"jsonrpc":"2.0","id":42,"method":"tools/list"}),
+    )
+    .await
+    .unwrap();
+    let audit = schema["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "oss_audit")
+        .unwrap();
+    let properties = audit["inputSchema"]["properties"].as_object().unwrap();
+    assert!(!properties.contains_key("path"));
+    assert!(properties.contains_key("packages"));
+    assert!(properties.contains_key("manifest_content"));
+}
+
+#[test]
+fn cli_parse_audit() {
+    let cli =
+        Cli::try_parse_from(["mekiki", "audit", "Cargo.toml", "--sarif", "audit.sarif"]).unwrap();
+    match cli.command {
+        Command::Audit { path, sarif } => {
+            assert_eq!(path, PathBuf::from("Cargo.toml"));
+            assert_eq!(sarif, Some(PathBuf::from("audit.sarif")));
+        }
+        _ => panic!("expected audit command"),
+    }
 }
 
 #[test]

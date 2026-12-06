@@ -1,6 +1,7 @@
 pub mod http;
 pub mod stdio;
 
+use crate::audit::AuditTarget;
 use crate::config::PrivacyProfile;
 use crate::engine::{
     AlternativesParams, CompareParams, DiscoverParams, Engine, EngineError, InspectParams,
@@ -110,7 +111,20 @@ fn tools_list() -> Value {
                         "target": {"type": "string", "description": "Package name or owner/repo slug to verify"},
                         "package": {"type": "string", "description": "Package name (alternative to target)"},
                         "repo": {"type": "string", "description": "GitHub repository slug to cross-check, or target shorthand"},
-                        "ecosystem": {"type": "string", "enum": ["github", "crates", "npm", "pypi", "rubygems", "go", "auto"], "description": "Ecosystem hint (default auto)"},
+                        "ecosystem": {"type": "string", "enum": ["github", "crates", "npm", "pypi", "rubygems", "go", "packagist", "nuget", "auto"], "description": "Ecosystem hint (default auto)"},
+                        "privacy": {"type": "string", "enum": ["strict", "self-hosted", "standard", "offline"]}
+                    }),
+                    &[]
+                )
+            },
+            {
+                "name": "oss_audit",
+                "description": "Batch-verify dependencies supplied inline as package pairs or as manifest content. Does not read filesystem paths.",
+                "inputSchema": input_schema(
+                    json!({
+                        "packages": {"type": "array", "maxItems": 50, "items": {"type": "object", "properties": {"ecosystem": {"type": "string"}, "package": {"type": "string"}}, "required": ["ecosystem", "package"]}, "description": "Dependencies to verify inline"},
+                        "manifest_type": {"type": "string", "enum": ["Cargo.toml", "package.json", "pyproject.toml", "go.mod"], "description": "Manifest format when using manifest_content"},
+                        "manifest_content": {"type": "string", "maxLength": 131072, "description": "Inline manifest content (maximum 128 KiB)"},
                         "privacy": {"type": "string", "enum": ["strict", "self-hosted", "standard", "offline"]}
                     }),
                     &[]
@@ -179,6 +193,7 @@ async fn call_tool(engine: &Engine, req_obj: &serde_json::Map<String, Value>) ->
         "oss_inspect" => run_inspect(engine, arguments).await,
         "oss_verify" => run_verify(engine, arguments).await,
         "oss_alternatives" => run_alternatives(engine, arguments).await,
+        "oss_audit" => run_audit(engine, arguments).await,
         _ => Err(format!("unknown tool: {name}")),
     };
 
@@ -319,6 +334,42 @@ async fn run_verify(engine: &Engine, arguments: Value) -> Result<Value, String> 
         .await
         .map_err(|e| engine_error_text(&e))?;
     serde_json::to_value(&result).map_err(|e| e.to_string())
+}
+
+async fn run_audit(engine: &Engine, arguments: Value) -> Result<Value, String> {
+    let (source, targets) = if let Some(items) = arguments.get("packages").and_then(Value::as_array)
+    {
+        if items.is_empty() {
+            return Err("oss_audit requires at least one package".to_owned());
+        }
+        let mut targets = Vec::with_capacity(items.len());
+        for item in items {
+            targets.push(
+                serde_json::from_value::<AuditTarget>(item.clone())
+                    .map_err(|e| format!("invalid package entry: {e}"))?,
+            );
+        }
+        ("packages".to_owned(), targets)
+    } else {
+        let manifest_type = arguments
+            .get("manifest_type")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing required argument: packages or manifest_type".to_owned())?;
+        let content = arguments
+            .get("manifest_content")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing required argument: manifest_content".to_owned())?;
+        if content.len() > 128 * 1024 {
+            return Err("manifest_content exceeds 128 KiB limit".to_owned());
+        }
+        let targets = crate::audit::parse_manifest(manifest_type, content)?;
+        (manifest_type.to_owned(), targets)
+    };
+    let report = engine
+        .audit(source, targets)
+        .await
+        .map_err(|e| engine_error_text(&e))?;
+    serde_json::to_value(&report).map_err(|e| e.to_string())
 }
 
 fn engine_error_text(err: &EngineError) -> String {

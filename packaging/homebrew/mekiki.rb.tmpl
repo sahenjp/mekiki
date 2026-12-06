@@ -1,0 +1,36 @@
+# Homebrew formula template for mekiki.
+# The release workflow renders this file into Formula/mekiki.rb,
+# substituting the release version (without the leading "v") and the
+# per-target archive checksums taken from the release SHA256SUMS.txt
+# into the version and sha256 placeholders below.
+class Mekiki < Formula
+  desc "Read-only supply-chain gate for choosing and verifying open-source packages"
+  homepage "https://github.com/sahenjp/mekiki"
+  version "{{VERSION}}"
+  license "MIT"
+
+  on_macos do
+    depends_on arch: :arm64 if Hardware::CPU.intel?
+    url "https://github.com/sahenjp/mekiki/releases/download/v#{version}/mekiki-v#{version}-aarch64-apple-darwin.tar.gz"
+    sha256 "{{SHA256_DARWIN_ARM64}}"
+  end
+
+  on_linux do
+    if Hardware::CPU.intel?
+      url "https://github.com/sahenjp/mekiki/releases/download/v#{version}/mekiki-v#{version}-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "{{SHA256_LINUX_X86_64}}"
+    else
+      url "https://github.com/sahenjp/mekiki/releases/download/v#{version}/mekiki-v#{version}-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "{{SHA256_LINUX_ARM64}}"
+    end
+  end
+
+  def install
+    bin.install "mekiki"
+    pkgshare.install "skills/mekiki"
+  end
+
+  test do
+    assert_match version.to_s, shell_output("#{bin}/mekiki --version")
+  end
+end

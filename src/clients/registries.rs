@@ -1,5 +1,7 @@
 use super::*;
 use serde_json::Value;
+use std::cmp::Ordering;
+use std::fmt::Write as _;
 
 fn default_true() -> bool {
     true
@@ -41,11 +43,310 @@ fn normalize_ecosystem(ecosystem: &str) -> Result<&'static str, ClientError> {
         "pypi" | "python" | "pip" => Ok("pypi"),
         "rubygems" | "ruby" | "gem" => Ok("rubygems"),
         "go" | "golang" => Ok("go"),
+        "packagist" | "php" | "composer" => Ok("packagist"),
+        "nuget" | "dotnet" | "csharp" => Ok("nuget"),
         "maven" | "java" => Ok("maven"),
         _ => Err(ClientError::Invalid(format!(
             "unsupported ecosystem: {ecosystem}"
         ))),
     }
+}
+
+fn push_percent_encoded(out: &mut String, text: &str, case_encode: bool) {
+    for ch in text.chars() {
+        if case_encode && ch.is_ascii_uppercase() {
+            out.push('!');
+            out.push(ch.to_ascii_lowercase());
+        } else if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '.' | '_' | '~' | '!') {
+            out.push(ch);
+        } else {
+            let mut buf = [0u8; 4];
+            for byte in ch.encode_utf8(&mut buf).as_bytes() {
+                let _ = write!(out, "%{byte:02X}");
+            }
+        }
+    }
+}
+
+fn go_module_escape(module: &str) -> String {
+    module
+        .split('/')
+        .map(|segment| {
+            let mut out = String::new();
+            push_percent_encoded(&mut out, segment, true);
+            out
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn registry_path_escape(path: &str) -> String {
+    path.split('/')
+        .map(|segment| {
+            let mut out = String::new();
+            push_percent_encoded(&mut out, segment, false);
+            out
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn split_version(version: &str) -> (Vec<u64>, Option<String>) {
+    let trimmed = version
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .split('+')
+        .next()
+        .unwrap_or_default();
+    let (core, prerelease) = trimmed
+        .split_once('-')
+        .map_or((trimmed, None), |(c, p)| (c, Some(p.to_owned())));
+    let numbers = core
+        .split('.')
+        .map(|part| {
+            let digits: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse::<u64>().unwrap_or(0)
+        })
+        .collect();
+    (numbers, prerelease)
+}
+
+fn compare_prerelease(a: Option<&str>, b: Option<&str>) -> Ordering {
+    match (a, b) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(a), Some(b)) => {
+            let aa: Vec<&str> = a.split('.').collect();
+            let bb: Vec<&str> = b.split('.').collect();
+            for idx in 0..aa.len().max(bb.len()) {
+                let (Some(x), Some(y)) = (aa.get(idx), bb.get(idx)) else {
+                    return aa.len().cmp(&bb.len());
+                };
+                let xn = x.parse::<u64>();
+                let yn = y.parse::<u64>();
+                let ord = match (xn, yn) {
+                    (Ok(x), Ok(y)) => x.cmp(&y),
+                    (Ok(_), Err(_)) => Ordering::Less,
+                    (Err(_), Ok(_)) => Ordering::Greater,
+                    (Err(_), Err(_)) => x.cmp(y),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            Ordering::Equal
+        }
+    }
+}
+
+fn compare_versions(a: &str, b: &str) -> Ordering {
+    let (an, ap) = split_version(a);
+    let (bn, bp) = split_version(b);
+    for idx in 0..an.len().max(bn.len()) {
+        let ord = an
+            .get(idx)
+            .copied()
+            .unwrap_or(0)
+            .cmp(&bn.get(idx).copied().unwrap_or(0));
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    compare_prerelease(ap.as_deref(), bp.as_deref())
+}
+
+fn version_of(value: &Value) -> &str {
+    value.get("version").and_then(Value::as_str).unwrap_or("")
+}
+
+fn is_dev_version(version: &str) -> bool {
+    let lower = version.trim().to_ascii_lowercase();
+    lower.starts_with("dev-") || lower.ends_with("-dev") || lower.contains("-dev-")
+}
+
+fn parse_go_response(package: &str, v: &Value) -> RegistryInfo {
+    RegistryInfo {
+        ecosystem: "go".into(),
+        package: package.to_owned(),
+        exists: true,
+        latest_version: clean_opt(v.get("Version").and_then(Value::as_str), 128),
+        created_at: v.get("Time").and_then(Value::as_str).map(str::to_owned),
+        downloads_total: None,
+        downloads_recent: None,
+        repo_url: None,
+        license: None,
+        deprecated_or_yanked: None,
+        install_hooks: Vec::new(),
+        fetch_attempted: true,
+    }
+}
+
+async fn go_lookup(c: &SafeHttpClient, package: &str) -> Result<RegistryInfo, ClientError> {
+    let url = format!(
+        "https://proxy.golang.org/{}/@latest",
+        go_module_escape(package)
+    );
+    let v = c.get_json::<Value>(&url, None).await?;
+    Ok(parse_go_response(package, &v))
+}
+
+fn packagist_versions<'a>(package: &str, v: &'a Value) -> Vec<&'a Value> {
+    let Some(packages) = v.get("packages").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    packages
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(package))
+        .or_else(|| packages.iter().next())
+        .and_then(|(_, versions)| versions.as_array())
+        .map(|versions| versions.iter().collect())
+        .unwrap_or_default()
+}
+
+fn select_latest_version(mut versions: Vec<&Value>, skip_dev: bool) -> Option<&Value> {
+    if skip_dev {
+        let non_dev: Vec<&Value> = versions
+            .iter()
+            .copied()
+            .filter(|v| !is_dev_version(version_of(v)))
+            .collect();
+        if !non_dev.is_empty() {
+            versions = non_dev;
+        }
+    }
+    versions
+        .into_iter()
+        .max_by(|a, b| compare_versions(version_of(a), version_of(b)))
+}
+
+fn parse_packagist_response(package: &str, v: &Value) -> RegistryInfo {
+    let selected = select_latest_version(packagist_versions(package, v), true);
+    let abandoned = selected.and_then(|ver| match ver.get("abandoned") {
+        Some(Value::String(replacement)) if !replacement.trim().is_empty() => Some(format!(
+            "package is abandoned; use {}",
+            clean(replacement, 256).0
+        )),
+        Some(Value::Bool(true)) => Some("package is abandoned".to_owned()),
+        Some(Value::Object(_)) => Some("package is abandoned".to_owned()),
+        _ => None,
+    });
+    RegistryInfo {
+        ecosystem: "packagist".into(),
+        package: package.to_owned(),
+        exists: selected.is_some(),
+        latest_version: selected
+            .and_then(|ver| clean_opt(ver.get("version").and_then(Value::as_str), 128)),
+        created_at: selected
+            .and_then(|ver| ver.get("time"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        downloads_total: None,
+        downloads_recent: None,
+        repo_url: selected.and_then(|ver| {
+            clean_opt(
+                ver.get("source")
+                    .and_then(|s| s.get("url"))
+                    .and_then(Value::as_str),
+                2048,
+            )
+        }),
+        license: selected.and_then(|ver| {
+            clean_opt(
+                ver.get("license")
+                    .and_then(Value::as_array)
+                    .and_then(|l| l.first())
+                    .and_then(Value::as_str)
+                    .or_else(|| ver.get("license").and_then(Value::as_str)),
+                512,
+            )
+        }),
+        deprecated_or_yanked: abandoned,
+        install_hooks: Vec::new(),
+        fetch_attempted: true,
+    }
+}
+
+async fn packagist_lookup(c: &SafeHttpClient, package: &str) -> Result<RegistryInfo, ClientError> {
+    let url = format!(
+        "https://repo.packagist.org/p2/{}.json",
+        registry_path_escape(&package.to_ascii_lowercase())
+    );
+    let v = c.get_json::<Value>(&url, None).await?;
+    Ok(parse_packagist_response(package, &v))
+}
+
+fn nuget_catalog_entries(v: &Value) -> Vec<&Value> {
+    let mut entries = Vec::new();
+    if let Some(items) = v.get("items").and_then(Value::as_array) {
+        for page in items {
+            if let Some(leaves) = page.get("items").and_then(Value::as_array) {
+                entries.extend(leaves.iter());
+            } else if page.get("catalogEntry").is_some() {
+                entries.push(page);
+            }
+        }
+    }
+    entries
+}
+
+fn nuget_version_of(entry: &Value) -> &str {
+    entry
+        .get("catalogEntry")
+        .and_then(|c| c.get("version"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+}
+
+fn parse_nuget_deprecation(deprecation: Option<&Value>) -> Option<String> {
+    match deprecation {
+        Some(Value::Object(obj)) => obj
+            .get("message")
+            .and_then(Value::as_str)
+            .map(|m| clean(m, 512).0)
+            .filter(|m| !m.is_empty())
+            .or_else(|| Some("package is deprecated".to_owned())),
+        Some(Value::Bool(true)) => Some("package is deprecated".to_owned()),
+        Some(Value::String(s)) => clean_opt(Some(s), 512),
+        _ => None,
+    }
+}
+
+fn parse_nuget_response(package: &str, v: &Value) -> RegistryInfo {
+    let selected = nuget_catalog_entries(v)
+        .into_iter()
+        .max_by(|a, b| compare_versions(nuget_version_of(a), nuget_version_of(b)));
+    let catalog = selected.and_then(|entry| entry.get("catalogEntry"));
+    RegistryInfo {
+        ecosystem: "nuget".into(),
+        package: package.to_owned(),
+        exists: catalog.is_some(),
+        latest_version: catalog
+            .and_then(|c| clean_opt(c.get("version").and_then(Value::as_str), 128)),
+        created_at: catalog
+            .and_then(|c| c.get("published"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        downloads_total: None,
+        downloads_recent: None,
+        repo_url: catalog
+            .and_then(|c| clean_opt(c.get("projectUrl").and_then(Value::as_str), 2048)),
+        license: catalog
+            .and_then(|c| clean_opt(c.get("licenseExpression").and_then(Value::as_str), 512)),
+        deprecated_or_yanked: catalog.and_then(|c| parse_nuget_deprecation(c.get("deprecation"))),
+        install_hooks: Vec::new(),
+        fetch_attempted: true,
+    }
+}
+
+async fn nuget_lookup(c: &SafeHttpClient, package: &str) -> Result<RegistryInfo, ClientError> {
+    let lower = package.to_ascii_lowercase();
+    let url = format!(
+        "https://api.nuget.org/v3/registration5-semver1/{}/index.json",
+        url_encode(&lower)
+    );
+    let v = c.get_json::<Value>(&url, None).await?;
+    Ok(parse_nuget_response(package, &v))
 }
 
 fn parse_crates_response(package: &str, v: &Value) -> RegistryInfo {
@@ -404,7 +705,7 @@ pub async fn lookup(
     package: &str,
 ) -> Result<RegistryInfo, ClientError> {
     let eco = normalize_ecosystem(ecosystem)?;
-    if matches!(eco, "go" | "maven") {
+    if matches!(eco, "maven") {
         return Ok(RegistryInfo {
             ecosystem: eco.to_owned(),
             package: package.to_owned(),
@@ -429,6 +730,9 @@ pub async fn lookup(
         "npm" => npm_lookup(&c, package).await,
         "pypi" => pypi_lookup(&c, package).await,
         "rubygems" => rubygems_lookup(&c, package).await,
+        "go" => go_lookup(&c, package).await,
+        "packagist" => packagist_lookup(&c, package).await,
+        "nuget" => nuget_lookup(&c, package).await,
         other => {
             return Ok(RegistryInfo {
                 ecosystem: other.to_owned(),
@@ -555,5 +859,122 @@ mod tests {
         assert_eq!(info.created_at.as_deref(), Some("2009-07-25T18:01:49.000Z"));
         let without_versions = parse_rubygems_response("rails", &gem, None);
         assert!(without_versions.created_at.is_none());
+    }
+
+    #[test]
+    fn go_module_escape_uses_proxy_case_encoding() {
+        assert_eq!(
+            go_module_escape("github.com/BurntSushi/toml"),
+            "github.com/!burnt!sushi/toml"
+        );
+        assert_eq!(
+            go_module_escape("example.com/MIXED/case-OK"),
+            "example.com/!m!i!x!e!d/case-!o!k"
+        );
+    }
+
+    #[test]
+    fn go_response_extracts_version_and_time() {
+        let body = json!({
+            "Version": "v1.4.2",
+            "Time": "2024-05-06T07:08:09Z"
+        });
+        let info = parse_go_response("github.com/gin-gonic/gin", &body);
+        assert_eq!(info.ecosystem, "go");
+        assert!(info.exists);
+        assert_eq!(info.latest_version.as_deref(), Some("v1.4.2"));
+        assert_eq!(info.created_at.as_deref(), Some("2024-05-06T07:08:09Z"));
+        assert!(info.fetch_attempted);
+    }
+
+    #[test]
+    fn packagist_response_selects_latest_non_dev_and_metadata() {
+        let body = json!({
+            "packages": {
+                "monolog/monolog": [
+                    {
+                        "version": "dev-main",
+                        "time": "2026-01-01T00:00:00+00:00",
+                        "source": {"url": "https://github.com/Seldaek/monolog.git"},
+                        "license": ["MIT"]
+                    },
+                    {
+                        "version": "1.9.0",
+                        "time": "2014-01-01T00:00:00+00:00",
+                        "source": {"url": "https://github.com/Seldaek/monolog.git"},
+                        "license": ["MIT"]
+                    },
+                    {
+                        "version": "1.10.0",
+                        "time": "2014-05-01T00:00:00+00:00",
+                        "source": {"url": "https://github.com/Seldaek/monolog.git"},
+                        "license": ["MIT"],
+                        "abandoned": "psr/log"
+                    }
+                ]
+            }
+        });
+        let info = parse_packagist_response("monolog/monolog", &body);
+        assert_eq!(info.latest_version.as_deref(), Some("1.10.0"));
+        assert_eq!(
+            info.created_at.as_deref(),
+            Some("2014-05-01T00:00:00+00:00")
+        );
+        assert_eq!(
+            info.repo_url.as_deref(),
+            Some("https://github.com/Seldaek/monolog.git")
+        );
+        assert_eq!(info.license.as_deref(), Some("MIT"));
+        assert!(
+            info.deprecated_or_yanked
+                .as_deref()
+                .is_some_and(|s| s.contains("psr/log")),
+            "{:?}",
+            info.deprecated_or_yanked
+        );
+    }
+
+    #[test]
+    fn nuget_response_flattens_pages_and_selects_latest_version() {
+        let body = json!({
+            "items": [
+                {
+                    "items": [
+                        {
+                            "catalogEntry": {
+                                "version": "13.0.9",
+                                "published": "2021-01-01T00:00:00Z",
+                                "projectUrl": "https://github.com/JamesNK/Newtonsoft.Json",
+                                "licenseExpression": "MIT"
+                            }
+                        },
+                        {
+                            "catalogEntry": {
+                                "version": "13.0.10",
+                                "published": "2026-01-01T00:00:00Z",
+                                "projectUrl": "https://github.com/JamesNK/Newtonsoft.Json",
+                                "licenseExpression": "MIT",
+                                "deprecation": {"message": "use System.Text.Json"}
+                            }
+                        }
+                    ]
+                }
+            ]
+        });
+        let info = parse_nuget_response("Newtonsoft.Json", &body);
+        assert_eq!(info.latest_version.as_deref(), Some("13.0.10"));
+        assert_eq!(info.created_at.as_deref(), Some("2026-01-01T00:00:00Z"));
+        assert_eq!(
+            info.repo_url.as_deref(),
+            Some("https://github.com/JamesNK/Newtonsoft.Json")
+        );
+        assert_eq!(info.license.as_deref(), Some("MIT"));
+        assert!(
+            info.deprecated_or_yanked
+                .as_deref()
+                .is_some_and(|s| s.contains("use System.Text.Json")),
+            "{:?}",
+            info.deprecated_or_yanked
+        );
     }
 }
