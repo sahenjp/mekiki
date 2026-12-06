@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## 0.3.0
+
 ### Added
 
 - Added the `mekiki audit` CLI command and `oss_audit` MCP tool: one-pass verification of every direct dependency in a manifest (such as `Cargo.toml`, `package.json`, `go.mod`), with per-package `PASS` / `WARN` / `FAIL` results and an overall worst-case status. `mekiki audit <manifest> --sarif <path>` writes a SARIF 2.1.0 log for CI code scanning. Over MCP the manifest text is passed inline; the tool never reads filesystem paths.
