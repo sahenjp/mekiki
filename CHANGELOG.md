@@ -12,7 +12,7 @@
 - Added `docs/ARCHITECTURE.md`, a full architecture reference covering entrypoints, engine workflows, upstream clients, the SQLite cache, the five-layer security boundary, scoring, verification, and how to add a new registry.
 - Documented the Windows daemon token path (`%APPDATA%\mekiki\daemon.token`) in `SECURITY.md` and the skill guide.
 - Added a supported versions table and a GitHub Private Vulnerability Reporting link to `SECURITY.md`.
-- Packaging metadata now includes `rust-version = "1.88"` (MSRV) and `[package.metadata.binstall]` in `Cargo.toml`.
+- Packaging metadata now includes `rust-version = "1.89"` (MSRV) and `[package.metadata.binstall]` in `Cargo.toml`.
 
 ### Changed
 

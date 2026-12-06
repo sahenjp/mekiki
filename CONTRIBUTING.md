@@ -6,7 +6,7 @@ Issues and pull requests in Japanese are also welcome. Japanese or English, whic
 
 ## Prerequisites
 
-- Rust 1.88 or newer (the crate uses edition 2024). Verify with `rustc --version`.
+- Rust 1.89 or newer (the crate uses edition 2024). Verify with `rustc --version`.
 - Python 3.10 or newer if you touch the bridge script or its tests.
 - A GitHub token (`GITHUB_TOKEN` or `gh auth login`) for anything beyond rate-limited unauthenticated testing.
 
