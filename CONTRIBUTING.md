@@ -1,7 +1,5 @@
 # Contributing to mekiki
 
-Thanks for your interest in improving mekiki. This guide covers the short path from idea to merged pull request.
-
 Issues and pull requests in Japanese are also welcome. Japanese or English, whichever you prefer.
 
 ## Prerequisites
@@ -60,7 +58,7 @@ Registries live in `src/clients/registries.rs`. To add one:
 
 1. Add the registry host to the allowlist in `src/security/net.rs` (`HOSTS`).
 2. Extend `normalize_ecosystem` with the new ecosystem names, and add a parser for the registry response that fills `RegistryInfo`.
-3. Wire the ecosystem into `infer_ecosystem` in `src/engine.rs` where language-to-registry inference happens, if the mapping is reliable.
+3. Wire the ecosystem into `infer_ecosystem` in `src/engine/mod.rs` where language-to-registry inference happens, if the mapping is reliable.
 4. Add or extend tests in `tests/core_tests.rs` and `tests/engine_tests.rs` using recorded response shapes, not live network calls.
 5. Document the new ecosystem in both READMEs, the `oss_verify` tool description in `src/mcp/mod.rs` if it joins the verify enum, and `docs/ARCHITECTURE.md`.
 

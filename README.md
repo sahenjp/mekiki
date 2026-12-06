@@ -1,8 +1,12 @@
 # mekiki
 
+[![CI](https://github.com/sahenjp/mekiki/actions/workflows/ci.yml/badge.svg)](https://github.com/sahenjp/mekiki/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/mekiki.svg)](https://crates.io/crates/mekiki)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 日本語 | [English](README.en.md)
 
-コーディングエージェントがライブラリを記憶だけから選ぶと、更新の止まったリポジトリや実在しないパッケージ (スロップスクワッティング) を勧めてしまうことがあります。mekiki は GitHub、パッケージレジストリ (crates.io / npm / PyPI / RubyGems / Packagist / NuGet。Go は `go.mod` と Go プロキシ経由)、deps.dev、Hacker News にその場で問い合わせ、検証済みの事実を元に OSS を選ぶための単一バイナリです。名前は品物の良し悪しを見分ける「目利き」に由来します。
+コーディングエージェントが記憶だけからライブラリを選ぶと、更新の止まったリポジトリや実在しないパッケージ (スロップスクワッティング) を勧めてしまうことがあります。mekiki は GitHub、パッケージレジストリ、deps.dev、Hacker News にその場で問い合わせ、検証済みの事実をもとに OSS を選べる単一バイナリです。名前は品物の良し悪しを見分ける「目利き」に由来します。
 
 MCP サーバー、CLI、Agent Skill (`skills/mekiki`) のどの形でも動きます。
 
@@ -13,7 +17,7 @@ MCP サーバー、CLI、Agent Skill (`skills/mekiki`) のどの形でも動き�
 | `discover` | `oss_discover` | GitHub を並列検索し、HN と Web の結果で補って、関連性スコア付きの候補を一覧にします |
 | `compare` | `oss_compare` | 最大 8 リポジトリを Stars / License / Release / Downloads / Transitive Deps / CVEs / OpenSSF Scorecard で並べて比較します。`--html` や `report` で単一 HTML の比較表も出力します |
 | `inspect` | `oss_inspect` | クローンせずに、ツリー、マニフェスト、`CHANGELOG.md`、Issue を確認します |
-| `verify` | `oss_verify` | 実在確認、レジストリとの紐づき、名前の類似によるタイポスクワッティング検知、作成からの経過日数とダウンロード数によるスロップスクワッティング検知、deprecated / yanked、CVE、Scorecard、インストールフックを一度に検証します |
+| `verify` | `oss_verify` | 実在確認、レジストリとの紐づき、タイポスクワッティング / スロップスクワッティング検知、deprecated / yanked、CVE、Scorecard、インストールフックを一度に検証します |
 | `alternatives` | `oss_alternatives` | 古い、重い、アーカイブ済みのライブラリの代わりに、保守されている候補を探します |
 | `audit` | `oss_audit` | マニフェスト (`Cargo.toml` など) の直接依存を一括検証します。`--sarif` で SARIF 2.1.0 のレポートを書き出せます |
 
@@ -31,9 +35,21 @@ $ mekiki compare tokio-rs/tokio BurntSushi/rust-csv
 
 ## インストール
 
-[GitHub Releases](https://github.com/sahenjp/mekiki/releases/latest) からビルド済みバイナリをダウンロードできます。Linux x86_64 / arm64、macOS arm64、Windows x86_64 用のバイナリと `SHA256SUMS.txt` を公開しています。
+crates.io からインストールできます。
 
-ソースからビルドする場合は、Rust のツールチェインを使います。
+```sh
+cargo install mekiki
+```
+
+[cargo-binstall](https://github.com/cargo-bins/cargo-binstall) があればビルド済みバイナリを直接取得できます。
+
+```sh
+cargo binstall mekiki
+```
+
+[GitHub Releases](https://github.com/sahenjp/mekiki/releases/latest) からもダウンロードできます。Linux x86_64 / arm64、macOS arm64、Windows x86_64 用のアーカイブと `SHA256SUMS.txt` を公開し、すべての成果物に SLSA ビルド provenance を添付しています。
+
+ソースからビルドする場合:
 
 ```sh
 cargo install --git https://github.com/sahenjp/mekiki
@@ -75,7 +91,7 @@ mekiki serve --host 127.0.0.1 --port 18790 --idle-timeout 1800
 
 デーモンは `/mcp` と `/healthz` を提供し、`/mcp` へのリクエストを Bearer トークンで保護します。トークンは Linux では `~/.config/mekiki/daemon.token`、macOS では `~/Library/Application Support/mekiki/daemon.token`、Windows では `%APPDATA%\mekiki\daemon.token` に保存され、Linux と macOS では権限 0600 になります。`MEKIKI_TOKEN_FILE` で保存先を変えられます。
 
-`MEKIKI_SEARCH_URL` に RustXNG または SearXNG の URL を設定すると、セルフホストの検索で候補を補強できます。検索エンジンは `MEKIKI_SEARCH_ENGINES` で変更でき、既定値は `github,hackernews,reddit` です。なお、`mekiki` は GitHub、HN Algolia、`deps.dev`、各パッケージレジストリを直接参照して単体で動作するため、この設定は任意であり、設定した検索インスタンスに接続できないときは GitHub と Hacker News の結果に切り替えて検索を続けます。
+`MEKIKI_SEARCH_URL` に RustXNG または SearXNG の URL を設定すると、セルフホストの検索で候補を補強できます。検索エンジンは `MEKIKI_SEARCH_ENGINES` で変更でき、既定値は `github,hackernews,reddit` です。この設定は任意です。mekiki は GitHub、HN Algolia、deps.dev、各レジストリだけで動作し、検索インスタンスに接続できないときは GitHub と Hacker News の結果だけで検索を続けます。
 
 ## 安全性とプライバシー
 

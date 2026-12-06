@@ -1,6 +1,6 @@
 # Architecture
 
-This document is the working map of the `mekiki` codebase: what each module does, how data flows from a user query to a verified recommendation, and where to extend. Paths refer to files under `src/` unless noted. Behavior descriptions match the code as of the unreleased `0.3.0` line. The machine-readable output contract for every command and MCP tool is specified in [SCHEMA.md](SCHEMA.md).
+This document describes what each module in the `mekiki` codebase does, how data flows from a user query to a verified recommendation, and where to extend. Paths refer to files under `src/` unless noted. Behavior descriptions match the code as of `0.3.0`. The machine-readable output contract for every command and MCP tool is specified in [SCHEMA.md](SCHEMA.md).
 
 ## Overview
 
@@ -10,7 +10,7 @@ This document is the working map of the `mekiki` codebase: what each module does
 - an MCP server over stdio (`src/mcp/stdio.rs`)
 - a hardened localhost HTTP daemon (`src/mcp/http.rs`)
 
-plus a zero-dependency Python bridge (`skills/mekiki/scripts/mekiki_bridge.py`) for harnesses that have no MCP client. Every surface funnels into the same `Engine` (`src/engine.rs`), so validation, caching, and security policy behave identically regardless of entrypoint.
+plus a zero-dependency Python bridge (`skills/mekiki/scripts/mekiki_bridge.py`) for harnesses that have no MCP client. Every surface funnels into the same `Engine` (`src/engine/`), so validation, caching, and security policy behave identically regardless of entrypoint.
 
 ```
             CLI (clap)            MCP stdio (JSON-RPC)
@@ -19,10 +19,10 @@ plus a zero-dependency Python bridge (`skills/mekiki/scripts/mekiki_bridge.py`) 
    src/cli.rs ----------+--------> src/mcp/mod.rs
                         |                  |
                         v                  v
-                    src/engine.rs (Engine)
+                  src/engine/ (Engine)
                     /       |        |      \
                    v        v        v       v
-             github.rs  registries.rs  depsdev.rs   hn.rs   rustxng.rs
+           clients/github  registries.rs  depsdev.rs   hn.rs   rustxng.rs
                    \        |        /       |        /
                     v       v       v        v       v
                  src/security/* (DLP, sanitization, safe HTTP)
@@ -84,11 +84,11 @@ An axum server that reuses the same JSON-RPC handler over HTTP. Hardening is lay
 
 A standard-library-only script for harnesses without MCP. It reads the daemon token from the same platform paths, probes `MEKIKI_DAEMON_URL` (default `http://127.0.0.1:18790`, localhost enforced unless `MEKIKI_ALLOW_REMOTE_DAEMON=1`), and calls the daemon. If the daemon is unhealthy, it falls back to invoking the `mekiki` binary directly (found via `MEKIKI_BIN` or standard lookup), mirroring all five subcommands plus `compare --html`. Transport failures are reported as unverified evidence rather than swallowed.
 
-## The Engine (`src/engine.rs`)
+## The Engine (`src/engine/`)
 
-`Engine` holds a `RuntimeConfig` and an `Arc<Cache>` and exposes async workflows. All user input is validated through the DLP layer before any network activity.
+The engine is a module directory: `mod.rs` defines `Engine` (a `RuntimeConfig` plus an `Arc<Cache>`) and ecosystem inference, `discover.rs` implements `discover` and `alternatives`, `compare.rs` implements `compare` and the Markdown summary, and `verify.rs` implements `verify`, `inspect`, `audit`, and `doctor`. All user input is validated through the DLP layer before any network activity.
 
-### `discover`
+### `discover` (`src/engine/discover.rs`)
 
 1. Validates the query (`validate_query`) and optional language against the DLP policy; clamps `limit` to 1..30 (default 10) and computes an upstream fetch size of `min(limit * 2, 100)`.
 2. Runs GitHub repo search, HN search, and self-hosted web search in parallel with `tokio::join!`. Failures in optional sources become warnings, not errors.
@@ -96,19 +96,19 @@ A standard-library-only script for harnesses without MCP. It reads the daemon to
 4. Deduplicates by slug, scores each candidate with `score_repo` against the chosen profile, sorts by total score, truncates to the limit.
 5. Returns candidates, raw HN mentions, raw web hits, and warnings, so callers can keep evidence attached to conclusions.
 
-### `compare`
+### `compare` (`src/engine/compare.rs`)
 
 Accepts 1 to 8 strict `owner/repo` slugs. Fetches all repositories with `batch_compare_repos`, then for each one spawns a task that infers the ecosystem and package name from repository manifests, fetches deps.dev signals and registry metadata in parallel, scores the pair, and emits a `CompareItem` in stable input order. The result is sorted by score and includes a Markdown summary table (`compare_markdown`).
 
-### `alternatives`
+### `alternatives` (`src/engine/discover.rs`)
 
 Takes a repository slug or a descriptive name. If the target is a slug, it fetches the target summary first, derives one or more search queries from the target's language and description (with a filler-word vocabulary), and runs the same parallel discovery pipeline as `discover` while filtering out archived repositories, forks, and the target itself. `limit` clamps to 1..20 (default 8). Returns derived queries, the target summary, candidates, and mentions.
 
-### `inspect`
+### `inspect` (`src/engine/verify.rs`)
 
 Validates the slug, an optional issue topic query, and up to 20 repository-relative file paths (each validated by `validate_repo_file_path` plus DLP). Offline mode rejects the call. `inspect_repo` returns the file tree, requested file contents, keyword-filtered issues, releases, detected manifests, an install-hook flag, and a prompt-injection flag. It never clones or builds the repository.
 
-### `verify`
+### `verify` (`src/engine/verify.rs`)
 
 The final gate. Input is a package name or `owner/repo` slug plus an ecosystem hint (`github`, `crates`, `npm`, `pypi`, `rubygems`, `go`, or `auto`):
 
@@ -116,28 +116,28 @@ The final gate. Input is a package name or `owner/repo` slug plus an ecosystem h
 2. Fetches repo details when a repository is known; infers the ecosystem from the primary language when the hint is `auto`.
 3. When the target is a package with no known ecosystem, probes crates, npm, PyPI, and RubyGems in parallel and picks the registry where the package exists.
 4. When only a registry entry is known, resolves the repository from the registry's `repo_url` backlink, then fetches details and deps.dev signals for that repository.
-5. Hands everything to `verify::evaluate_verification` (below).
+5. Hands everything to `evaluate_verification` in `src/verify.rs` (below).
 
 ### `audit`
 
-Implemented in `src/audit.rs`. The input is one dependency manifest: on the CLI a local file path (`Cargo.toml`, `package.json`, `requirements.txt`, `pyproject.toml`, `Gemfile`, `go.mod`, `composer.json`, and .NET project files); over MCP (`oss_audit`) the manifest text itself, because the MCP surface never reads filesystem paths.
+The engine workflow lives in `src/engine/verify.rs`; manifest parsing and the report types live in `src/audit.rs`. The input is one dependency manifest: on the CLI a local file path (`Cargo.toml`, `package.json`, `requirements.txt`, `pyproject.toml`, `Gemfile`, `go.mod`, `composer.json`, and .NET project files); over MCP (`oss_audit`) the manifest text itself, because the MCP surface never reads filesystem paths.
 
 1. Parses the manifest and extracts the direct dependencies (name plus version requirement where the format records one). Unreadable or unparsable manifests fail fast with a plain error, before any network activity.
 2. Resolves each dependency to its registry ecosystem and runs the same evidence pipeline as `verify` (registry existence, typosquatting and slopsquatting checks, package status, CVEs, Scorecard, hooks), producing one `VerifyReport` per package.
 3. Emits an `AuditReport`: per-package `PASS` / `WARN` / `FAIL` status, an overall status equal to the worst package, and a deduplicated union of risk flags. The JSON shape is specified in [SCHEMA.md](SCHEMA.md).
 4. `mekiki audit <manifest> --sarif <path>` additionally renders the result as a SARIF 2.1.0 log (see Reports below) for CI code scanning.
 
-### `doctor`
+### `doctor` (`src/engine/verify.rs`)
 
 Reports the binary version, whether a GitHub token is present, the active privacy profile, cache entry counts, and whether the configured search URL answers `/readyz`. It is read-only and safe to run anywhere.
 
 ## Upstream clients (`src/clients/`)
 
-All clients go through `SafeHttpClient` (`src/security/net.rs`), never a raw reqwest client. All fetched text passes through inbound sanitization (`clean`) before entering result structs, and cached payloads are secret-scrubbed.
+All clients go through `SafeHttpClient` (`src/security/net.rs`), never a raw reqwest client. All fetched text passes through inbound sanitization (`clean`) before entering result structs, and cached payloads are secret-scrubbed. The GitHub client is split across `src/clients/github/`: `mod.rs` (types, language hints, manifest package-name inference), `graphql.rs` (GraphQL queries used when a token is available), `rest.rs` (search, batch comparison, and the unauthenticated fallback), and `inspect.rs` (`inspect_repo`).
 
 | Client | Upstream | Role |
 | --- | --- | --- |
-| `github.rs` | api.github.com, raw.githubusercontent.com | Raw and "core" repo searches run in parallel; `batch_compare_repos` uses GraphQL when a token is available and falls back to unauthenticated REST (60 req/h) otherwise; `inspect_repo` fetches trees, files, issues, releases; infers language hints and manifest package names |
+| `github/` | api.github.com, raw.githubusercontent.com | Raw and "core" repo searches run in parallel; `batch_compare_repos` uses GraphQL when a token is available and falls back to unauthenticated REST (60 req/h) otherwise; `inspect_repo` fetches trees, files, issues, releases |
 | `registries.rs` | crates.io, registry.npmjs.org, api.npmjs.org, pypi.org, rubygems.org, proxy.golang.org, repo.packagist.org, api.nuget.org | Registry existence, latest version, creation date, download counts, repo backlink, license, deprecated or yanked status, install hooks across crates, npm, PyPI, RubyGems, Go modules, PHP (Packagist), and .NET (NuGet); `normalize_ecosystem` also accepts go, packagist, nuget, and maven aliases |
 | `depsdev.rs` | api.deps.dev | Transitive dependency count, OpenSSF Scorecard score and per-check scores, OSV advisory count and IDs, earliest publish date |
 | `hn.rs` | hn.algolia.com | Community discussion signals, with filler-word filtering so marketing adjectives do not pollute queries |
@@ -179,7 +179,7 @@ Five layers wrap every request. The first four are enforced in code paths shared
          Markdown image beacons
        - flags override-like text -> prompt_injection_suspected
               |
-   [4] Read-only core (engine.rs, cache.rs)
+   [4] Read-only core (engine/, cache.rs)
        - no shell, no package install, no arbitrary file IO
        - scrub_secrets on every outbound report, log, and cache write
               |
@@ -231,8 +231,8 @@ A production recommendation requires `PASS`; every `WARN` must be explained; `FA
 1. **Allowlist the host** in `HOSTS` in `src/security/net.rs`. Without this, requests fail closed.
 2. **Add a registry parser** in `src/clients/registries.rs`: extend `normalize_ecosystem`, write a response parser that fills `RegistryInfo`, and dispatch it from `lookup`. Mirror the existing parsers' defensive parsing: missing fields become `None`, never a panic.
 3. **Cover the mapping** in `src/clients/depsdev.rs` (`system_name`) if deps.dev supports the ecosystem.
-4. **Wire inference** in `src/engine.rs` (`infer_ecosystem`, `normalize_verify_ecosystem`) and the `oss_verify` ecosystem enum in `src/mcp/mod.rs` and the CLI flag help.
+4. **Wire inference** in `src/engine/mod.rs` (`infer_ecosystem`, `normalize_verify_ecosystem`) and the `oss_verify` ecosystem enum in `src/mcp/mod.rs` and the CLI flag help.
 5. **Tests**: add recorded-response parsing tests in `tests/core_tests.rs` and engine-level tests in `tests/engine_tests.rs`. CI has no network mocking; tests must not depend on live services.
 6. **Docs**: update both READMEs, the `oss_verify` tool description, the skill guide, and this file.
 
-Design rules that keep the codebase honest: every new network call goes through `SafeHttpClient`; every new user-supplied string is validated with the DLP helpers; every new untrusted response is sanitized with `clean`; every new cache write relies on `put` so secret scrubbing stays automatic.
+Invariants for any new code path: every new network call goes through `SafeHttpClient`; every new user-supplied string is validated with the DLP helpers; every new untrusted response is sanitized with `clean`; every new cache write relies on `put` so secret scrubbing stays automatic.

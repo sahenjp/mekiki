@@ -1,8 +1,12 @@
 # mekiki
 
+[![CI](https://github.com/sahenjp/mekiki/actions/workflows/ci.yml/badge.svg)](https://github.com/sahenjp/mekiki/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/mekiki.svg)](https://crates.io/crates/mekiki)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 [日本語](README.md) | English
 
-When coding agents pick libraries from memory, they can suggest stale repositories or packages that do not exist (slopsquatting). mekiki queries GitHub, package registries (crates.io, npm, PyPI, RubyGems, Packagist, and NuGet, plus Go via `go.mod` and the Go module proxy), deps.dev, and Hacker News live so agents and developers can choose OSS on verified facts, all from a single binary. The name comes from the Japanese word "目利き" (a connoisseur's eye for judging quality).
+When coding agents pick libraries from memory, they can suggest stale repositories or packages that do not exist (slopsquatting). mekiki queries GitHub, package registries, deps.dev, and Hacker News live, so agents and developers choose OSS on verified facts, all from a single binary. The name comes from the Japanese word "目利き" (a connoisseur's eye for judging quality).
 
 It works as an MCP server, a CLI, or an Agent Skill (`skills/mekiki`).
 
@@ -13,7 +17,7 @@ It works as an MCP server, a CLI, or an Agent Skill (`skills/mekiki`).
 | `discover` | `oss_discover` | Parallel GitHub search, backfilled with HN and web hits, scored for relevance |
 | `compare` | `oss_compare` | Side-by-side comparison of up to 8 repos (Stars / License / Release / Downloads / Transitive Deps / CVEs / OpenSSF Scorecard); `--html` and `report` also write a single-file HTML table |
 | `inspect` | `oss_inspect` | Tree, manifests, `CHANGELOG.md`, and issues without cloning |
-| `verify` | `oss_verify` | One-shot check for existence, registry backlink, look-alike name (typosquatting) detection, age and downloads (slopsquatting detection), deprecated / yanked status, CVEs, Scorecard, and install hooks |
+| `verify` | `oss_verify` | One-shot check for existence, registry backlink, typosquatting and slopsquatting detection, deprecated / yanked status, CVEs, Scorecard, and install hooks |
 | `alternatives` | `oss_alternatives` | Maintained replacements for legacy, heavy, or archived libraries |
 | `audit` | `oss_audit` | Verifies every direct dependency in a manifest (such as `Cargo.toml`) in one pass; `--sarif` writes a SARIF 2.1.0 report |
 
@@ -31,9 +35,21 @@ $ mekiki compare tokio-rs/tokio BurntSushi/rust-csv
 
 ## Install
 
-Download a prebuilt binary from [GitHub Releases](https://github.com/sahenjp/mekiki/releases/latest): Linux x86_64 and arm64, macOS arm64, and Windows x86_64, each published with `SHA256SUMS.txt`.
+Install from crates.io:
 
-To build from source, use a Rust toolchain:
+```sh
+cargo install mekiki
+```
+
+With [cargo-binstall](https://github.com/cargo-bins/cargo-binstall) you get the prebuilt binary directly:
+
+```sh
+cargo binstall mekiki
+```
+
+Prebuilt archives are also on [GitHub Releases](https://github.com/sahenjp/mekiki/releases/latest): Linux x86_64 and arm64, macOS arm64, and Windows x86_64, each published with `SHA256SUMS.txt` and SLSA build provenance.
+
+To build from source:
 
 ```sh
 cargo install --git https://github.com/sahenjp/mekiki
@@ -75,7 +91,7 @@ mekiki serve --host 127.0.0.1 --port 18790 --idle-timeout 1800
 
 The daemon serves `/mcp` and `/healthz`, protecting `/mcp` requests with a Bearer token stored at `~/.config/mekiki/daemon.token` on Linux and other Unix systems, `~/Library/Application Support/mekiki/daemon.token` on macOS, and `%APPDATA%\mekiki\daemon.token` on Windows. On Linux and macOS it is written with mode `0600`. Set `MEKIKI_TOKEN_FILE` to change the location.
 
-To supplement discovery with self-hosted search, point `MEKIKI_SEARCH_URL` at a RustXNG or SearXNG instance. Engines default to `github,hackernews,reddit` and can be changed with `MEKIKI_SEARCH_ENGINES`. Note that `mekiki` works standalone using GitHub, HN Algolia, `deps.dev`, and package registries directly, so `MEKIKI_SEARCH_URL` is optional; if the configured search instance is unreachable, it falls back to GitHub and Hacker News without failing the search.
+To supplement discovery with self-hosted search, point `MEKIKI_SEARCH_URL` at a RustXNG or SearXNG instance. Engines default to `github,hackernews,reddit` and can be changed with `MEKIKI_SEARCH_ENGINES`. The setting is optional: mekiki runs on GitHub, HN Algolia, deps.dev, and the registries alone, and falls back to GitHub and Hacker News hits when the search instance is unreachable.
 
 ## Security and privacy
 
