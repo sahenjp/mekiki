@@ -85,6 +85,10 @@ mekiki serve --host 127.0.0.1 --port 18790 --idle-timeout 1800
 
 脅威モデルと残る限界の詳細は [SECURITY.md](SECURITY.md) にあります。
 
+## クレジット
+
+原案・アイデア: StudioYebisu
+
 ## ライセンス
 
 MIT ライセンスです。詳細は [LICENSE](LICENSE) を参照してください。

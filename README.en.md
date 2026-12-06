@@ -85,6 +85,10 @@ To supplement discovery with self-hosted search, point `MEKIKI_SEARCH_URL` at a 
 
 See [SECURITY.md](SECURITY.md) for the full threat model and residual limits.
 
+## Credits
+
+Original concept and idea by StudioYebisu.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
