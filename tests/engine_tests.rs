@@ -215,6 +215,8 @@ async fn engine_verify_package_auto_resolves_registry_github_repo_from_cache() {
         osc_checks: vec![],
         vuln_count: 0,
         advisory_ids: vec![],
+        advisories_checked: true,
+        earliest_published_at: None,
     };
     cache
         .put(
@@ -372,6 +374,8 @@ fn compare_markdown_sorts_and_renders_rich_evidence() {
         osc_checks: vec![],
         vuln_count: 0,
         advisory_ids: vec![],
+        advisories_checked: true,
+        earliest_published_at: None,
     });
 
     let items = vec![low, high];
@@ -392,6 +396,25 @@ fn compare_markdown_sorts_and_renders_rich_evidence() {
     );
     let low_row = md.lines().find(|l| l.contains("low/tool")).unwrap();
     assert!(low_row.contains("45.3k"), "{low_row}");
+}
+
+#[test]
+fn compare_markdown_shows_dash_when_advisories_not_checked() {
+    let mut item = markdown_compare_item("c/lib", 100, 50.0);
+    item.deps = Some(DepsDevSignal {
+        package: "lib".into(),
+        ecosystem: "github".into(),
+        transitive_deps: None,
+        osc_score: Some(7.0),
+        osc_checks: vec![],
+        vuln_count: 0,
+        advisory_ids: vec![],
+        advisories_checked: false,
+        earliest_published_at: None,
+    });
+    let md = compare_markdown("production-safe", PrivacyProfile::Standard, &[item]);
+    let row = md.lines().find(|l| l.contains("c/lib")).unwrap();
+    assert!(row.contains("| - | - | 7.0 |"), "{row}");
 }
 
 async fn spawn_daemon(engine: Engine, token: &str) -> (String, tokio::task::JoinHandle<()>) {

@@ -1036,6 +1036,7 @@ pub fn compare_markdown(profile: &str, privacy: PrivacyProfile, items: &[Compare
         let cves = item
             .deps
             .as_ref()
+            .filter(|d| d.advisories_checked || d.vuln_count > 0)
             .map(|d| d.vuln_count.to_string())
             .unwrap_or_else(|| "-".to_owned());
         let scorecard = item

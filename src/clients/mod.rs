@@ -142,6 +142,22 @@ pub(crate) fn online(profile: PrivacyProfile) -> bool {
 }
 pub(crate) fn github_repo_slug(raw: &str) -> Option<String> {
     let s = raw.trim();
+    if let Some(rest) = s
+        .get(..7)
+        .filter(|p| p.eq_ignore_ascii_case("github:"))
+        .map(|_| &s[7..])
+    {
+        let cleaned = rest.trim_start_matches('/').trim_end_matches(".git");
+        return validate_repo_slug(cleaned).ok().map(|_| cleaned.to_owned());
+    }
+    if !s.contains("://") && !s.contains('@') && !s.starts_with("github.com/") {
+        let trimmed = s.trim_end_matches(".git");
+        if let Ok((owner, _)) = validate_repo_slug(trimmed)
+            && !owner.contains('.')
+        {
+            return Some(trimmed.to_owned());
+        }
+    }
     let candidate = if let Some(rest) = s.strip_prefix("git@github.com:") {
         format!("https://github.com/{rest}")
     } else {
@@ -165,4 +181,31 @@ pub(crate) fn github_repo_slug(raw: &str) -> Option<String> {
     }
     let slug = format!("{owner}/{repo}");
     validate_repo_slug(&slug).ok().map(|_| slug)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::github_repo_slug;
+
+    #[test]
+    fn github_repo_slug_parses_urls_and_npm_shorthand() {
+        assert_eq!(
+            github_repo_slug("vercel/next.js").as_deref(),
+            Some("vercel/next.js")
+        );
+        assert_eq!(
+            github_repo_slug("github:vercel/next.js").as_deref(),
+            Some("vercel/next.js")
+        );
+        assert_eq!(
+            github_repo_slug("git+https://github.com/microsoft/TypeScript.git").as_deref(),
+            Some("microsoft/TypeScript")
+        );
+        assert_eq!(
+            github_repo_slug("git@github.com:serde-rs/serde.git").as_deref(),
+            Some("serde-rs/serde")
+        );
+        assert_eq!(github_repo_slug("gitlab.com/foo"), None);
+        assert_eq!(github_repo_slug("https://gitlab.com/foo/bar"), None);
+    }
 }

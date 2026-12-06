@@ -282,6 +282,8 @@ fn healthy_deps() -> DepsDevSignal {
         osc_checks: vec![("Code-Review".into(), 9.0)],
         vuln_count: 0,
         advisory_ids: vec![],
+        advisories_checked: true,
+        earliest_published_at: None,
     }
 }
 
@@ -1072,4 +1074,117 @@ async fn engine_alternatives_offline_returns_empty_result() {
         matches!(err, EngineError::Validation(DlpError::Empty)),
         "{err:?}"
     );
+}
+
+#[test]
+fn verify_warns_when_advisories_not_checked_and_on_prompt_injection() {
+    let policy = Policy::default().unwrap();
+    let repo = fixture_summary();
+    let mut detail = fixture_detail();
+    detail.prompt_injection_suspected = true;
+    let registry = healthy_registry();
+    let mut deps = healthy_deps();
+    deps.advisories_checked = false;
+
+    let report = evaluate_verification(healthy_inputs(
+        "csv-parser",
+        &repo,
+        &detail,
+        &registry,
+        &deps,
+        &policy,
+    ));
+    assert_eq!(report.status, VerifyStatus::Warn);
+    let vuln_check = report
+        .checks
+        .iter()
+        .find(|c| c.name == "known_vulnerabilities")
+        .unwrap();
+    assert_eq!(vuln_check.status, VerifyStatus::Warn);
+    let inj_check = report
+        .checks
+        .iter()
+        .find(|c| c.name == "prompt_injection")
+        .unwrap();
+    assert_eq!(inj_check.status, VerifyStatus::Warn);
+    assert!(
+        report
+            .risk_flags
+            .contains(&"prompt_injection_suspected".to_owned())
+    );
+}
+
+#[test]
+fn verify_uses_depsdev_earliest_published_at_when_registry_created_at_missing() {
+    let policy = Policy::default().unwrap();
+    let repo = fixture_summary();
+    let detail = fixture_detail();
+    let mut registry = healthy_registry();
+    registry.created_at = None;
+    let mut deps = healthy_deps();
+    deps.earliest_published_at = Some("2015-01-01T00:00:00Z".into());
+
+    let report = evaluate_verification(healthy_inputs(
+        "csv-parser",
+        &repo,
+        &detail,
+        &registry,
+        &deps,
+        &policy,
+    ));
+    assert_eq!(report.status, VerifyStatus::Pass, "{}", report.summary);
+    let slopsquat = report
+        .checks
+        .iter()
+        .find(|c| c.name == "slopsquatting")
+        .unwrap();
+    assert_eq!(slopsquat.status, VerifyStatus::Pass);
+}
+
+#[test]
+fn report_renders_unchecked_cves_as_dash_and_styles_readme() {
+    let summary = fixture_summary();
+    let mut deps = healthy_deps();
+    deps.advisories_checked = false;
+    let item = CompareItem {
+        detail: fixture_detail(),
+        ecosystem: Some("crates".into()),
+        package: "csv-parser".into(),
+        deps: Some(deps),
+        registry: Some(healthy_registry()),
+        scored: ScoredCandidate {
+            summary,
+            total_score: 80.0,
+            breakdown: ScoreBreakdown::default(),
+            risk_flags: vec![],
+        },
+    };
+    let result = CompareResult {
+        profile: "production-safe".into(),
+        privacy: PrivacyProfile::Standard,
+        items: vec![item],
+        warnings: vec![],
+        summary_markdown: String::new(),
+    };
+    let html = render_compare_html(&result);
+    assert!(html.contains("details.readme pre"));
+    assert!(html.contains("<dt>Vulnerabilities</dt><dd>-</dd>"));
+}
+
+#[test]
+fn cache_get_stale_and_touch_preserve_expired_etag_entries() {
+    let c = Cache::open_in_memory().unwrap();
+    c.put(
+        "discover-q:csv",
+        "discover",
+        r#"[{"slug":"a/b"}]"#,
+        Some("\"etag-1\""),
+        -10,
+    )
+    .unwrap();
+    assert!(c.get_fresh("discover-q:csv").unwrap().is_none());
+    let stale = c.get_stale("discover-q:csv").unwrap();
+    assert!(stale.is_some());
+    assert!(c.touch("discover-q:csv", 900).unwrap());
+    assert_eq!(c.get_fresh("discover-q:csv").unwrap(), stale);
 }
