@@ -344,6 +344,17 @@ fn license_known(spdx: Option<&str>) -> bool {
     })
 }
 
+pub(crate) fn effective_license<'a>(
+    summary: &'a RepoSummary,
+    registry: Option<&'a RegistryInfo>,
+) -> Option<&'a str> {
+    if license_known(summary.license_spdx.as_deref()) {
+        summary.license_spdx.as_deref()
+    } else {
+        registry.and_then(|r| r.license.as_deref())
+    }
+}
+
 pub(crate) fn license_is_copyleft(spdx: &str, copyleft: &[String]) -> bool {
     copyleft.iter().any(|c| {
         spdx.get(..c.len())
@@ -362,7 +373,7 @@ fn readiness_score(
     copyleft: &[String],
 ) -> f64 {
     let mut score: f64 = 0.0;
-    if let Some(spdx) = summary.license_spdx.as_deref() {
+    if let Some(spdx) = effective_license(summary, registry) {
         if license_known(Some(spdx)) && !license_is_copyleft(spdx, copyleft) {
             score += 1.0;
         } else if license_known(Some(spdx)) {
@@ -454,14 +465,11 @@ pub fn score_repo(
     } else if stale {
         risk_flags.push("stale".to_owned());
     }
-    if summary
-        .license_spdx
-        .as_deref()
-        .is_some_and(|s| license_is_copyleft(s, &policy.risk.copyleft_spdx))
-    {
+    let license = effective_license(summary, registry);
+    if license.is_some_and(|s| license_is_copyleft(s, &policy.risk.copyleft_spdx)) {
         risk_flags.push("copyleft_license".to_owned());
     }
-    if !license_known(summary.license_spdx.as_deref()) {
+    if !license_known(license) {
         risk_flags.push("missing_license".to_owned());
     }
     let has_any_release = summary.latest_release.is_some()

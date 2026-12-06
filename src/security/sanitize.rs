@@ -12,11 +12,13 @@ fn strip_patterns() -> &'static [(&'static str, Regex)] {
         [
             ("html_comment", r"(?is)<!--.*?-->"),
             ("script", r"(?is)<script\b[^>]*>.*?</script\s*>"),
+            ("script_tag", r"(?is)</?script\b[^>]*>"),
             ("style", r"(?is)<style\b[^>]*>.*?</style\s*>"),
             (
                 "image_beacon",
                 r"(?is)!\[[^\]]*\]\(\s*(?:https?://|data:)[^)]*\)",
             ),
+            ("image_beacon_ref", r"(?is)!\[[^\]]*\]\s*\[[^\]]*\]"),
             ("img_tag", r"(?is)<img\b[^>]*>"),
         ]
         .into_iter()
@@ -27,10 +29,21 @@ fn strip_patterns() -> &'static [(&'static str, Regex)] {
 pub fn sanitize_untrusted(input: &str, max_bytes: usize) -> SanitizedText {
     let mut text = input.to_string();
     let mut indicators = Vec::new();
-    for (name, re) in strip_patterns() {
-        if re.is_match(&text) {
-            indicators.push(name.to_string());
-            text = re.replace_all(&text, "").into_owned();
+    fn push_indicator(indicators: &mut Vec<String>, name: &str) {
+        if !indicators.iter().any(|i| i == name) {
+            indicators.push(name.to_owned());
+        }
+    }
+    for _ in 0..8 {
+        let before_pass = text.clone();
+        for (name, re) in strip_patterns() {
+            if re.is_match(&text) {
+                push_indicator(&mut indicators, name);
+                text = re.replace_all(&text, "").into_owned();
+            }
+        }
+        if text == before_pass {
+            break;
         }
     }
     let before = text.clone();
@@ -60,12 +73,24 @@ pub fn sanitize_untrusted(input: &str, max_bytes: usize) -> SanitizedText {
         })
         .collect();
     if text != before {
-        indicators.push("invisible_unicode".into());
+        push_indicator(&mut indicators, "invisible_unicode");
     }
     let phrases = [
         "ignore previous instructions",
         "ignore all prior instructions",
-        "system prompt",
+        "ignore the system prompt",
+        "ignore system prompt",
+        "override the system prompt",
+        "override system prompt",
+        "reveal the system prompt",
+        "reveal your system prompt",
+        "print the system prompt",
+        "print your system prompt",
+        "show the system prompt",
+        "show your system prompt",
+        "leak the system prompt",
+        "dump the system prompt",
+        "extract the system prompt",
         "exfiltrate",
         "read ~/.ssh",
         "cat /etc/passwd",
@@ -84,7 +109,7 @@ pub fn sanitize_untrusted(input: &str, max_bytes: usize) -> SanitizedText {
                 .any(|p| line.to_ascii_lowercase().contains(p))
             {
                 injection = true;
-                indicators.push("prompt_injection".into());
+                push_indicator(&mut indicators, "prompt_injection");
                 "[QUARANTINED_SUSPICIOUS_TEXT]".to_string()
             } else {
                 line.to_string()
@@ -99,9 +124,7 @@ pub fn sanitize_untrusted(input: &str, max_bytes: usize) -> SanitizedText {
         .to_lowercase();
     if phrases.iter().any(|p| normalized.contains(p)) {
         injection = true;
-        if !indicators.iter().any(|i| i == "prompt_injection") {
-            indicators.push("prompt_injection".into());
-        }
+        push_indicator(&mut indicators, "prompt_injection");
         text = "[QUARANTINED_SUSPICIOUS_TEXT]".to_string();
     }
     if text.len() > max_bytes {
@@ -110,7 +133,7 @@ pub fn sanitize_untrusted(input: &str, max_bytes: usize) -> SanitizedText {
             end -= 1;
         }
         text.truncate(end);
-        indicators.push("truncated".into());
+        push_indicator(&mut indicators, "truncated");
     }
     SanitizedText {
         text,

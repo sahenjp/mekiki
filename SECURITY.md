@@ -2,6 +2,15 @@
 
 `mekiki` is a read-only OSS discovery and verification tool. Its controls are defense in depth and do not make untrusted text safe to execute.
 
+## Supported versions
+
+| Version | Supported |
+| ------- | --------- |
+| 0.2.x   | Yes       |
+| < 0.2.0 | No        |
+
+Security fixes are released for the latest `0.2.x` release only. Older versions receive no backports.
+
 ## Five layers
 
 1. **Outbound DLP** blocks secrets, tokens, local paths, emails, and private IPs. Queries are limited to 200 characters. Repository slugs require strict `owner/repo` validation. Requests use a hardcoded host allowlist, disable redirects, and scope GitHub authentication to `api.github.com`.
@@ -14,7 +23,7 @@
 
 GitHub authentication can use `GITHUB_TOKEN` or `GH_TOKEN`, or the active credentials from `gh auth login`. If no credentials are available, the service falls back to unauthenticated REST requests, which are limited to 60 requests per hour. GraphQL is unavailable in that fallback, so returned metadata is reduced and rate-limit failures are more likely.
 
-The daemon stores its token at `~/.config/mekiki/daemon.token` on Linux and other Unix systems, or at `~/Library/Application Support/mekiki/daemon.token` on macOS. Set `MEKIKI_TOKEN_FILE` to choose a different file. Keep the file readable only by the account running the daemon.
+The daemon stores its token at `~/.config/mekiki/daemon.token` on Linux and other Unix systems, at `~/Library/Application Support/mekiki/daemon.token` on macOS, or at `%APPDATA%\mekiki\daemon.token` on Windows. Set `MEKIKI_TOKEN_FILE` to choose a different file. Keep the file readable only by the account running the daemon.
 
 ## Residual limits
 
@@ -22,4 +31,8 @@ The host agent or harness still controls tools such as Bash. A novel natural-lan
 
 On macOS, an unsigned binary may be blocked by Gatekeeper. Use a trusted Homebrew package or build locally from the public source and review the checksum and source before execution.
 
-Report vulnerabilities privately to the project maintainers with reproduction steps and affected version. Do not include credentials or private data in a report.
+## Reporting a vulnerability
+
+Report vulnerabilities privately through GitHub Private Vulnerability Reporting at https://github.com/sahenjp/mekiki/security/advisories/new. Include reproduction steps and the affected version. Do not include credentials or private data in a report.
+
+Expect an acknowledgment within a few days. Once a fix is released, credit is given to reporters who want it.

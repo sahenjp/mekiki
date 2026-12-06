@@ -892,6 +892,7 @@ dependencies = [
  "clap",
  "dirs",
  "hex",
+ "libc",
  "rand 0.8.8",
  "regex",
  "reqwest",

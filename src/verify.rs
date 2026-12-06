@@ -56,6 +56,7 @@ pub struct VerificationInput<'a> {
     pub registry: Option<&'a RegistryInfo>,
     pub deps: Option<&'a DepsDevSignal>,
     pub offline: bool,
+    pub repo_lookup_failed: bool,
     pub policy: &'a Policy,
 }
 
@@ -71,6 +72,13 @@ fn repo_summary<'a>(input: &'a VerificationInput<'a>) -> Option<&'a RepoSummary>
     input.repo.or_else(|| input.detail.map(|d| &d.summary))
 }
 
+fn license_value_known(spdx: &str) -> bool {
+    let spdx = spdx.trim();
+    !spdx.is_empty()
+        && !spdx.eq_ignore_ascii_case("NOASSERTION")
+        && !spdx.eq_ignore_ascii_case("NONE")
+}
+
 pub fn evaluate_verification(input: VerificationInput<'_>) -> VerifyReport {
     let mut checks = Vec::new();
     let mut flags = Vec::new();
@@ -81,7 +89,10 @@ pub fn evaluate_verification(input: VerificationInput<'_>) -> VerifyReport {
     let registry_missing = input
         .registry
         .is_some_and(|r| !r.exists && r.fetch_attempted);
-    let repo_missing = !upstream_unavailable && input.resolved_repo.is_some() && summary.is_none();
+    let repo_missing = !input.repo_lookup_failed
+        && !upstream_unavailable
+        && input.resolved_repo.is_some()
+        && summary.is_none();
     let has_positive = input.registry.is_some_and(|r| r.exists) || summary.is_some();
     if registry_missing || repo_missing {
         checks.push(check(
@@ -95,6 +106,12 @@ pub fn evaluate_verification(input: VerificationInput<'_>) -> VerifyReport {
             "existence",
             VerifyStatus::Pass,
             "target exists in registry and/or repository",
+        ));
+    } else if input.repo_lookup_failed {
+        checks.push(check(
+            "existence",
+            VerifyStatus::Warn,
+            "repository lookup unavailable (rate limit or network error); existence not verified",
         ));
     } else if upstream_unavailable {
         checks.push(check(
@@ -316,6 +333,7 @@ pub fn evaluate_verification(input: VerificationInput<'_>) -> VerifyReport {
 
     let license = summary
         .and_then(|s| s.license_spdx.clone())
+        .filter(|l| license_value_known(l))
         .or_else(|| input.registry.and_then(|r| r.license.clone()));
     match license.as_deref() {
         Some(l) if license_is_copyleft(l, &risk.copyleft_spdx) => {

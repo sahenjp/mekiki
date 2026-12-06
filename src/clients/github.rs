@@ -1,5 +1,7 @@
 use super::*;
-use crate::security::{SafeHttpClient, scrub_secrets, validate_repo_file_path, validate_repo_slug};
+use crate::security::{
+    NetError, SafeHttpClient, scrub_secrets, validate_repo_file_path, validate_repo_slug,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -527,6 +529,48 @@ async fn graphql_batch_compare(
     Ok(out)
 }
 
+fn is_confirmed_repo_not_found(err: &NetError) -> bool {
+    matches!(err, NetError::Request(msg) if msg.starts_with("HTTP 404") || msg.contains("HTTP 404"))
+}
+
+fn graphql_lookup_details(slug: &str, body: &Value) -> Result<Option<RepoDetails>, ClientError> {
+    ensure_graphql_data(body)?;
+    let data = body
+        .get("data")
+        .filter(|d| !d.is_null())
+        .ok_or_else(|| ClientError::Decode("github graphql response missing data".to_owned()))?;
+    let repo = data.get("r0").ok_or_else(|| {
+        ClientError::Decode("github graphql response missing repository".to_owned())
+    })?;
+    if repo.is_null() {
+        return Ok(None);
+    }
+    details_from_graphql(slug, repo)
+        .map(Some)
+        .ok_or_else(|| ClientError::Decode("github graphql repository decode failed".to_owned()))
+}
+
+async fn graphql_lookup_repo(
+    c: &SafeHttpClient,
+    token: &str,
+    slug: &str,
+) -> Result<Option<RepoDetails>, ClientError> {
+    let (owner, repo) = slug
+        .split_once('/')
+        .ok_or_else(|| ClientError::Invalid(slug.to_owned()))?;
+    let query = format!(
+        "query {{ r0: repository(owner: \"{owner}\", name: \"{repo}\") {{ {REPO_NODE_FIELDS} }} }}"
+    );
+    let body = c
+        .post_json::<Value, _>(
+            "https://api.github.com/graphql",
+            &graphql_query(&query),
+            Some(&format!("Bearer {token}")),
+        )
+        .await?;
+    graphql_lookup_details(slug, &body)
+}
+
 async fn rest_compare_repo(
     c: &SafeHttpClient,
     slug: &str,
@@ -536,14 +580,21 @@ async fn rest_compare_repo(
         .split_once('/')
         .ok_or_else(|| ClientError::Invalid(slug.to_owned()))?;
     let auth = token.map(|t| format!("Bearer {t}"));
-    let api = c
+    let api = match c
         .get_json::<Value>(
             &format!("https://api.github.com/repos/{owner}/{repo}"),
             auth.as_deref(),
         )
-        .await?;
+        .await
+    {
+        Ok(api) => api,
+        Err(e) if is_confirmed_repo_not_found(&e) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
     if api.is_null() {
-        return Ok(None);
+        return Err(ClientError::Decode(
+            "github repository response was null".to_owned(),
+        ));
     }
     let mut injection = false;
     let mut releases = c
@@ -637,9 +688,6 @@ async fn rest_compare_repo(
 }
 
 fn ensure_graphql_data(body: &Value) -> Result<(), ClientError> {
-    if body.get("data").is_some_and(|d| !d.is_null()) {
-        return Ok(());
-    }
     let Some(errors) = body.get("errors").and_then(Value::as_array) else {
         return Ok(());
     };
@@ -920,6 +968,44 @@ pub async fn search_repos(
     result.truncate((limit.saturating_mul(2)).min(100));
     cache_json(cache, &key, "discover", &result, 900, None)?;
     Ok(result)
+}
+
+pub async fn lookup_repo(
+    cfg: &RuntimeConfig,
+    cache: &Cache,
+    slug: &str,
+) -> Result<Option<RepoDetails>, ClientError> {
+    validate_repo_slug(slug).map_err(|e| ClientError::Invalid(e.to_string()))?;
+    let cache_key = format!("repo:{slug}");
+    if let Some(details) = parse_cached(cache, &cache_key)? {
+        return Ok(Some(details));
+    }
+    if !online(cfg.privacy) {
+        return Ok(None);
+    }
+
+    let c = client(cfg)?;
+    let token = github_token();
+    if let Some(t) = token.as_deref() {
+        match graphql_lookup_repo(&c, t, slug).await {
+            Ok(Some(details)) => {
+                cache_json(cache, &cache_key, "repo", &details, REPO_CACHE_TTL, None)?;
+                return Ok(Some(details));
+            }
+            Ok(None) => return Ok(None),
+            Err(e) => {
+                tracing::warn!(error = %e, slug = %slug, "github graphql repository lookup failed; falling back to REST");
+            }
+        }
+    }
+
+    match rest_compare_repo(&c, slug, token.as_deref()).await? {
+        Some(details) => {
+            cache_json(cache, &cache_key, "repo", &details, REPO_CACHE_TTL, None)?;
+            Ok(Some(details))
+        }
+        None => Ok(None),
+    }
 }
 
 pub async fn batch_compare_repos(
@@ -1208,6 +1294,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn confirmed_repo_not_found_only_matches_http_404() {
+        assert!(is_confirmed_repo_not_found(&NetError::Request(
+            "HTTP 404 Not Found".to_owned()
+        )));
+        assert!(is_confirmed_repo_not_found(&NetError::Request(
+            "HTTP 404".to_owned()
+        )));
+        for message in [
+            "HTTP 403 Forbidden",
+            "HTTP 429 Too Many Requests",
+            "HTTP 500 Internal Server Error",
+            "connection closed before message completed",
+            "operation timed out",
+        ] {
+            assert!(
+                !is_confirmed_repo_not_found(&NetError::Request(message.to_owned())),
+                "{message} must remain an error"
+            );
+        }
+        assert!(!is_confirmed_repo_not_found(&NetError::Decode(
+            "HTTP 404 in a decode error is not a confirmed repository 404".to_owned()
+        )));
+    }
+
+    #[test]
+    fn graphql_lookup_details_distinguishes_missing_repo_from_lookup_errors() {
+        let missing = serde_json::json!({"data": {"r0": null}});
+        assert!(matches!(
+            graphql_lookup_details("acme/missing", &missing),
+            Ok(None)
+        ));
+        for body in [
+            serde_json::json!({"data": null}),
+            serde_json::json!({}),
+            serde_json::json!({"data": {"r0": null}, "errors": [{"message": "rate limit"}]}),
+        ] {
+            assert!(
+                matches!(
+                    graphql_lookup_details("acme/missing", &body),
+                    Err(ClientError::Decode(_))
+                ),
+                "{body} must remain an error"
+            );
+        }
+    }
+
+    #[test]
     fn graphql_search_document_uses_repository_inline_fragment() {
         let doc = graphql_search_document("csv parser", 10);
         assert!(doc.contains("type: REPOSITORY"));
@@ -1286,7 +1419,7 @@ mod tests {
     }
 
     #[test]
-    fn ensure_graphql_data_errors_only_when_data_missing_with_errors() {
+    fn ensure_graphql_data_rejects_graphql_errors() {
         let bad = serde_json::json!({"data": null, "errors": [{"message": "bad query"}]});
         assert!(matches!(
             ensure_graphql_data(&bad),
@@ -1299,6 +1432,14 @@ mod tests {
         ));
         let ok = serde_json::json!({"data": {"search": {"nodes": []}}});
         assert!(ensure_graphql_data(&ok).is_ok());
+        let partial_errors = serde_json::json!({
+            "data": {"r0": null},
+            "errors": [{"message": "rate limit exceeded"}]
+        });
+        assert!(matches!(
+            ensure_graphql_data(&partial_errors),
+            Err(ClientError::Decode(_))
+        ));
         let no_errors = serde_json::json!({"data": null});
         assert!(ensure_graphql_data(&no_errors).is_ok());
     }

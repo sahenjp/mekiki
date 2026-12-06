@@ -534,7 +534,15 @@ async fn serve(engine: Engine, port: u16, idle_timeout: u64, host: &str) -> Exit
         Err(e) => return fail(&format!("bind failed: {e}")),
     };
     let actual_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
-    let token_path = token_file_path();
+    let token_path = match token_file_path() {
+        Ok(p) => p,
+        Err(e) => {
+            return fail(&format!(
+                "token path setup failed: {}",
+                scrub_secrets(&e.to_string())
+            ));
+        }
+    };
     let token = match load_or_create_token(&token_path) {
         Ok(t) => t,
         Err(e) => {

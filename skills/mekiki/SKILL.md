@@ -41,7 +41,7 @@ The tools use the `standard`, `strict`, `self-hosted`, or `offline` privacy prof
 
 For GitHub access, set `GITHUB_TOKEN` or `GH_TOKEN`, or authenticate with `gh auth login`. Without a token, the fallback uses the unauthenticated REST limit of 60 requests per hour. GraphQL is unavailable in that mode, so results contain reduced metadata and are more likely to hit rate limits.
 
-The daemon token defaults to `~/.config/mekiki/daemon.token` on Linux and other Unix systems, and `~/Library/Application Support/mekiki/daemon.token` on macOS. Set `MEKIKI_TOKEN_FILE` to use another location.
+The daemon token defaults to `~/.config/mekiki/daemon.token` on Linux and other Unix systems, `~/Library/Application Support/mekiki/daemon.token` on macOS, and `%APPDATA%\mekiki\daemon.token` on Windows. Set `MEKIKI_TOKEN_FILE` to use another location.
 
 ## CLI bridge fallback
 

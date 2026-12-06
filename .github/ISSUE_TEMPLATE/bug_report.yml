@@ -1,0 +1,73 @@
+name: Bug report
+description: Report something that works incorrectly in mekiki.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug.
+
+        Do not paste secrets, tokens, private keys, internal URLs, or customer data.
+        Reports are public. scrubbed excerpts and redacted logs are enough.
+  - type: input
+    id: version
+    attributes:
+      label: mekiki version
+      description: Output of `mekiki doctor` or the version from your download.
+      placeholder: 0.2.0
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Linux
+        - macOS
+        - Windows
+        - Other
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: How did you run mekiki?
+      options:
+        - CLI (direct command)
+        - MCP over stdio
+        - Localhost HTTP daemon (mekiki serve)
+        - Python bridge script (mekiki_bridge.py)
+        - Not sure
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: The exact command or tool call, plus any relevant environment settings.
+      placeholder: |
+        1. Run `mekiki discover "..." --json`
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: What happened instead. Paste error output only if it contains no secrets.
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Privacy profile, policy overrides, or anything else that might matter.
+    validations:
+      required: false

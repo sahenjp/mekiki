@@ -252,6 +252,7 @@ fn healthy_inputs<'a>(
         registry: Some(registry),
         deps: Some(deps),
         offline: false,
+        repo_lookup_failed: false,
         policy,
     }
 }
@@ -325,6 +326,7 @@ fn verify_repository_only_github_passes_without_registry() {
         registry: None,
         deps: Some(&deps),
         offline: false,
+        repo_lookup_failed: false,
         policy: &policy,
     });
     assert_eq!(report.status, VerifyStatus::Pass, "{}", report.summary);
@@ -387,6 +389,118 @@ fn verify_fail_when_missing_or_archived() {
             .any(|c| c.name == "archive_status" && c.status == VerifyStatus::Fail)
     );
     assert!(report.risk_flags.contains(&"archived".to_owned()));
+}
+
+#[test]
+fn verify_repo_lookup_failure_warns_without_target_missing() {
+    let policy = Policy::default().unwrap();
+    let report = evaluate_verification(VerificationInput {
+        target: "csv-parser",
+        ecosystem: "crates",
+        resolved_repo: Some("acme/csv-parser"),
+        repo: None,
+        detail: None,
+        registry: None,
+        deps: None,
+        offline: false,
+        repo_lookup_failed: true,
+        policy: &policy,
+    });
+    let existence = report
+        .checks
+        .iter()
+        .find(|c| c.name == "existence")
+        .unwrap();
+    assert_eq!(existence.status, VerifyStatus::Warn, "{existence:?}");
+    assert!(
+        existence.detail.contains("repository lookup unavailable"),
+        "{}",
+        existence.detail
+    );
+    assert!(
+        !report.risk_flags.contains(&"target_missing".to_owned()),
+        "{:?}",
+        report.risk_flags
+    );
+}
+
+#[test]
+fn verify_confirmed_missing_repo_fails_with_target_missing() {
+    let policy = Policy::default().unwrap();
+    let report = evaluate_verification(VerificationInput {
+        target: "csv-parser",
+        ecosystem: "crates",
+        resolved_repo: Some("acme/csv-parser"),
+        repo: None,
+        detail: None,
+        registry: None,
+        deps: None,
+        offline: false,
+        repo_lookup_failed: false,
+        policy: &policy,
+    });
+    let existence = report
+        .checks
+        .iter()
+        .find(|c| c.name == "existence")
+        .unwrap();
+    assert_eq!(existence.status, VerifyStatus::Fail, "{existence:?}");
+    assert!(
+        report.risk_flags.contains(&"target_missing".to_owned()),
+        "{:?}",
+        report.risk_flags
+    );
+}
+
+#[test]
+fn score_repo_falls_back_to_registry_license_for_noassertion() {
+    let policy = Policy::default().unwrap();
+    let mut summary = fixture_summary();
+    summary.license_spdx = Some("NOASSERTION".into());
+    let detail = fixture_detail();
+    let mut registry = healthy_registry();
+    registry.license = Some("MIT OR Apache-2.0".into());
+    let scored = score_repo(
+        &summary,
+        Some(&detail),
+        None,
+        Some(&registry),
+        "csv parser rust",
+        "production-safe",
+        &policy,
+    );
+    assert!(
+        !scored.risk_flags.contains(&"missing_license".to_owned()),
+        "{:?}",
+        scored.risk_flags
+    );
+}
+
+#[test]
+fn verify_falls_back_to_registry_license_for_noassertion() {
+    let policy = Policy::default().unwrap();
+    let mut repo = fixture_summary();
+    repo.license_spdx = Some("NOASSERTION".into());
+    let detail = fixture_detail();
+    let mut registry = healthy_registry();
+    registry.license = Some("MIT OR Apache-2.0".into());
+    let deps = healthy_deps();
+    let report = evaluate_verification(healthy_inputs(
+        "csv-parser",
+        &repo,
+        &detail,
+        &registry,
+        &deps,
+        &policy,
+    ));
+    let license = report.checks.iter().find(|c| c.name == "license").unwrap();
+    assert_eq!(license.status, VerifyStatus::Pass, "{license:?}");
+    assert_eq!(license.detail, "license: MIT OR Apache-2.0");
+    assert!(
+        !report.risk_flags.contains(&"missing_license".to_owned()),
+        "{:?}",
+        report.risk_flags
+    );
 }
 
 #[test]
@@ -936,6 +1050,7 @@ fn verify_missing_target_never_passes_install_hooks() {
         registry: Some(&registry),
         deps: None,
         offline: false,
+        repo_lookup_failed: false,
         policy: &policy,
     });
     assert_eq!(report.status, VerifyStatus::Fail);

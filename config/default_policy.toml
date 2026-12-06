@@ -6,7 +6,8 @@ block_private_ips = true
 block_high_entropy = true
 high_entropy_min_len = 24
 high_entropy_threshold = 4.2
-allowlist_tokens = ["jwt", "oauth", "token", "base64", "sha256", "apikey", "secret", "auth", "bearer", "password", "credential", "ssh"]
+# Entries apply to exact-match tokens of at least high_entropy_min_len chars.
+allowlist_tokens = []
 
 [scoring.profiles.production_safe]
 maintenance = 30

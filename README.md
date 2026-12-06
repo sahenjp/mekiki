@@ -24,8 +24,8 @@ $ mekiki compare tokio-rs/tokio BurntSushi/rust-csv
 
 | # | Repository | Score | Stars | License | Latest | Downloads | Deps | CVEs | Scorecard | Risk flags |
 |---|---|---:|---:|---|---|---:|---:|---:|---:|---|
-| 1 | tokio-rs/tokio | 92.2 | 33943 | MIT | tokio-1.54.1 | 1297M | 0 | 0 | 6.9 | - |
-| 2 | BurntSushi/rust-csv | 75.5 | 1968 | Unlicense | 1.4.0 | 312.6M | 0 | 0 | 3.2 | - |
+| 1 | tokio-rs/tokio | 92.2 | 33943 | MIT | tokio-1.54.1 | 1298.3M | - | 0 | 6.9 | - |
+| 2 | BurntSushi/rust-csv | 75.5 | 1968 | Unlicense | 1.4.0 | 312.9M | - | 0 | 3.2 | - |
 ```
 
 ## インストール
@@ -71,7 +71,7 @@ mekiki report tokio-rs/tokio BurntSushi/rust-csv --out report.html
 mekiki serve --host 127.0.0.1 --port 18790 --idle-timeout 1800
 ```
 
-デーモンは `/mcp` と `/healthz` を提供し、`/mcp` へのリクエストを Bearer トークンで保護します。トークンは Linux では `~/.config/mekiki/daemon.token`、macOS では `~/Library/Application Support/mekiki/daemon.token` に 0600 で保存され、`MEKIKI_TOKEN_FILE` で保存先を変えられます。
+デーモンは `/mcp` と `/healthz` を提供し、`/mcp` へのリクエストを Bearer トークンで保護します。トークンは Linux では `~/.config/mekiki/daemon.token`、macOS では `~/Library/Application Support/mekiki/daemon.token`、Windows では `%APPDATA%\mekiki\daemon.token` に保存され、Linux と macOS では権限 0600 になります。`MEKIKI_TOKEN_FILE` で保存先を変えられます。
 
 `MEKIKI_SEARCH_URL` に RustXNG または SearXNG の URL を設定すると、セルフホストの検索で候補を補強できます。検索エンジンは `MEKIKI_SEARCH_ENGINES` で変更でき、既定値は `github,hackernews,reddit` です。なお、`mekiki` は GitHub、HN Algolia、`deps.dev`、各パッケージレジストリを直接参照して単体で動作するため、この設定は任意であり、設定した検索インスタンスに接続できないときは GitHub と Hacker News の結果に切り替えて検索を続けます。
 
@@ -84,6 +84,10 @@ mekiki serve --host 127.0.0.1 --port 18790 --idle-timeout 1800
 - プライバシープロファイルは `standard`、`self-hosted`、`strict`、`offline` の 4 種類で、MCP 呼び出しごとの `privacy` 指定はサーバーの設定より厳しくする方向にだけ有効です。
 
 脅威モデルと残る限界の詳細は [SECURITY.md](SECURITY.md) にあります。
+
+## 開発・コントリビューション
+
+開発環境のセットアップ、検証コマンド、セキュリティ上の不変条件は [CONTRIBUTING.md](CONTRIBUTING.md) にまとめています。内部構造や新しいレジストリの追加手順は [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) を参照してください。
 
 ## クレジット
 

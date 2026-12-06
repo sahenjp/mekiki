@@ -1,5 +1,41 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- CI now runs the Rust suite (`cargo clippy`, `cargo test`) on Linux, macOS, and Windows, with `cargo fmt --check` and the release build on Linux, plus `Swatinem/rust-cache` for faster runs.
+- CI now compiles and tests the Python bridge on Linux, macOS, and Windows using `python` so the same steps work on every OS.
+- CI now validates `.claude-plugin/plugin.json` and `.claude-plugin/marketplace.json` syntax and enforces version alignment with `Cargo.toml`.
+- Release artifacts are now attested with SLSA build provenance via `actions/attest-build-provenance`, covering every archive and `SHA256SUMS.txt`, with job-scoped token permissions.
+- Added community and governance foundations: `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md` (Contributor Covenant v2.1), `.github/dependabot.yml` (weekly cargo and GitHub Actions updates), `.github/CODEOWNERS`, a pull request template, and structured bug report and feature request issue forms.
+- Added `docs/ARCHITECTURE.md`, a full architecture reference covering entrypoints, engine workflows, upstream clients, the SQLite cache, the five-layer security boundary, scoring, verification, and how to add a new registry.
+- Documented the Windows daemon token path (`%APPDATA%\mekiki\daemon.token`) in `SECURITY.md` and the skill guide.
+- Added a supported versions table and a GitHub Private Vulnerability Reporting link to `SECURITY.md`.
+- Packaging metadata now includes `rust-version = "1.88"` (MSRV) and `[package.metadata.binstall]` in `Cargo.toml`.
+
+### Changed
+
+- Updated `.claude-plugin/marketplace.json` to the official Claude Code marketplace schema with a `$schema` declaration, owner metadata, and a structured `plugins` array.
+- `compare` and scoring now require matching repository URLs in registry matching, fetch OpenSSF Scorecard for non-registry repositories (for example C, C++, and Zig), and fall back to registry license metadata when GitHub reports `NOASSERTION` or `NONE`.
+
+### Fixed
+
+- `verify` now distinguishes GitHub API lookup failures (rate limit or network errors) from confirmed missing repositories, reporting `WARN` instead of a false `FAIL` or `target_missing`.
+- Hardened registry parsing and deps.dev signal extraction, and tightened verification checks for package status, scorecard, and advisory evaluation.
+- Fixed Python bridge `verify` behavior and Windows support, stdio transport flushing, and SSRF/DLP hardening for the safe HTTP client.
+- Credited StudioYebisu for the original project concept in both READMEs.
+
+### Security
+
+- Release publishing now requires the least-privilege permissions per job (`build` gets `contents: read`; `publish` gets `contents`, `id-token`, and `attestations` write) and produces verifiable build provenance for every release artifact.
+- CI hygiene now blocks version drift between the crate, the plugin manifest, and the marketplace manifest.
+- Hardened inbound sanitization with fixed-point HTML and script stripping against nested payloads, plus reference-style Markdown image beacon stripping.
+- Made system-prompt detection phrases adversary-specific to reduce false positives on LLM library READMEs.
+- Changed the default `allowlist_tokens` in `config/default_policy.toml` to empty.
+- Hardened daemon token handling with fail-closed token path resolution (no shared temp-dir fallback) and Unix `O_NOFOLLOW` token file opening.
+- JSON-RPC 2.0 batch handling now rejects empty or oversized batches with `-32600` (maximum 32 items).
+
 ## 0.2.0
 
 - Updated `rusqlite` to use patched SQLite bindings and replaced `chrono` timestamp handling with stdlib UTC date parsing.

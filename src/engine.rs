@@ -4,7 +4,7 @@ use crate::clients::{
     hn::HnMention, registries::RegistryInfo, rustxng::SearchHit,
 };
 use crate::config::{PrivacyProfile, RuntimeConfig};
-use crate::scoring::{ScoredCandidate, score_repo};
+use crate::scoring::{ScoredCandidate, effective_license, score_repo};
 use crate::security::{
     DlpError, SafeHttpClient, scrub_secrets, validate_query, validate_repo_file_path,
     validate_repo_slug, validate_safe_arg,
@@ -300,10 +300,11 @@ impl Engine {
             set.spawn(async move {
                 let slug = detail.summary.slug.clone();
                 let (eco, package) = infer_package(&detail);
-                let (eco, package) = match validate_safe_arg(&package, &policy.dlp) {
-                    Ok(safe) => (eco, safe),
-                    Err(_) => (None, package),
-                };
+                let (eco, package, package_validated) =
+                    match validate_safe_arg(&package, &policy.dlp) {
+                        Ok(safe) => (eco, safe, true),
+                        Err(_) => (None, package, false),
+                    };
                 let (deps, registry) = match eco {
                     Some(e) => {
                         let (d, r) = tokio::join!(
@@ -315,6 +316,13 @@ impl Engine {
                             r.ok().filter(|ri| registry_matches(ri, &slug)),
                         )
                     }
+                    None if package_validated => (
+                        clients::depsdev::signal(&cfg, &cache, "github", &package, Some(&slug))
+                            .await
+                            .ok()
+                            .flatten(),
+                        None,
+                    ),
                     None => (None, None),
                 };
                 let scored = score_repo(
@@ -546,15 +554,16 @@ impl Engine {
             resolved_repo = target_slug.clone();
         }
 
+        let mut repo_lookup_failed = false;
         let mut details = match &resolved_repo {
-            Some(slug) => clients::github::batch_compare_repos(
-                &self.cfg,
-                &self.cache,
-                std::slice::from_ref(slug),
-            )
-            .await
-            .ok()
-            .and_then(|v| v.into_iter().next()),
+            Some(slug) => match clients::github::lookup_repo(&self.cfg, &self.cache, slug).await {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::warn!(error = %scrub_secrets(&e.to_string()), slug = %slug, "github repository lookup failed");
+                    repo_lookup_failed = true;
+                    None
+                }
+            },
             None => None,
         };
 
@@ -686,14 +695,14 @@ impl Engine {
                 .and_then(clients::github_repo_slug)
             {
                 resolved_repo = Some(slug.clone());
-                details = clients::github::batch_compare_repos(
-                    &self.cfg,
-                    &self.cache,
-                    std::slice::from_ref(&slug),
-                )
-                .await
-                .ok()
-                .and_then(|v| v.into_iter().next());
+                details = match clients::github::lookup_repo(&self.cfg, &self.cache, &slug).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        tracing::warn!(error = %scrub_secrets(&e.to_string()), slug = %slug, "github repository lookup failed");
+                        repo_lookup_failed = true;
+                        None
+                    }
+                };
             }
             deps = clients::depsdev::signal(
                 &self.cfg,
@@ -716,6 +725,7 @@ impl Engine {
             registry: registry.as_ref(),
             deps: deps.as_ref(),
             offline: self.cfg.privacy == PrivacyProfile::Offline,
+            repo_lookup_failed,
             policy: &self.cfg.policy,
         }))
     }
@@ -974,9 +984,11 @@ fn infer_package(detail: &RepoDetails) -> (Option<&'static str>, String) {
 
 fn registry_matches(info: &RegistryInfo, slug: &str) -> bool {
     info.exists
-        && info.repo_url.as_deref().is_none_or(|url| {
-            clients::github_repo_slug(url).is_some_and(|s| s.eq_ignore_ascii_case(slug))
-        })
+        && info
+            .repo_url
+            .as_deref()
+            .and_then(clients::github_repo_slug)
+            .is_some_and(|s| s.eq_ignore_ascii_case(slug))
 }
 
 fn markdown_cell(value: &str) -> String {
@@ -1010,11 +1022,8 @@ pub fn compare_markdown(profile: &str, privacy: PrivacyProfile, items: &[Compare
     ordered.sort_by(|a, b| b.scored.total_score.total_cmp(&a.scored.total_score));
     for (i, item) in ordered.into_iter().enumerate() {
         let summary = &item.detail.summary;
-        let license = summary
-            .license_spdx
-            .as_deref()
+        let license = effective_license(summary, item.registry.as_ref())
             .or(summary.license_name.as_deref())
-            .or_else(|| item.registry.as_ref().and_then(|r| r.license.as_deref()))
             .unwrap_or("-");
         let latest = summary.latest_release.as_deref().or_else(|| {
             item.registry
@@ -1169,5 +1178,25 @@ mod tests {
         let (eco, package) = infer_package(&detail);
         assert_eq!(eco, Some("crates"));
         assert_eq!(package, "csv");
+    }
+
+    #[test]
+    fn registry_matches_requires_matching_repository_url() {
+        let mut info = RegistryInfo {
+            exists: true,
+            repo_url: None,
+            ..Default::default()
+        };
+        assert!(!registry_matches(&info, "acme/tool"));
+
+        info.repo_url = Some("https://github.com/acme/tool".into());
+        assert!(registry_matches(&info, "ACME/tool"));
+
+        info.repo_url = Some("https://github.com/other/tool".into());
+        assert!(!registry_matches(&info, "acme/tool"));
+
+        info.exists = false;
+        info.repo_url = Some("https://github.com/acme/tool".into());
+        assert!(!registry_matches(&info, "acme/tool"));
     }
 }

@@ -35,14 +35,19 @@ impl DaemonState {
     }
 }
 
-pub fn token_file_path() -> PathBuf {
+pub fn token_file_path() -> std::io::Result<PathBuf> {
     if let Some(p) = std::env::var_os("MEKIKI_TOKEN_FILE") {
-        return PathBuf::from(p);
+        return Ok(PathBuf::from(p));
     }
-    dirs::config_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("mekiki")
-        .join("daemon.token")
+    let base = dirs::config_dir()
+        .or_else(|| dirs::home_dir().map(|h| h.join(".config")))
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "no user configuration directory available for daemon token",
+            )
+        })?;
+    Ok(base.join("mekiki").join("daemon.token"))
 }
 
 /// Load the daemon bearer token from `path`, generating a fresh 32-byte
@@ -57,7 +62,26 @@ pub fn load_or_create_token(path: &Path) -> std::io::Result<String> {
             "refusing symlink token file",
         ));
     }
-    if let Ok(existing) = std::fs::read_to_string(path) {
+    let existing = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(path)
+                .and_then(|mut file| {
+                    let mut value = String::new();
+                    std::io::Read::read_to_string(&mut file, &mut value)?;
+                    Ok(value)
+                })
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::read_to_string(path)
+        }
+    };
+    if let Ok(existing) = existing {
         let token = existing.trim();
         if !token.is_empty() {
             #[cfg(unix)]
@@ -76,13 +100,15 @@ pub fn load_or_create_token(path: &Path) -> std::io::Result<String> {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(path)?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         std::io::Write::write_all(&mut file, token.as_bytes())?;
     }
     #[cfg(not(unix))]
@@ -165,6 +191,7 @@ fn token_eq(provided: &str, expected: &str) -> bool {
 }
 
 const MAX_MCP_BODY_BYTES: usize = 1_048_576;
+const MAX_MCP_BATCH_SIZE: usize = 32;
 
 async fn mcp_post(
     State(state): State<Arc<DaemonState>>,
@@ -208,6 +235,16 @@ async fn mcp_post(
 
     match parsed {
         Value::Array(items) => {
+            if items.is_empty() {
+                return json_error_response(StatusCode::BAD_REQUEST, -32600, "invalid request");
+            }
+            if items.len() > MAX_MCP_BATCH_SIZE {
+                return json_error_response(
+                    StatusCode::BAD_REQUEST,
+                    -32600,
+                    "batch size exceeds limit",
+                );
+            }
             let mut out = Vec::new();
             for item in items {
                 if item.is_object() {

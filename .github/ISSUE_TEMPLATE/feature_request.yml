@@ -1,0 +1,29 @@
+name: Feature request
+description: Suggest an improvement or new capability for mekiki.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What are you trying to do, and what blocks you today?
+      placeholder: When I evaluate a package, I have to manually check...
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed design
+      description: How should it work? Which command or MCP tool should change?
+    validations:
+      required: true
+  - type: textarea
+    id: security
+    attributes:
+      label: Privacy and security impact
+      description: |
+        Does this add a new outbound request, a new data source, or new untrusted input?
+        How should the read-only, outbound DLP, and inbound sanitization rules apply?
+      placeholder: No new outbound hosts; results stay read-only...
+    validations:
+      required: true

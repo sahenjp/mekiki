@@ -24,8 +24,8 @@ $ mekiki compare tokio-rs/tokio BurntSushi/rust-csv
 
 | # | Repository | Score | Stars | License | Latest | Downloads | Deps | CVEs | Scorecard | Risk flags |
 |---|---|---:|---:|---|---|---:|---:|---:|---:|---|
-| 1 | tokio-rs/tokio | 92.2 | 33943 | MIT | tokio-1.54.1 | 1297M | 0 | 0 | 6.9 | - |
-| 2 | BurntSushi/rust-csv | 75.5 | 1968 | Unlicense | 1.4.0 | 312.6M | 0 | 0 | 3.2 | - |
+| 1 | tokio-rs/tokio | 92.2 | 33943 | MIT | tokio-1.54.1 | 1298.3M | - | 0 | 6.9 | - |
+| 2 | BurntSushi/rust-csv | 75.5 | 1968 | Unlicense | 1.4.0 | 312.9M | - | 0 | 3.2 | - |
 ```
 
 ## Install
@@ -71,7 +71,7 @@ For a persistent daemon:
 mekiki serve --host 127.0.0.1 --port 18790 --idle-timeout 1800
 ```
 
-The daemon serves `/mcp` and `/healthz`, protecting `/mcp` requests with a Bearer token stored with mode `0600` at `~/.config/mekiki/daemon.token` on Linux and other Unix systems, and at `~/Library/Application Support/mekiki/daemon.token` on macOS. Set `MEKIKI_TOKEN_FILE` to change the location.
+The daemon serves `/mcp` and `/healthz`, protecting `/mcp` requests with a Bearer token stored at `~/.config/mekiki/daemon.token` on Linux and other Unix systems, `~/Library/Application Support/mekiki/daemon.token` on macOS, and `%APPDATA%\mekiki\daemon.token` on Windows. On Linux and macOS it is written with mode `0600`. Set `MEKIKI_TOKEN_FILE` to change the location.
 
 To supplement discovery with self-hosted search, point `MEKIKI_SEARCH_URL` at a RustXNG or SearXNG instance. Engines default to `github,hackernews,reddit` and can be changed with `MEKIKI_SEARCH_ENGINES`. Note that `mekiki` works standalone using GitHub, HN Algolia, `deps.dev`, and package registries directly, so `MEKIKI_SEARCH_URL` is optional; if the configured search instance is unreachable, it falls back to GitHub and Hacker News without failing the search.
 
@@ -84,6 +84,10 @@ To supplement discovery with self-hosted search, point `MEKIKI_SEARCH_URL` at a 
 - Privacy profiles support `standard`, `self-hosted`, `strict`, and `offline`; per-call MCP `privacy` overrides can only tighten the server's configured profile, never relax it.
 
 See [SECURITY.md](SECURITY.md) for the full threat model and residual limits.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, verification commands, and security invariants. For internals and registry-extension guidance, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Credits
 

@@ -3,7 +3,9 @@ use mekiki::cache::Cache;
 use mekiki::cli::{Cli, Command};
 use mekiki::clients::{RepoDetails, RepoSummary, depsdev::DepsDevSignal, registries::RegistryInfo};
 use mekiki::config::{Policy, PrivacyProfile, RuntimeConfig};
-use mekiki::engine::{CompareItem, DiscoverParams, Engine, VerifyParams, compare_markdown};
+use mekiki::engine::{
+    CompareItem, CompareParams, DiscoverParams, Engine, VerifyParams, compare_markdown,
+};
 use mekiki::mcp::http::{DaemonState, build_router};
 use mekiki::mcp::{handle_jsonrpc_line, handle_request};
 use mekiki::scoring::{ScoreBreakdown, ScoredCandidate};
@@ -21,6 +23,19 @@ fn offline_engine() -> Engine {
         allow_unauth_github: true,
     };
     Engine::with_cache(cfg, Arc::new(Cache::open_in_memory().unwrap()))
+}
+
+fn standard_engine_with_cache(cache: Arc<Cache>) -> Engine {
+    Engine::with_cache(
+        RuntimeConfig {
+            privacy: PrivacyProfile::Standard,
+            policy: Policy::default().unwrap(),
+            search_url: None,
+            cache_path: PathBuf::from(":memory:"),
+            allow_unauth_github: true,
+        },
+        cache,
+    )
 }
 
 #[tokio::test]
@@ -399,6 +414,162 @@ fn compare_markdown_sorts_and_renders_rich_evidence() {
 }
 
 #[test]
+fn compare_markdown_falls_back_to_registry_license_for_noassertion() {
+    let mut item = markdown_compare_item("acme/dual-lib", 100, 50.0);
+    item.detail.summary.license_spdx = Some("NOASSERTION".into());
+    item.registry = Some(RegistryInfo {
+        ecosystem: "crates".into(),
+        package: "dual-lib".into(),
+        exists: true,
+        license: Some("MIT OR Apache-2.0".into()),
+        ..Default::default()
+    });
+    let md = compare_markdown("production-safe", PrivacyProfile::Standard, &[item]);
+    let row = md.lines().find(|l| l.contains("acme/dual-lib")).unwrap();
+    assert!(row.contains("| MIT OR Apache-2.0 |"), "{row}");
+    assert!(!row.contains("NOASSERTION"), "{row}");
+}
+
+#[tokio::test]
+async fn engine_compare_rejects_registry_without_repo_url() {
+    let cache = Arc::new(Cache::open_in_memory().unwrap());
+    let details = RepoDetails {
+        summary: RepoSummary {
+            slug: "acme/rust-lib".into(),
+            name: "rust-lib".into(),
+            url: "https://github.com/acme/rust-lib".into(),
+            language: Some("Rust".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    cache
+        .put(
+            "repo:acme/rust-lib",
+            "repo",
+            &serde_json::to_string(&details).unwrap(),
+            None,
+            3600,
+        )
+        .unwrap();
+    let registry = RegistryInfo {
+        ecosystem: "crates".into(),
+        package: "rust-lib".into(),
+        exists: true,
+        repo_url: None,
+        license: Some("MIT".into()),
+        fetch_attempted: true,
+        ..Default::default()
+    };
+    cache
+        .put(
+            "registry:crates:rust-lib",
+            "registry",
+            &serde_json::to_string(&registry).unwrap(),
+            None,
+            3600,
+        )
+        .unwrap();
+    cache
+        .put(
+            "depsdev:crates:rust-lib:acme/rust-lib",
+            "depsdev",
+            "null",
+            None,
+            3600,
+        )
+        .unwrap();
+    let engine = standard_engine_with_cache(cache);
+    let result = engine
+        .compare(CompareParams {
+            repos: vec!["acme/rust-lib".into()],
+            profile: None,
+        })
+        .await
+        .unwrap();
+    let item = result
+        .items
+        .iter()
+        .find(|i| i.detail.summary.slug == "acme/rust-lib")
+        .unwrap();
+    assert!(item.registry.is_none(), "{item:?}");
+    assert!(
+        item.scored
+            .risk_flags
+            .contains(&"missing_license".to_owned()),
+        "{:?}",
+        item.scored.risk_flags
+    );
+}
+
+#[tokio::test]
+async fn engine_compare_fetches_scorecard_for_non_registry_repo_from_cache() {
+    let cache = Arc::new(Cache::open_in_memory().unwrap());
+    let details = RepoDetails {
+        summary: RepoSummary {
+            slug: "acme/c-lib".into(),
+            name: "c-lib".into(),
+            url: "https://github.com/acme/c-lib".into(),
+            language: Some("C".into()),
+            license_spdx: Some("MIT".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    cache
+        .put(
+            "repo:acme/c-lib",
+            "repo",
+            &serde_json::to_string(&details).unwrap(),
+            None,
+            3600,
+        )
+        .unwrap();
+    let deps = DepsDevSignal {
+        package: "c-lib".into(),
+        ecosystem: "github".into(),
+        transitive_deps: None,
+        osc_score: Some(7.2),
+        osc_checks: vec![],
+        vuln_count: 0,
+        advisory_ids: vec![],
+        advisories_checked: false,
+        earliest_published_at: None,
+    };
+    cache
+        .put(
+            "depsdev:github:c-lib:acme/c-lib",
+            "depsdev",
+            &serde_json::to_string(&Some(deps)).unwrap(),
+            None,
+            3600,
+        )
+        .unwrap();
+    let engine = standard_engine_with_cache(cache);
+    let result = engine
+        .compare(CompareParams {
+            repos: vec!["acme/c-lib".into()],
+            profile: None,
+        })
+        .await
+        .unwrap();
+    let item = result
+        .items
+        .iter()
+        .find(|i| i.detail.summary.slug == "acme/c-lib")
+        .unwrap();
+    let deps = item.deps.as_ref().expect("depsdev signal missing");
+    assert_eq!(deps.ecosystem, "github");
+    assert_eq!(deps.osc_score, Some(7.2));
+    let row = result
+        .summary_markdown
+        .lines()
+        .find(|l| l.contains("acme/c-lib"))
+        .unwrap();
+    assert!(row.contains("| - | - | 7.2 |"), "{row}");
+}
+
+#[test]
 fn compare_markdown_shows_dash_when_advisories_not_checked() {
     let mut item = markdown_compare_item("c/lib", 100, 50.0);
     item.deps = Some(DepsDevSignal {
@@ -549,6 +720,43 @@ async fn http_batch_and_notification_accepted() {
 }
 
 #[tokio::test]
+async fn http_mcp_rejects_empty_and_oversized_batches() {
+    let engine = offline_engine();
+    let (base, _server) = spawn_daemon(engine, "tok").await;
+    let client = reqwest::Client::new();
+    let auth = "Bearer tok";
+
+    let res = client
+        .post(format!("{base}/mcp"))
+        .header("authorization", auth)
+        .json(&json!([]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 400);
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["error"]["code"], -32600);
+    assert_eq!(body["error"]["message"], "invalid request");
+
+    let oversized = Value::Array(
+        (0..33)
+            .map(|i| json!({"jsonrpc":"2.0","id":i,"method":"ping"}))
+            .collect(),
+    );
+    let res = client
+        .post(format!("{base}/mcp"))
+        .header("authorization", auth)
+        .json(&oversized)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 400);
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["error"]["code"], -32600);
+    assert_eq!(body["error"]["message"], "batch size exceeds limit");
+}
+
+#[tokio::test]
 async fn token_file_created_with_owner_only_perms() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("daemon.token");
@@ -566,6 +774,22 @@ async fn token_file_created_with_owner_only_perms() {
     // Second load returns the same token.
     let again = mekiki::mcp::http::load_or_create_token(&path).unwrap();
     assert_eq!(token, again);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn preexisting_empty_token_file_is_chmodded_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("daemon.token");
+    std::fs::write(&path, "").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let token = mekiki::mcp::http::load_or_create_token(&path).unwrap();
+    assert_eq!(token.len(), 64);
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
 }
 
 #[cfg(unix)]
