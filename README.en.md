@@ -6,7 +6,7 @@
 
 [日本語](README.md) | English
 
-When coding agents pick libraries from memory, they can suggest stale repositories or packages that do not exist (slopsquatting). mekiki queries GitHub, package registries, deps.dev, and Hacker News live, so agents and developers choose OSS on verified facts, all from a single binary. The name comes from the Japanese word "目利き" (a connoisseur's eye for judging quality).
+mekiki is a zero-leakage OSS firewall and a pre-install gate for coding agents. Outbound DLP and prompt-injection quarantine keep secrets in, and `mekiki hook` blocks install commands that carry typosquatted or nonexistent (slopsquatted) packages before the shell ever sees them. Discovery, comparison, and auditing run against GitHub, package registries, deps.dev, and Hacker News live, so agents pick libraries on verified facts instead of memory. The name comes from the Japanese word "目利き" (a connoisseur's eye for judging quality).
 
 It works as an MCP server, a CLI, or an Agent Skill (`skills/mekiki`).
 
@@ -19,7 +19,8 @@ It works as an MCP server, a CLI, or an Agent Skill (`skills/mekiki`).
 | `inspect` | `oss_inspect` | Tree, manifests, `CHANGELOG.md`, and issues without cloning |
 | `verify` | `oss_verify` | One-shot check for existence, registry backlink, typosquatting and slopsquatting detection, deprecated / yanked status, CVEs, Scorecard, and install hooks |
 | `alternatives` | `oss_alternatives` | Maintained replacements for legacy, heavy, or archived libraries |
-| `audit` | `oss_audit` | Verifies every direct dependency in a manifest (such as `Cargo.toml`) in one pass; `--sarif` writes a SARIF 2.1.0 report |
+| `audit` | `oss_audit` | Verifies every dependency in a manifest (`Cargo.toml` and friends) or lockfile (`Cargo.lock`, `package-lock.json`, `requirements.txt`) in one pass; `--limit` caps the pass and `--sarif` writes a SARIF 2.1.0 report |
+| `hook` | - | CLI-only gate: parses install commands, runs typosquatting and existence checks, and blocks with exit code 2 when a check trips (`--strict`, `--fail-closed`, `--format claude-code`, `--json`) |
 
 ### Example output
 
@@ -32,6 +33,46 @@ $ mekiki compare tokio-rs/tokio BurntSushi/rust-csv
 | 1 | tokio-rs/tokio | 92.2 | 33943 | MIT | tokio-1.54.1 | 1298.3M | - | 0 | 6.9 | - |
 | 2 | BurntSushi/rust-csv | 75.5 | 1968 | Unlicense | 1.4.0 | 312.9M | - | 0 | 3.2 | - |
 ```
+
+## Pre-install gate (mekiki hook)
+
+`mekiki hook` reads one command line from stdin (or the JSON payload Claude Code pipes to a `PreToolUse` hook), extracts package names from install commands across seven ecosystems (npm, crates, PyPI, RubyGems, Go, Packagist, NuGet), and runs typosquatting and existence checks on the spot. It also parses installs through `npx`, `bunx`, `pnpm dlx`, `yarn dlx`, `npm exec`, `pipx`, `uvx`, and `cargo binstall`, and flags custom registry overrides (`custom_registry_override`) and remote URL installs (`unverified_remote_install`). When a check trips, it blocks the command with exit code 2. It never executes the command itself.
+
+```console
+$ echo 'npm install lodahs' | mekiki hook
+Blocked package installation:
+- npm/lodahs: typosquatting_suspected
+```
+
+A block exits with code 2 and the command does not run.
+
+Under Claude Code, register it as a `PreToolUse` hook. `mekiki setup --hook` prints the snippet to paste into `~/.claude/settings.json`:
+
+```sh
+mekiki setup --hook
+```
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "mekiki hook --format claude-code"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+You can optionally append `--strict` (also blocks on warning-grade signals) or `--fail-closed` (also blocks on internal errors) to the `command`.
+
+Once registered, Claude Code calls `mekiki hook` for every shell command the agent runs; a block returns `permissionDecision: "deny"` and the reason to the agent. The hook fails open by default: an internal error lets the command through. `--fail-closed` flips errors to a block, and `--strict` also blocks on warning-grade signals. `--json` prints the machine-readable decision, and `--command '<command>'` passes the command as an argument instead of stdin.
 
 ## Install
 
@@ -69,11 +110,14 @@ mekiki compare tokio-rs/tokio BurntSushi/rust-csv
 mekiki inspect tokio-rs/tokio
 mekiki verify serde --ecosystem crates
 mekiki audit Cargo.toml --sarif audit.sarif
+mekiki audit Cargo.lock --limit 30
 mekiki alternatives BurntSushi/rust-csv --language Rust
 mekiki report tokio-rs/tokio BurntSushi/rust-csv --out report.html
+mekiki setup --hook
+echo 'npm install lodahs' | mekiki hook --strict
 ```
 
-Every command accepts `--json` for machine-readable output. Run `mekiki doctor` to check your environment and connectivity.
+Every command accepts `--json` for machine-readable output; the `mekiki hook` JSON contract is in [docs/SCHEMA.md](docs/SCHEMA.md). Run `mekiki doctor` to check your environment and connectivity.
 
 ## MCP server and Agent Skill
 

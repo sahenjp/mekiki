@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes what each module in the `mekiki` codebase does, how data flows from a user query to a verified recommendation, and where to extend. Paths refer to files under `src/` unless noted. Behavior descriptions match the code as of `0.3.0`. The machine-readable output contract for every command and MCP tool is specified in [SCHEMA.md](SCHEMA.md).
+This document describes what each module in the `mekiki` codebase does, how data flows from a user query to a verified recommendation, and where to extend. Paths refer to files under `src/` unless noted. Behavior descriptions match the code on the current `main` branch. The machine-readable output contract for every command and MCP tool is specified in [SCHEMA.md](SCHEMA.md).
 
 ## Overview
 
@@ -50,8 +50,9 @@ plus a zero-dependency Python bridge (`skills/mekiki/scripts/mekiki_bridge.py`) 
 | `report` | Comparison straight to an HTML file |
 | `inspect` | Deep read-only look at one repository |
 | `verify` | Anti-slopsquatting gate for a package or repository |
-| `audit` | Verify every direct dependency in a manifest file, optional SARIF 2.1.0 output |
-| `setup` | Print ready-to-paste MCP client snippets |
+| `audit` | Verify every dependency in a manifest or lockfile, optional SARIF 2.1.0 output |
+| `hook` | Pre-install gate: parse a shell command or a Claude Code `PreToolUse` payload, verify extracted package names, deny with exit code 2 |
+| `setup` | Print ready-to-paste MCP client snippets, and a Claude Code `PreToolUse` hook snippet via `--hook` |
 | `cache stats\|clear` | Local cache management |
 | `doctor` | Environment and connectivity diagnostics |
 
@@ -66,7 +67,7 @@ Line-delimited JSON-RPC 2.0 on stdin/stdout. A dedicated reader thread feeds an 
 - `oss_inspect` - non-clone inspection of one repository
 - `oss_verify` - final anti-slopsquatting and fact-verification gate
 - `oss_alternatives` - maintained replacements for a legacy or bloated target
-- `oss_audit` - batch verification of every direct dependency in a manifest; the manifest text is passed inline because the MCP surface never reads filesystem paths
+- `oss_audit` - batch verification of dependencies supplied either as inline manifest text (`manifest_type` plus `manifest_content`) or as an inline `packages` list of `{ecosystem, package}` pairs; the MCP surface never reads filesystem paths
 
 Every tool accepts an optional per-call `privacy` argument. The server ranks profiles (standard 0, self-hosted 1, strict 2, offline 3) and refuses any call that would relax the configured profile; tightening creates a scoped `Engine` view over the same cache. Errors and tool results pass through `scrub_secrets` before leaving the process.
 
@@ -83,6 +84,17 @@ An axum server that reuses the same JSON-RPC handler over HTTP. Hardening is lay
 ### Python bridge (`skills/mekiki/scripts/mekiki_bridge.py`)
 
 A standard-library-only script for harnesses without MCP. It reads the daemon token from the same platform paths, probes `MEKIKI_DAEMON_URL` (default `http://127.0.0.1:18790`, localhost enforced unless `MEKIKI_ALLOW_REMOTE_DAEMON=1`), and calls the daemon. If the daemon is unhealthy, it falls back to invoking the `mekiki` binary directly (found via `MEKIKI_BIN` or standard lookup), mirroring all five subcommands plus `compare --html`. Transport failures are reported as unverified evidence rather than swallowed.
+
+### Pre-install hook (`src/hook.rs`)
+
+`mekiki hook` is the CLI-only enforcement surface: a gate that sits between a coding agent and the shell. It reads the command from stdin, either as a raw shell command line or as the JSON document Claude Code pipes to a `PreToolUse` hook (the `tool_input.command` field is extracted when present), or from the `--command <command>` flag. A small tokenizer splits shell segments on newlines, `;`, `|`, and `&&`, then recognizes install commands for seven ecosystems: `npm install`, `npm i`, and `npm add`, plus the runners `npx`, `bunx`, `pnpm dlx`, `yarn dlx`, and `npm exec`, whose arguments are treated as npm packages (npm); `pnpm add`, `yarn add`, and `bun add` (npm); `python -m pip install`, `uv pip install`, `uv add`, `poetry add`, and `pipx install` (PyPI); `uvx` (PyPI); `cargo add`, `cargo install`, and `cargo binstall` (crates); `gem install` and `bundle add` (RubyGems); `go get` and `go install` (Go); `composer require` (Packagist); and `dotnet add package` (NuGet). Version specifiers, scoped package suffixes, and value-taking flags are stripped so only real package names are extracted. Every extracted package name is checked against the typosquatting detector (`src/typosquat.rs`, below) and probed on its registry.
+
+The evaluation classifies each package verdict: severe findings (`typosquatting_suspected`, `target_missing`, `slopsquat_suspect`, `deprecated_or_yanked`, `known_vulnerabilities`) block, registry overrides and remote URL installs surface as the `custom_registry_override` and `unverified_remote_install` risk flags, and warning-grade findings block only under `--strict`.
+
+- **Allow**: exit code 0.
+- **Deny**: exit code 2 with a multi-line block message on stderr (`Blocked package installation:` followed by one `- <ecosystem>/<package>: <flags>` line per blocked package). With `--json`, stdout instead carries the `HookDecision` document specified in [SCHEMA.md](SCHEMA.md) and the exit code stays 2. With `--format claude-code`, stdout carries the `hookSpecificOutput` envelope with `hookEventName: "PreToolUse"` and `permissionDecision: "deny"` plus the block message in `permissionDecisionReason`, which Claude Code surfaces to the agent, and the process exits 0 because Claude Code reads the decision from the envelope.
+
+The failure policy is explicit. By default the hook fails open, so an unreadable payload, a malformed hook JSON document, or a registry error cannot break an agent's normal workflow: it exits 0 and prints a plain-text warning on stderr. `--fail-closed` flips internal errors to a deny (exit 2, or the deny envelope under `--format claude-code`). `--strict` also denies on warning-grade signals, such as a close-name match that sits just under the deny threshold, not only on high-confidence blocks. The hook never executes the parsed command; it only reads it. `mekiki setup --hook` prints the ready-to-paste `PreToolUse` registration snippet for `~/.claude/settings.json`.
 
 ## The Engine (`src/engine/`)
 
@@ -110,7 +122,7 @@ Validates the slug, an optional issue topic query, and up to 20 repository-relat
 
 ### `verify` (`src/engine/verify.rs`)
 
-The final gate. Input is a package name or `owner/repo` slug plus an ecosystem hint (`github`, `crates`, `npm`, `pypi`, `rubygems`, `go`, or `auto`):
+The final gate. Input is a package name or `owner/repo` slug plus an ecosystem hint (`github`, `crates`, `npm`, `pypi`, `rubygems`, `go`, `packagist`, `nuget`, or `auto`):
 
 1. Classifies the target as repository or package, resolves an optional explicit `repo` cross-check.
 2. Fetches repo details when a repository is known; infers the ecosystem from the primary language when the hint is `auto`.
@@ -120,12 +132,13 @@ The final gate. Input is a package name or `owner/repo` slug plus an ecosystem h
 
 ### `audit`
 
-The engine workflow lives in `src/engine/verify.rs`; manifest parsing and the report types live in `src/audit.rs`. The input is one dependency manifest: on the CLI a local file path (`Cargo.toml`, `package.json`, `requirements.txt`, `pyproject.toml`, `Gemfile`, `go.mod`, `composer.json`, and .NET project files); over MCP (`oss_audit`) the manifest text itself, because the MCP surface never reads filesystem paths.
+The engine workflow lives in `src/engine/verify.rs`; manifest parsing and the report types live in `src/audit.rs`. The input is one dependency manifest or lockfile: on the CLI a local file path (`Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`, and the lockfiles `Cargo.lock`, `package-lock.json`, `requirements.txt`); over MCP (`oss_audit`) the manifest text itself plus an optional `manifest_type` argument, because the MCP surface never reads filesystem paths.
 
-1. Parses the manifest and extracts the direct dependencies (name plus version requirement where the format records one). Unreadable or unparsable manifests fail fast with a plain error, before any network activity.
+1. Parses the manifest and extracts the dependencies (name plus version requirement where the format records one). Unreadable or unparsable manifests fail fast with a plain error, before any network activity. Lockfile parsing also lives in `src/audit.rs`: `Cargo.lock` contributes every `[[package]]` name, `package-lock.json` contributes every entry under `packages` (falling back to the `dependencies` map in lockfileVersion 1), and `requirements.txt` is parsed line by line with the same specifier stripping as `pyproject.toml` dependencies, ignoring comments and blanks. `pyproject.toml` parsing covers both `[project.dependencies]` and the legacy `[tool.poetry.dependencies]` table. Names are deduplicated per (ecosystem, package) pair, in file order.
 2. Resolves each dependency to its registry ecosystem and runs the same evidence pipeline as `verify` (registry existence, typosquatting and slopsquatting checks, package status, CVEs, Scorecard, hooks), producing one `VerifyReport` per package.
-3. Emits an `AuditReport`: per-package `PASS` / `WARN` / `FAIL` status, an overall status equal to the worst package, and a deduplicated union of risk flags. The JSON shape is specified in [SCHEMA.md](SCHEMA.md).
-4. `mekiki audit <manifest> --sarif <path>` additionally renders the result as a SARIF 2.1.0 log (see Reports below) for CI code scanning.
+3. Emits an `AuditReport`: per-package `Pass` / `Warn` / `Fail` status, `total` / `passed` / `warned` / `failed` counts, and one full `VerifyReport` per audited package in `results`. The JSON shape is specified in [SCHEMA.md](SCHEMA.md).
+4. Because a lockfile can hold hundreds of transitive entries, the audit is capped: `--limit` on the CLI accepts 1 to 200 (default 50), and the `limit` argument on `oss_audit` accepts 1 to 100 (default 50 for manifest audits, `min(packages.len(), 100)` for an inline `packages` audit). Packages are verified in file order.
+5. `mekiki audit <manifest> --sarif <path>` additionally renders the result as a SARIF 2.1.0 log (see Reports below) for CI code scanning.
 
 ### `doctor` (`src/engine/verify.rs`)
 
@@ -207,11 +220,11 @@ Weights come from `config/default_policy.toml` per profile: `production-safe` (d
 
 ## Verification pipeline (`src/verify.rs`)
 
-`evaluate_verification` turns collected evidence into a list of named `VerifyCheck` entries, each `PASS`, `WARN`, or `FAIL`, plus risk flags and a summary line. The overall report status is the worst check. Checks include:
+`evaluate_verification` turns collected evidence into a list of named `VerifyCheck` entries, each `Pass`, `Warn`, or `Fail`, plus risk flags and a summary line. The overall report status is the worst check. Checks include:
 
 - registry existence and identity for the resolved ecosystem
 - repository backlink: does the registry entry point back to the repository, and does the repository manifest name match
-- typosquatting: the requested package name is compared against popular package names in the same registry, and a close non-exact match raises a warning or failure so look-alike names are rejected before installation
+- typosquatting: the requested package name is compared against a curated popular-package dictionary for the same registry (`src/typosquat.rs`, below), and a close non-exact match raises a warning or failure so look-alike names are rejected before installation
 - slopsquatting: package age vs download count against `slopsquat_max_age_days` / `slopsquat_min_downloads`
 - package status: deprecated or yanked
 - known vulnerabilities: OSV advisory count and IDs from deps.dev
@@ -220,11 +233,21 @@ Weights come from `config/default_policy.toml` per profile: `production-safe` (d
 - install hooks present in the repository
 - prompt-injection suspicion on inspected text
 
-A production recommendation requires `PASS`; every `WARN` must be explained; `FAIL` rejects the candidate. The engine never fabricates counts, dates, licenses, or CVE status; missing evidence produces a warning, not an invented value.
+A production recommendation requires `Pass`; every `Warn` must be explained; `Fail` rejects the candidate. The engine never fabricates counts, dates, licenses, or CVE status; missing evidence produces a warning, not an invented value.
+
+## Typosquatting detection (`src/typosquat.rs`)
+
+The look-alike check used by `verify`, `audit`, and `hook` lives in `src/typosquat.rs`. It pairs curated dictionaries of popular package names per ecosystem (npm, crates, PyPI, RubyGems, Go, Packagist, NuGet) with three comparisons:
+
+- normalization: both names are lowercased and separator variants (`-`, `_`, `.`) are folded, so `ReACT-router` and `react_router` compare equal;
+- OSA (Optimal String Alignment, the restricted Damerau-Levenshtein) distance with adjacent transposition cost 1, under a length-scaled threshold (1 for short names, 2 for names of 7 characters or more), so one- and two-edit look-alikes and single transpositions of popular packages are caught;
+- separatorless and reversed-hyphen-part matching, so separator-only variants and swapped compound names are caught even when the edit distance sits at the threshold boundary.
+
+An exact match against the popular name never trips the check, and names shorter than 4 characters are skipped to keep the false-positive rate low. The dictionaries are embedded in the binary, so the check needs no network access and runs well inside `hook`'s latency budget. Registry probes add the second half of the gate: a name that clears the dictionary but does not exist on its registry is reported as a separate reason.
 
 ## Reports (`src/report.rs`, `src/audit.rs`)
 
-`compare_markdown` renders a compact evidence table (stars, license, release, downloads, transitive deps, CVEs, scorecard). `render_compare_html` / `write_compare_html` produce a self-contained HTML file with escaped untrusted text, suitable for sharing without a server. `mekiki audit --sarif` renders an `AuditReport` as a SARIF 2.1.0 log for CI code scanning: `FAIL` checks map to `error`, `WARN` checks to `warning`, and `PASS` checks are omitted; the full mapping is part of the output contract in [SCHEMA.md](SCHEMA.md).
+`compare_markdown` renders a compact evidence table (stars, license, release, downloads, transitive deps, CVEs, scorecard). `render_compare_html` / `write_compare_html` produce a self-contained HTML file with escaped untrusted text, suitable for sharing without a server. `mekiki audit --sarif` renders an `AuditReport` as a SARIF 2.1.0 log for CI code scanning: exactly one result per package whose worst check is `WARN` or `FAIL` (`Warn` maps to `warning`, `Fail` to `error`, `Pass` packages are omitted), with `ruleId` set to `mekiki/<worst check>`, `partialFingerprints.package` set to `<ecosystem>/<target>`, and `artifactLocation.uri` set to `report.source`; the full mapping is part of the output contract in [SCHEMA.md](SCHEMA.md).
 
 ## Adding a new ecosystem or registry
 

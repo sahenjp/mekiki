@@ -42,23 +42,23 @@ A failed call returns `"isError": true` with a plain-text, secret-scrubbed messa
 
 ## Common types
 
-### Status enum
+### VerifyStatus
 
-Used by `VerifyReport.status`, `VerifyCheck.status`, `AuditPackage.status`, and `AuditReport.status`:
+Used by `VerifyReport.status`, `VerifyCheck.status`, and `BlockedPackage.status`:
 
 | Value | Meaning |
 |---|---|
-| `PASS` | Check passed |
-| `WARN` | Passed with reservations; must be explained before production use |
-| `FAIL` | Rejected; do not use in production |
+| `Pass` | Check passed |
+| `Warn` | Passed with reservations; must be explained before production use |
+| `Fail` | Rejected; do not use in production |
 
-Severity is ordered `PASS` < `WARN` < `FAIL`. A report-level status is always the worst status among its checks or packages.
+Severity is ordered `Pass` < `Warn` < `Fail`. A report-level status is always the worst status among its checks or packages.
 
 ### VerifyCheck
 
 | Field | Type | Notes |
 |---|---|---|
-| `name` | string | Stable check identifier, e.g. `registry_exists` |
+| `name` | string | Stable check identifier, e.g. `existence` |
 | `status` | Status | |
 | `detail` | string | Human-readable evidence for the verdict |
 
@@ -81,10 +81,10 @@ Example:
   "target": "serde",
   "ecosystem": "crates",
   "resolved_repo": "serde-rs/serde",
-  "status": "PASS",
+  "status": "Pass",
   "checks": [
-    { "name": "registry_exists", "status": "PASS", "detail": "exists on crates.io" },
-    { "name": "repo_backlink", "status": "PASS", "detail": "registry points to serde-rs/serde" }
+    { "name": "existence", "status": "Pass", "detail": "exists on crates.io" },
+    { "name": "repository_backlink", "status": "Pass", "detail": "registry points to serde-rs/serde" }
   ],
   "risk_flags": [],
   "summary": "serde (crates): 2 checks passed"
@@ -263,57 +263,104 @@ The document is a single [VerifyReport](#verifyreport).
 
 ### `audit` / `oss_audit`
 
-Audits every direct dependency of a manifest in one pass. On the CLI, `mekiki audit <manifest>` reads the manifest file. Over MCP, `oss_audit` takes the manifest text inline in the required `manifest` argument and never reads a filesystem path; an optional `ecosystem` argument disambiguates the manifest type.
+Audits a batch of dependencies in one pass, verifying each package with the same pipeline as `verify`.
+
+On the CLI, `mekiki audit <manifest>` reads a manifest or lockfile file. Accepted types are the manifests `Cargo.toml`, `package.json`, `pyproject.toml`, and `go.mod`, and the lockfiles `Cargo.lock`, `package-lock.json`, and `requirements.txt`. The optional `--limit` flag caps how many packages are verified, in file order; it accepts 1 to 200 and defaults to 50.
+
+Over MCP, `oss_audit` never reads a filesystem path. The call supplies one of:
+
+- `manifest_type` (`"Cargo.toml"`, `"package.json"`, `"pyproject.toml"`, `"go.mod"`, `"Cargo.lock"`, `"package-lock.json"`, or `"requirements.txt"`) plus `manifest_content` (the manifest or lockfile text inline, maximum 256 KiB), or
+- `packages`, an array of `{ "ecosystem": "...", "package": "..." }` objects with at most 100 entries.
+
+The optional `limit` argument accepts 1 to 100. It defaults to 50 for manifest audits and to `min(packages.len(), 100)` for an inline `packages` audit.
 
 | Field | Type | Notes |
 |---|---|---|
-| `manifest` | string | CLI: the path as given. MCP: `inline` |
-| `ecosystem` | string | Resolved ecosystem for the manifest |
-| `packages` | array of AuditPackage | One per direct dependency, in manifest order |
-| `status` | Status | Worst per-package status |
-| `risk_flags` | array of string | Deduplicated union across packages |
-| `summary` | string | One-line human summary |
-
-AuditPackage:
-
-| Field | Type | Notes |
-|---|---|---|
-| `name` | string | Dependency name from the manifest |
-| `requirement` | string, nullable | Version constraint as written in the manifest |
-| `ecosystem` | string | |
-| `status` | Status | `report.status`, or `FAIL` when verification could not run |
-| `report` | VerifyReport, nullable | Full verification report; null when the package could not be verified |
-| `error` | string, nullable | Why verification could not run, e.g. unknown package or network failure |
+| `source` | string | What was audited, as given: the CLI path as typed, the `manifest_type` value over MCP, or `packages` for an inline package list |
+| `total` | number | Number of packages audited |
+| `passed` | number | Packages whose worst check was `Pass` |
+| `warned` | number | Packages whose worst check was `Warn` |
+| `failed` | number | Packages whose worst check was `Fail`, or that could not be verified |
+| `results` | array of VerifyReport | One full verification report per audited package |
 
 If the manifest cannot be read or parsed, the CLI exits non-zero with a plain-text error and the MCP call returns `isError: true`; no partial document is emitted.
+
+### `hook` (CLI only)
+
+`mekiki hook` has no MCP tool. It reads the command to inspect either from stdin (one shell command line, or the Claude Code `PreToolUse` JSON document, whose `tool_input.command` field is extracted when present) or from the `--command <command>` CLI flag, which takes precedence over stdin. It extracts package names from install commands across npm, crates, PyPI, RubyGems, Go, Packagist, and NuGet, including the wrapper runners `npx`, `bunx`, `pnpm dlx`, `yarn dlx`, `npm exec`, `pipx`, `uvx`, and `cargo binstall`, and verifies them.
+
+Exit-code contract:
+
+| Outcome | Default (`text`) or `--json` | `--format claude-code` |
+|---|---|---|
+| Allowed | exit `0` | exit `0` |
+| Blocked | exit `2`; stderr carries a multi-line block message, or with `--json` stdout carries the `HookDecision` document | exit `0`; stdout carries the deny envelope shown under [`hook --format claude-code`](#hook---format-claude-code) |
+| Internal error or malformed hook JSON | exit `0` (fail-open) with a plain-text warning on stderr, no document | exit `0`; with `--fail-closed` a block instead (exit `2`, or the deny envelope under `--format claude-code`) |
+
+With `--json`, stdout carries one `HookDecision` document:
+
+| Field | Type | Notes |
+|---|---|---|
+| `allowed` | boolean | False when at least one package was blocked |
+| `blocked` | array of BlockedPackage | The packages that triggered the block; empty when allowed |
+| `warnings` | array of string | Warning-grade findings that did not block on their own |
+| `checked` | array of VerifyReport | One full verification report per extracted package |
+
+BlockedPackage:
+
+| Field | Type | Notes |
+|---|---|---|
+| `ecosystem` | string | Ecosystem key (see [Ecosystem keys](#ecosystem-keys)) |
+| `package` | string | Name as written in the command |
+| `status` | VerifyStatus | Worst check status for the package |
+| `risk_flags` | array of string | Open set, e.g. `typosquatting_suspected`, `target_missing`, `custom_registry_override`, `unverified_remote_install` |
+| `summary` | string | One-line human evidence for the verdict |
+
+With `--strict`, warning-grade signals (such as a close-name match under the deny threshold) deny as well. On an internal error the hook fails open by default: it exits 0 and prints a plain-text warning on stderr. With `--fail-closed`, an internal error is treated as a block instead: exit 2 in the default and `--json` formats, or the deny envelope with exit 0 under `--format claude-code`.
+
+The default block message on stderr is multi-line, starting with `Blocked package installation:` followed by one `- <ecosystem>/<package>: <flags>` line per blocked package; under `--format claude-code` the same text is carried in `permissionDecisionReason`.
+
+### `hook --format claude-code`
+
+With `--format claude-code`, stdout carries the Claude Code hook envelope instead of human-readable text:
+
+```json
+{
+  "hookSpecificOutput": {
+    "hookEventName": "PreToolUse",
+    "permissionDecision": "deny",
+    "permissionDecisionReason": "npm package `lodahs` closely resembles popular package `lodash` (typosquatting)"
+  }
+}
+```
+
+`permissionDecision` is `deny` (blocked; the process still exits `0`, as Claude Code reads the decision from the envelope) or `allow` (exit code `0`). `permissionDecisionReason` carries the same multi-line block message that the default format writes to stderr.
 
 ## SARIF 2.1.0 output for `audit --sarif`
 
 `mekiki audit <manifest> --sarif <file>` (CLI only) writes a SARIF 2.1.0 log for CI code scanning integration, alongside the normal text or JSON output.
 
 - Top level: `"$schema"` (`https://json.schemastore.org/sarif-2.1.0.json`), `"version": "2.1.0"`, and a single entry in `"runs"`.
-- `runs[0].tool.driver`: `"name": "mekiki"`, the binary `"version"`, `"informationUri": "https://github.com/sahenjp/mekiki"`, and a `"rules"` array with one entry per distinct check name appearing in the results (`id`, `shortDescription.text`).
-- `runs[0].results`: one entry per check whose status is not `PASS`, in package order. Checks with status `PASS` are omitted.
+- `runs[0].tool.driver`: `"name": "mekiki"`, the binary `"version"`, `"informationUri": "https://github.com/sahenjp/mekiki"`, and a `"rules"` array with one entry per distinct `ruleId` appearing in the results (`id`, `shortDescription.text`).
+- `runs[0].results`: exactly one entry per package whose status is not `Pass`, in package order. Each result names the package's worst check: the first `Fail` check, otherwise the first `Warn` check. Packages with status `Pass` are omitted.
 
 Status mapping:
 
-| Check status | SARIF `level` | Emitted |
+| Package status | SARIF `level` | Emitted |
 |---|---|---|
-| `FAIL` | `error` | yes |
-| `WARN` | `warning` | yes |
-| `PASS` | n/a | no |
+| `Fail` | `error` | yes |
+| `Warn` | `warning` | yes |
+| `Pass` | n/a | no |
 
 Each result carries:
 
 | SARIF field | Value |
 |---|---|
-| `ruleId` | The VerifyCheck name |
-| `level` | Per the mapping table |
-| `message.text` | The check detail, prefixed with the package name |
-| `locations[0].physicalLocation.artifactLocation.uri` | The manifest path as given on the command line |
-| `properties.package` | Package name |
-| `properties.ecosystem` | Ecosystem key |
-| `properties.status` | `WARN` or `FAIL` |
+| `ruleId` | `mekiki/<check>`, the worst check name of the package |
+| `level` | Per the mapping table, from the package status |
+| `message.text` | `<target> (<ecosystem>): <worst check detail>` |
+| `locations[0].physicalLocation.artifactLocation.uri` | `report.source`, the audit source as given |
+| `partialFingerprints.package` | `"<ecosystem>/<target>"` |
 
 ## Ecosystem keys
 
@@ -325,5 +372,5 @@ The JSON contract follows semantic versioning, independent of the crate version:
 
 - **Non-breaking (minor bump)**: adding new optional or nullable fields, new check names, new `warnings` values, new `risk_flags` values, and new top-level tool documents. Consumers must tolerate unknown fields and unknown enum-like string values (tolerant reader); `warnings` and `risk_flags` entries are open sets.
 - **Breaking (major bump)**: removing or renaming fields, changing field types, changing field semantics, reordering semantics that consumers rely on, removing enum values, or removing a tool document.
-- The `PASS` / `WARN` / `FAIL` status enum, the `structuredContent` MCP envelope, and the field tables above are part of the contract and stable within a major version.
+- The `Pass` / `Warn` / `Fail` status enum, the `structuredContent` MCP envelope, and the field tables above are part of the contract and stable within a major version.
 - The SARIF output follows the SARIF 2.1.0 specification; the mapping table above is covered by the same policy.

@@ -23,7 +23,7 @@ Run `oss_compare` on the top three to five candidates. Compare maintenance, depe
 
 ### Stage 3: Mandatory Anti-Slopsquatting Verification
 
-Run `oss_verify` for every repository or package that will be recommended. Require `PASS` for a production recommendation. Explain every `WARN`, and reject `FAIL`. Never invent download counts, dates, licenses, or CVE status. Never automatically run `npm install`, `cargo add`, or `pip install`. When a whole manifest must be gated, run `oss_audit` (or `mekiki audit` on the CLI) to verify every direct dependency in one pass.
+Run `oss_verify` for every repository or package that will be recommended. Require `PASS` for a production recommendation. Explain every `WARN`, and reject `FAIL`. Never invent download counts, dates, licenses, or CVE status. Never automatically run `npm install`, `cargo add`, or `pip install`. When a whole manifest or lockfile must be gated, run `oss_audit` (or `mekiki audit` on the CLI) to verify every dependency in one pass; manifests (`Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`) and lockfiles (`Cargo.lock`, `package-lock.json`, `requirements.txt`) are accepted, and `limit` caps the pass on large lockfiles.
 
 ## Direct MCP usage
 
@@ -34,7 +34,9 @@ Call the six focused tools directly when the harness exposes MCP:
 - `oss_inspect` for deep, non-clone inspection of one repository.
 - `oss_verify` for the final anti-slopsquatting and fact-verification gate. It checks deprecated or yanked package status alongside slopsquatting, typosquatting (look-alike names), OSV advisories, OpenSSF Scorecard, license, and install-hook signals.
 - `oss_alternatives` for maintained replacements of legacy, archived, or bloated libraries.
-- `oss_audit` for one-pass verification of every direct dependency in a manifest. Pass the manifest text inline; the tool never reads filesystem paths over MCP. On the CLI, `mekiki audit <manifest> --sarif <path>` writes a SARIF 2.1.0 report for CI code scanning.
+- `oss_audit` for one-pass verification of every dependency in a manifest or lockfile. Pass the manifest text inline; the tool never reads filesystem paths over MCP. On the CLI, `mekiki audit <manifest> --sarif <path>` writes a SARIF 2.1.0 report for CI code scanning.
+
+`mekiki hook` (CLI only) is the mechanical net under these tools: `mekiki setup --hook` prints a Claude Code `PreToolUse` registration snippet for `~/.claude/settings.json`, and the hook itself parses install commands before the shell runs them, blocking typosquatted or unknown packages with exit code 2. It is defense in depth on top of `oss_verify`, not a replacement.
 
 For a shareable deliverable, `mekiki report` or `mekiki compare --html report.html` writes a self-contained HTML comparison report.
 

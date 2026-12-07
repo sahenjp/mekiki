@@ -4,10 +4,14 @@ use crate::engine::{
     AlternativesParams, AlternativesResult, CompareParams, DiscoverParams, Engine, EngineError,
     InspectParams, VerifyParams,
 };
+use crate::hook::{
+    BlockedPackage, HookDecision, HookPackage, evaluate_hook_reports, extract_install_plan,
+    format_block_message, format_claude_code_deny, parse_hook_stdin,
+};
 use crate::mcp::http::{DaemonState, build_router, load_or_create_token, token_file_path};
 use crate::scoring::ScoredCandidate;
 use crate::security::{scrub_secrets, validate_repo_slug};
-use crate::verify::VerifyStatus;
+use crate::verify::{VerifyReport, VerifyStatus};
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 use std::path::PathBuf;
@@ -124,11 +128,26 @@ pub enum Command {
         path: PathBuf,
         #[arg(long, value_name = "PATH")]
         sarif: Option<PathBuf>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Pre-install firewall hook for agent shell commands
+    Hook {
+        #[arg(long)]
+        command: Option<String>,
+        #[arg(long)]
+        strict: bool,
+        #[arg(long)]
+        fail_closed: bool,
+        #[arg(long, default_value = "text")]
+        format: String,
     },
     /// Print ready-to-paste MCP setup snippets for supported clients
     Setup {
         #[arg(long, default_value = "all")]
         client: String,
+        #[arg(long)]
+        hook: bool,
     },
     /// Manage the local cache
     Cache {
@@ -422,7 +441,61 @@ pub async fn run() -> ExitCode {
                 out
             })
         }
-        Command::Audit { path, sarif } => {
+        Command::Hook {
+            command,
+            strict,
+            fail_closed,
+            format,
+        } => {
+            let raw = match command {
+                Some(c) => c,
+                None => match read_hook_stdin() {
+                    Ok(c) => c,
+                    Err(e) => return hook_input_error(&e, fail_closed, &format),
+                },
+            };
+            let command = match parse_hook_stdin(&raw) {
+                Ok(Some(c)) => c,
+                Ok(None) => return ExitCode::SUCCESS,
+                Err(e) => return hook_input_error(&e, fail_closed, &format),
+            };
+            let plan = extract_install_plan(&command);
+            if plan.targets.is_empty() && plan.policy_blocks.is_empty() {
+                return ExitCode::SUCCESS;
+            }
+            let reports = match verify_hook_packages(&engine, plan.targets).await {
+                Ok(r) => r,
+                Err(e) => {
+                    return hook_input_error(&scrub_secrets(&e.to_string()), fail_closed, &format);
+                }
+            };
+            let mut decision = evaluate_hook_reports(reports, strict, fail_closed);
+            decision.blocked.extend(plan.policy_blocks);
+            decision.allowed = decision.blocked.is_empty();
+            if decision.allowed {
+                if json {
+                    match serde_json::to_string_pretty(&decision) {
+                        Ok(text) => println!("{text}"),
+                        Err(e) => return fail(&e.to_string()),
+                    }
+                }
+                ExitCode::SUCCESS
+            } else if format.eq_ignore_ascii_case("claude-code") {
+                println!("{}", format_claude_code_deny(&decision));
+                ExitCode::SUCCESS
+            } else {
+                if json {
+                    match serde_json::to_string_pretty(&decision) {
+                        Ok(text) => println!("{text}"),
+                        Err(e) => return fail(&e.to_string()),
+                    }
+                } else {
+                    eprint!("{}", format_block_message(&decision));
+                }
+                ExitCode::from(2)
+            }
+        }
+        Command::Audit { path, sarif, limit } => {
             let metadata = match std::fs::metadata(&path) {
                 Ok(m) => m,
                 Err(e) => {
@@ -433,12 +506,15 @@ pub async fn run() -> ExitCode {
                     ));
                 }
             };
-            if metadata.len() > 256 * 1024 {
-                return fail("manifest exceeds 256 KiB limit");
+            let max_bytes = audit_file_size_limit(&path);
+            if metadata.len() > max_bytes as u64 {
+                return fail(&format!("manifest exceeds {} KiB limit", max_bytes / 1024));
             }
             let content = match std::fs::read_to_string(&path) {
-                Ok(c) if c.len() <= 256 * 1024 => c,
-                Ok(_) => return fail("manifest exceeds 256 KiB limit"),
+                Ok(c) if c.len() <= max_bytes => c,
+                Ok(_) => {
+                    return fail(&format!("manifest exceeds {} KiB limit", max_bytes / 1024));
+                }
                 Err(e) => {
                     return fail(&format!(
                         "failed to read manifest {}: {}",
@@ -447,11 +523,12 @@ pub async fn run() -> ExitCode {
                     ));
                 }
             };
-            let source = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.display().to_string());
-            let targets = match crate::audit::parse_manifest(&source, &content) {
+            let source = path.display().to_string();
+            let targets = match crate::audit::parse_manifest_with_limit(
+                &source,
+                &content,
+                limit.clamp(1, 200),
+            ) {
                 Ok(t) => t,
                 Err(e) => return fail(&e),
             };
@@ -480,26 +557,41 @@ pub async fn run() -> ExitCode {
                 Err(e) => fail(&scrub_secrets(&e.to_string())),
             }
         }
-        Command::Setup { client } => match setup_snippets(&client) {
-            Ok(snippets) => {
+        Command::Setup { client, hook } => {
+            if hook {
+                let snippet = claude_code_hook_snippet();
                 if json {
-                    let map: serde_json::Map<String, serde_json::Value> = snippets
-                        .into_iter()
-                        .map(|(k, v)| (k.to_owned(), serde_json::Value::String(v)))
-                        .collect();
-                    match serde_json::to_string_pretty(&serde_json::Value::Object(map)) {
+                    let payload = serde_json::json!({ "claude-code-hook": snippet });
+                    match serde_json::to_string_pretty(&payload) {
                         Ok(text) => println!("{text}"),
                         Err(e) => return fail(&e.to_string()),
                     }
                 } else {
-                    for (name, snippet) in &snippets {
-                        println!("=== {name} ===\n{snippet}\n");
-                    }
+                    println!("=== claude-code-hook ===\n{snippet}\n");
                 }
-                ExitCode::SUCCESS
+                return ExitCode::SUCCESS;
             }
-            Err(e) => fail(&e),
-        },
+            match setup_snippets(&client) {
+                Ok(snippets) => {
+                    if json {
+                        let map: serde_json::Map<String, serde_json::Value> = snippets
+                            .into_iter()
+                            .map(|(k, v)| (k.to_owned(), serde_json::Value::String(v)))
+                            .collect();
+                        match serde_json::to_string_pretty(&serde_json::Value::Object(map)) {
+                            Ok(text) => println!("{text}"),
+                            Err(e) => return fail(&e.to_string()),
+                        }
+                    } else {
+                        for (name, snippet) in &snippets {
+                            println!("=== {name} ===\n{snippet}\n");
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(&e),
+            }
+        }
         Command::Cache { action } => match action {
             CacheAction::Stats => match engine.cache.stats() {
                 Ok(s) => {
@@ -554,6 +646,96 @@ pub async fn run() -> ExitCode {
             ExitCode::SUCCESS
         }
     }
+}
+
+fn audit_file_size_limit(path: &std::path::Path) -> usize {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(
+        name.as_str(),
+        "cargo.lock" | "package-lock.json" | "requirements.txt"
+    ) {
+        2 * 1024 * 1024
+    } else {
+        256 * 1024
+    }
+}
+
+fn read_hook_stdin() -> Result<String, String> {
+    use std::io::Read as _;
+
+    let mut input = String::new();
+    std::io::stdin()
+        .take(1024 * 1024 + 1)
+        .read_to_string(&mut input)
+        .map_err(|e| format!("failed to read hook stdin: {e}"))?;
+    if input.len() > 1024 * 1024 {
+        return Err("hook stdin exceeds 1 MiB limit".to_owned());
+    }
+    Ok(input)
+}
+
+/// Handle hook input and verification errors. Fail-open (default) logs a
+/// warning and allows; fail-closed emits a block decision (deny JSON with
+/// exit 0 for claude-code, stderr message with exit 2 otherwise).
+fn hook_input_error(message: &str, fail_closed: bool, format: &str) -> ExitCode {
+    if !fail_closed {
+        eprintln!("warning: {message}");
+        return ExitCode::SUCCESS;
+    }
+    let decision = HookDecision {
+        allowed: false,
+        blocked: vec![BlockedPackage {
+            ecosystem: "hook".to_owned(),
+            package: "stdin".to_owned(),
+            status: VerifyStatus::Fail,
+            risk_flags: Vec::new(),
+            summary: message.to_owned(),
+        }],
+        warnings: Vec::new(),
+        checked: Vec::new(),
+    };
+    if format.eq_ignore_ascii_case("claude-code") {
+        println!("{}", format_claude_code_deny(&decision));
+        ExitCode::SUCCESS
+    } else {
+        eprint!("{}", format_block_message(&decision));
+        ExitCode::from(2)
+    }
+}
+
+async fn verify_hook_packages(
+    engine: &Engine,
+    targets: Vec<HookPackage>,
+) -> Result<Vec<VerifyReport>, EngineError> {
+    let mut slots: Vec<Option<VerifyReport>> = (0..targets.len()).map(|_| None).collect();
+    for (chunk_idx, chunk) in targets.chunks(4).enumerate() {
+        let base = chunk_idx * 4;
+        let mut set = tokio::task::JoinSet::new();
+        for (offset, target) in chunk.iter().enumerate() {
+            let idx = base + offset;
+            let target = target.clone();
+            let engine = Engine::with_cache(engine.cfg.clone(), Arc::clone(&engine.cache));
+            set.spawn(async move {
+                let result = engine
+                    .verify(VerifyParams {
+                        target: target.package,
+                        ecosystem: Some(target.ecosystem),
+                        repo: None,
+                    })
+                    .await;
+                (idx, result)
+            });
+        }
+        while let Some(joined) = set.join_next().await {
+            let (idx, result) = joined
+                .map_err(|e| EngineError::Invalid(format!("hook verification task failed: {e}")))?;
+            slots[idx] = Some(result?);
+        }
+    }
+    Ok(slots.into_iter().flatten().collect())
 }
 
 fn resolve_verify_args(
@@ -809,13 +991,36 @@ fn render_alternatives(r: &AlternativesResult) -> String {
     out
 }
 
+fn claude_code_hook_snippet() -> String {
+    r#"# ~/.claude/settings.json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "mekiki hook --format claude-code"
+          }
+        ]
+      }
+    ]
+  }
+}"#
+    .to_owned()
+}
+
 fn setup_snippets(client: &str) -> Result<Vec<(&'static str, String)>, String> {
     let claude_code = (
         "claude-code",
         r#"claude mcp add mekiki -- mekiki mcp
 
 Optional RustXNG/self-hosted search boost:
-  claude mcp add mekiki -e MEKIKI_SEARCH_URL=http://127.0.0.1:29483 -- mekiki mcp"#
+  claude mcp add mekiki -e MEKIKI_SEARCH_URL=http://127.0.0.1:29483 -- mekiki mcp
+
+Pre-install firewall hook:
+  run `mekiki setup --hook` for the ready-to-paste ~/.claude/settings.json PreToolUse snippet"#
             .to_owned(),
     );
     let codex = (

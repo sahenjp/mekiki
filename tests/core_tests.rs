@@ -1440,6 +1440,39 @@ dependencies = ["requests>=2", "numpy; python_version>'3.10'", "rich"]
 }
 
 #[test]
+fn parse_manifest_extracts_poetry_dependencies_section() {
+    let targets = mekiki::audit::parse_manifest(
+        "pyproject.toml",
+        r#"
+[tool.poetry.dependencies]
+python = "^3.11"
+requests = "^2.31"
+flask = { version = "3.0", source = "pypi" }
+"#,
+    )
+    .unwrap();
+    let names: Vec<(&str, &str)> = targets
+        .iter()
+        .map(|t| (t.ecosystem.as_str(), t.package.as_str()))
+        .collect();
+    let mut names = names;
+    names.sort();
+    assert_eq!(names, vec![("pypi", "flask"), ("pypi", "requests")]);
+}
+
+#[test]
+fn parse_manifest_trims_quoted_go_mod_module_paths() {
+    let targets =
+        mekiki::audit::parse_manifest("go.mod", "require \"github.com/gin-gonic/gin\" v1.10.0\n")
+            .unwrap();
+    let names: Vec<(&str, &str)> = targets
+        .iter()
+        .map(|t| (t.ecosystem.as_str(), t.package.as_str()))
+        .collect();
+    assert_eq!(names, vec![("go", "github.com/gin-gonic/gin")]);
+}
+
+#[test]
 fn parse_manifest_extracts_go_requirements_and_deduplicates() {
     let targets = mekiki::audit::parse_manifest(
         "go.mod",
@@ -1505,5 +1538,183 @@ fn render_audit_sarif_is_valid_json_and_sarif_210() {
     assert!(
         mekiki::audit::render_audit_markdown(&report).contains("missing-package"),
         "markdown should include package name"
+    );
+}
+
+#[test]
+fn expanded_typosquatting_detects_common_high_value_package_typos() {
+    assert_eq!(
+        mekiki::typosquat::find_typosquat_target("pypi", "reqeusts"),
+        Some("requests")
+    );
+    assert_eq!(
+        mekiki::typosquat::find_typosquat_target("npm", "lodaash"),
+        Some("lodash")
+    );
+    assert_eq!(
+        mekiki::typosquat::find_typosquat_target("crates", "tokioo"),
+        Some("tokio")
+    );
+}
+
+#[test]
+fn expanded_typosquatting_detects_separator_and_part_swap_variants() {
+    assert_eq!(
+        mekiki::typosquat::find_typosquat_target("npm", "fetch-node"),
+        Some("node-fetch")
+    );
+    assert_eq!(
+        mekiki::typosquat::find_typosquat_target("npm", "left_pad"),
+        Some("left-pad")
+    );
+}
+
+#[test]
+fn typosquatting_detects_adjacent_transpositions_with_osa_distance() {
+    assert_eq!(
+        mekiki::typosquat::find_typosquat_target("npm", "lodahs"),
+        Some("lodash")
+    );
+    assert_eq!(
+        mekiki::typosquat::find_typosquat_target("npm", "lodash"),
+        None
+    );
+}
+
+#[test]
+fn expanded_typosquatting_never_flags_exact_or_pep503_popular_names() {
+    for (ecosystem, package) in [
+        ("pypi", "requests"),
+        ("pypi", "python-dateutil"),
+        ("pypi", "python_dateutil"),
+        ("pypi", "python.dateutil"),
+        ("npm", "lodash"),
+        ("crates", "serde"),
+        ("rubygems", "rails"),
+        ("go", "github.com/gin-gonic/gin"),
+        ("packagist", "symfony/console"),
+        ("nuget", "newtonsoft.json"),
+    ] {
+        assert_eq!(
+            mekiki::typosquat::find_typosquat_target(ecosystem, package),
+            None,
+            "{ecosystem}/{package}"
+        );
+    }
+    assert_eq!(
+        mekiki::typosquat::find_typosquat_target("crates", "csv-parser"),
+        None
+    );
+}
+
+#[test]
+fn parse_manifest_extracts_external_packages_from_cargo_lock() {
+    let targets = mekiki::audit::parse_manifest(
+        "Cargo.lock",
+        r#"
+version = 4
+
+[[package]]
+name = "app"
+version = "0.1.0"
+dependencies = ["serde", "tokio"]
+
+[[package]]
+name = "serde"
+version = "1.0.219"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "tokio"
+version = "1.48.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "local-member"
+version = "0.2.0"
+"#,
+    )
+    .unwrap();
+    let names: Vec<(&str, &str)> = targets
+        .iter()
+        .map(|t| (t.ecosystem.as_str(), t.package.as_str()))
+        .collect();
+    assert_eq!(names, vec![("crates", "serde"), ("crates", "tokio")]);
+}
+
+#[test]
+fn parse_manifest_extracts_package_lock_v3_and_v1_packages() {
+    let v3 = mekiki::audit::parse_manifest(
+        "package-lock.json",
+        r#"{
+  "lockfileVersion": 3,
+  "packages": {
+    "": {"name":"app"},
+    "node_modules/react": {"version":"18.3.1"},
+    "node_modules/@scope/pkg": {"version":"1.0.0"},
+    "node_modules/react/node_modules/scheduler": {"version":"0.23.2"}
+  }
+}"#,
+    )
+    .unwrap();
+    let names: Vec<&str> = v3.iter().map(|t| t.package.as_str()).collect();
+    assert_eq!(names, vec!["@scope/pkg", "react", "scheduler"]);
+    assert!(v3.iter().all(|t| t.ecosystem == "npm"));
+
+    let v1 = mekiki::audit::parse_manifest(
+        "package-lock.json",
+        r#"{"lockfileVersion":1,"dependencies":{"lodash":{"version":"4.17.21"},"react":{"version":"18.3.1"}}}"#,
+    )
+    .unwrap();
+    let names: Vec<&str> = v1.iter().map(|t| t.package.as_str()).collect();
+    assert_eq!(names, vec!["lodash", "react"]);
+}
+
+#[test]
+fn parse_manifest_extracts_requirements_txt_and_ignores_non_packages() {
+    let targets = mekiki::audit::parse_manifest(
+        "requirements.txt",
+        r#"
+# comment
+requests[security]==2.31.0  # inline comment
+numpy>=1.26; python_version >= "3.10"
+-r base.txt
+-e git+https://example.com/repo.git#egg=ignored
+--extra-index-url https://pypi.example/simple
+https://example.com/archive.tar.gz
+hg+ssh://example.com/repo
+flask @ https://example.com/flask.whl
+rich~=13.0
+django<5
+"#,
+    )
+    .unwrap();
+    let names: Vec<(&str, &str)> = targets
+        .iter()
+        .map(|t| (t.ecosystem.as_str(), t.package.as_str()))
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            ("pypi", "requests"),
+            ("pypi", "numpy"),
+            ("pypi", "rich"),
+            ("pypi", "django")
+        ]
+    );
+}
+
+#[test]
+fn parse_manifest_with_limit_enforces_caller_supplied_limit() {
+    let content = r#"{"dependencies":{"react":"latest","lodash":"^4","zod":"^3"}}"#;
+    let limited = mekiki::audit::parse_manifest_with_limit("package.json", content, 2).unwrap();
+    assert_eq!(limited.len(), 2);
+    let default_limited = mekiki::audit::parse_manifest("package.json", content).unwrap();
+    assert_eq!(default_limited.len(), 3);
+    assert_eq!(
+        mekiki::audit::parse_manifest_with_limit("package.json", content, 1)
+            .unwrap()
+            .len(),
+        1
     );
 }

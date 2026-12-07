@@ -954,16 +954,59 @@ async fn mcp_audit_accepts_inline_packages_and_rejects_file_paths() {
     assert!(!properties.contains_key("path"));
     assert!(properties.contains_key("packages"));
     assert!(properties.contains_key("manifest_content"));
+    assert!(properties.contains_key("limit"));
+    let manifest_types = properties["manifest_type"]["enum"].as_array().unwrap();
+    for manifest in ["Cargo.lock", "package-lock.json", "requirements.txt"] {
+        assert!(
+            manifest_types.iter().any(|v| v == manifest),
+            "missing manifest type {manifest}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn mcp_audit_accepts_lockfiles_and_applies_limit() {
+    let engine = offline_engine();
+    let resp = handle_request(
+        &engine,
+        json!({
+            "jsonrpc":"2.0","id":43,
+            "method":"tools/call",
+            "params":{"name":"oss_audit","arguments":{
+                "manifest_type":"requirements.txt",
+                "manifest_content":"requests==2.31.0\nrich~=13.0\n",
+                "limit":1
+            }}
+        }),
+    )
+    .await
+    .unwrap();
+    let result = &resp["result"];
+    assert_eq!(result["isError"], false, "{result}");
+    assert_eq!(result["structuredContent"]["total"], 1);
+    assert_eq!(
+        result["structuredContent"]["results"][0]["target"],
+        "requests"
+    );
 }
 
 #[test]
 fn cli_parse_audit() {
-    let cli =
-        Cli::try_parse_from(["mekiki", "audit", "Cargo.toml", "--sarif", "audit.sarif"]).unwrap();
+    let cli = Cli::try_parse_from([
+        "mekiki",
+        "audit",
+        "Cargo.toml",
+        "--sarif",
+        "audit.sarif",
+        "--limit",
+        "25",
+    ])
+    .unwrap();
     match cli.command {
-        Command::Audit { path, sarif } => {
+        Command::Audit { path, sarif, limit } => {
             assert_eq!(path, PathBuf::from("Cargo.toml"));
             assert_eq!(sarif, Some(PathBuf::from("audit.sarif")));
+            assert_eq!(limit, 25);
         }
         _ => panic!("expected audit command"),
     }
@@ -1074,13 +1117,29 @@ fn cli_parse_report() {
 fn cli_parse_setup() {
     let cli = Cli::try_parse_from(["mekiki", "setup"]).unwrap();
     match cli.command {
-        Command::Setup { client } => assert_eq!(client, "all"),
+        Command::Setup { client, hook } => {
+            assert_eq!(client, "all");
+            assert!(!hook);
+        }
         _ => panic!("expected setup command"),
     }
 
     let cli = Cli::try_parse_from(["mekiki", "setup", "--client", "codex"]).unwrap();
     match cli.command {
-        Command::Setup { client } => assert_eq!(client, "codex"),
+        Command::Setup { client, hook } => {
+            assert_eq!(client, "codex");
+            assert!(!hook);
+        }
+        _ => panic!("expected setup command"),
+    }
+
+    let cli =
+        Cli::try_parse_from(["mekiki", "setup", "--client", "claude-code", "--hook"]).unwrap();
+    match cli.command {
+        Command::Setup { client, hook } => {
+            assert_eq!(client, "claude-code");
+            assert!(hook);
+        }
         _ => panic!("expected setup command"),
     }
 }

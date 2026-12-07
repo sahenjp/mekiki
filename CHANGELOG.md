@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Added
+
+- `mekiki hook`: a CLI-only pre-install gate. It parses a shell command line, a Claude Code `PreToolUse` stdin payload, or a command passed with `--command`, extracts package names from install commands across npm, crates, PyPI, RubyGems, Go, Packagist, and NuGet, and blocks the command with exit code 2 before it runs when a package is a typosquat look-alike or missing from its registry. Installs through `npx`, `bunx`, `pnpm dlx`, `yarn dlx`, `npm exec`, `pipx`, `uvx`, and `cargo binstall` are intercepted as well, and custom registry overrides (`custom_registry_override`) and remote URL installs (`unverified_remote_install`) are flagged and blocked. `--strict` blocks on warning-grade signals, `--fail-closed` blocks on internal errors instead of failing open, `--json` prints the `HookDecision` document, and `--format claude-code` prints the `hookSpecificOutput` deny envelope (exit 0) for Claude Code.
+- `mekiki setup --hook`: prints a ready-to-paste `PreToolUse` hook snippet for `~/.claude/settings.json` with `"command": "mekiki hook --format claude-code"`, wiring `mekiki hook` into Claude Code.
+- Expanded the typosquatting detection in `src/typosquat.rs`: curated popular-package dictionaries for all seven ecosystems, name normalization (separator folding, lowercase), and OSA (Optimal String Alignment, restricted Damerau-Levenshtein) distance with adjacent transposition cost 1 under length-scaled thresholds, so single transpositions and one- or two-edit look-alikes of popular packages are caught.
+- `mekiki audit` and `oss_audit` now accept lockfiles and requirement files: `Cargo.lock`, `package-lock.json`, and `requirements.txt` alongside the existing manifests, with `[tool.poetry.dependencies]` support in `pyproject.toml`. Over MCP, `oss_audit` takes either `manifest_type` plus `manifest_content` (up to 256 KiB) or an inline `packages` list of up to 100 `{ecosystem, package}` pairs, and the optional `limit` argument caps the pass (1 to 100 over MCP, 1 to 200 for `mekiki audit --limit`, default 50 on both surfaces).
+
 ## 0.3.0
 
 ### Added

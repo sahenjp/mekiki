@@ -6,7 +6,7 @@
 
 日本語 | [English](README.en.md)
 
-コーディングエージェントが記憶だけからライブラリを選ぶと、更新の止まったリポジトリや実在しないパッケージ (スロップスクワッティング) を勧めてしまうことがあります。mekiki は GitHub、パッケージレジストリ、deps.dev、Hacker News にその場で問い合わせ、検証済みの事実をもとに OSS を選べる単一バイナリです。名前は品物の良し悪しを見分ける「目利き」に由来します。
+mekiki はコーディングエージェント向けのゼロリーク OSS ファイアウォールであり、インストール前のゲートです。外向き DLP とプロンプトインジェクションの隔離で秘密情報を外に出さず、`mekiki hook` はタイポスクワッティングや実在しないパッケージ (スロップスクワッティング) を含むインストールコマンドを、シェルが処理する前に自動でブロックします。ライブラリの発見・比較・監査は GitHub、パッケージレジストリ、deps.dev、Hacker News にその場で問い合わせ、検証済みの事実をもとに行います。名前は品物の良し悪しを見分ける「目利き」に由来します。
 
 MCP サーバー、CLI、Agent Skill (`skills/mekiki`) のどの形でも動きます。
 
@@ -19,7 +19,8 @@ MCP サーバー、CLI、Agent Skill (`skills/mekiki`) のどの形でも動き�
 | `inspect` | `oss_inspect` | クローンせずに、ツリー、マニフェスト、`CHANGELOG.md`、Issue を確認します |
 | `verify` | `oss_verify` | 実在確認、レジストリとの紐づき、タイポスクワッティング / スロップスクワッティング検知、deprecated / yanked、CVE、Scorecard、インストールフックを一度に検証します |
 | `alternatives` | `oss_alternatives` | 古い、重い、アーカイブ済みのライブラリの代わりに、保守されている候補を探します |
-| `audit` | `oss_audit` | マニフェスト (`Cargo.toml` など) の直接依存を一括検証します。`--sarif` で SARIF 2.1.0 のレポートを書き出せます |
+| `audit` | `oss_audit` | マニフェスト (`Cargo.toml` など) とロックファイル (`Cargo.lock`、`package-lock.json`、`requirements.txt`) の依存を一括検証します。`--limit` で検証件数を絞り、`--sarif` で SARIF 2.1.0 のレポートを書き出せます |
+| `hook` | - | CLI 専用のゲート。インストールコマンドを解析してタイポスクワッティングと実在確認を行い、問題があれば exit code 2 でブロックします (`--strict`、`--fail-closed`、`--format claude-code`、`--json`) |
 
 ### 出力イメージ
 
@@ -32,6 +33,46 @@ $ mekiki compare tokio-rs/tokio BurntSushi/rust-csv
 | 1 | tokio-rs/tokio | 92.2 | 33943 | MIT | tokio-1.54.1 | 1298.3M | - | 0 | 6.9 | - |
 | 2 | BurntSushi/rust-csv | 75.5 | 1968 | Unlicense | 1.4.0 | 312.9M | - | 0 | 3.2 | - |
 ```
+
+## インストール前の自動ブロック (mekiki hook)
+
+`mekiki hook` は入力されたコマンド文字列 (または Claude Code が `PreToolUse` で渡す JSON ペイロード) を解析し、npm、crates、PyPI、RubyGems、Go、Packagist、NuGet の 7 エコシステムのインストールコマンドからパッケージ名を取り出して、その場でタイポスクワッティング検査と実在確認を行います。`npx`、`bunx`、`pnpm dlx`、`yarn dlx`、`npm exec`、`pipx`、`uvx`、`cargo binstall` 経由のインストールも解析対象で、カスタムレジストリの上書き (`custom_registry_override`) とリモート URL からのインストール (`unverified_remote_install`) も検出します。問題を検出したら exit code 2 でブロックします。コマンド自体は実行しません。
+
+```console
+$ echo 'npm install lodahs' | mekiki hook
+Blocked package installation:
+- npm/lodahs: typosquatting_suspected
+```
+
+ブロック時の終了コードは 2 で、コマンドは実行されません。
+
+Claude Code では `PreToolUse` フックとして登録します。`mekiki setup --hook` が `~/.claude/settings.json` に貼り付けるスニペットを表示します。
+
+```sh
+mekiki setup --hook
+```
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "mekiki hook --format claude-code"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+必要に応じて `--strict` (WARN 相当の兆候でもブロック) や `--fail-closed` (内部エラー時もブロック) を `command` に追加できます。
+
+登録すると、エージェントがシェルコマンドを実行するたびに Claude Code が `mekiki hook` を呼び、ブロック時は `permissionDecision: "deny"` と理由がエージェントに返ります。既定では内部エラーのときも許可します (fail-open)。`--fail-closed` はエラー時もブロックに切り替え、`--strict` は WARN 相当の兆候でもブロックします。`--json` で機械可読な判定を取れ、`--command '<command>'` で stdin の代わりにコマンドを直接渡せます。
 
 ## インストール
 
@@ -69,11 +110,14 @@ mekiki compare tokio-rs/tokio BurntSushi/rust-csv
 mekiki inspect tokio-rs/tokio
 mekiki verify serde --ecosystem crates
 mekiki audit Cargo.toml --sarif audit.sarif
+mekiki audit Cargo.lock --limit 30
 mekiki alternatives BurntSushi/rust-csv --language Rust
 mekiki report tokio-rs/tokio BurntSushi/rust-csv --out report.html
+mekiki setup --hook
+echo 'npm install lodahs' | mekiki hook --strict
 ```
 
-どのコマンドも `--json` を付けると JSON で結果を返します。`mekiki doctor` で環境と接続先を診断できます。
+どのコマンドも `--json` を付けると JSON で結果を返します。`mekiki hook` の JSON 契約は [docs/SCHEMA.md](docs/SCHEMA.md) にあります。`mekiki doctor` で環境と接続先を診断できます。
 
 ## MCP サーバーと Agent Skill
 

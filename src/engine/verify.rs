@@ -268,9 +268,9 @@ impl Engine {
         source: String,
         targets: Vec<AuditTarget>,
     ) -> Result<AuditReport, EngineError> {
-        if targets.len() > 50 {
+        if targets.len() > 200 {
             return Err(EngineError::Invalid(format!(
-                "audit supports at most 50 packages (got {})",
+                "audit supports at most 200 packages (got {})",
                 targets.len()
             )));
         }

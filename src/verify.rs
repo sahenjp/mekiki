@@ -79,182 +79,6 @@ fn license_value_known(spdx: &str) -> bool {
         && !spdx.eq_ignore_ascii_case("NONE")
 }
 
-fn levenshtein(a: &str, b: &str) -> usize {
-    let b_chars: Vec<char> = b.chars().collect();
-    let mut prev: Vec<usize> = (0..=b_chars.len()).collect();
-    let mut cur = vec![0; b_chars.len() + 1];
-    for (i, ca) in a.chars().enumerate() {
-        cur[0] = i + 1;
-        for (j, cb) in b_chars.iter().enumerate() {
-            cur[j + 1] = (prev[j] + usize::from(ca != *cb))
-                .min(prev[j + 1] + 1)
-                .min(cur[j] + 1);
-        }
-        std::mem::swap(&mut prev, &mut cur);
-    }
-    prev[b_chars.len()]
-}
-
-fn popular_packages(ecosystem: &str) -> &'static [&'static str] {
-    match ecosystem {
-        "crates" => &[
-            "serde",
-            "serde_json",
-            "tokio",
-            "reqwest",
-            "rand",
-            "clap",
-            "anyhow",
-            "thiserror",
-            "regex",
-            "log",
-            "tracing",
-            "syn",
-            "quote",
-            "libc",
-            "hyper",
-            "axum",
-            "sqlx",
-            "rayon",
-            "chrono",
-            "actix-web",
-        ],
-        "npm" => &[
-            "react",
-            "react-dom",
-            "lodash",
-            "express",
-            "axios",
-            "typescript",
-            "next",
-            "vue",
-            "webpack",
-            "vite",
-            "eslint",
-            "prettier",
-            "chalk",
-            "commander",
-            "debug",
-            "moment",
-            "dayjs",
-            "zod",
-            "nestjs",
-            "tailwindcss",
-        ],
-        "pypi" => &[
-            "requests",
-            "numpy",
-            "pandas",
-            "django",
-            "flask",
-            "fastapi",
-            "sqlalchemy",
-            "pydantic",
-            "pytest",
-            "boto3",
-            "click",
-            "rich",
-            "httpx",
-            "celery",
-            "pillow",
-            "scipy",
-            "matplotlib",
-            "tensorflow",
-            "torch",
-            "transformers",
-        ],
-        "rubygems" => &[
-            "rails",
-            "rake",
-            "bundler",
-            "rspec",
-            "sidekiq",
-            "puma",
-            "nokogiri",
-            "devise",
-            "faraday",
-            "sinatra",
-            "capybara",
-            "activerecord",
-            "activesupport",
-            "json",
-            "minitest",
-            "rubocop",
-            "pg",
-            "redis",
-            "httparty",
-            "factory_bot",
-        ],
-        "go" => &[
-            "github.com/gin-gonic/gin",
-            "github.com/gorilla/mux",
-            "github.com/spf13/cobra",
-            "github.com/spf13/viper",
-            "github.com/stretchr/testify",
-            "github.com/sirupsen/logrus",
-            "google.golang.org/grpc",
-            "github.com/go-sql-driver/mysql",
-            "github.com/lib/pq",
-            "github.com/redis/go-redis/v9",
-            "github.com/prometheus/client_golang",
-            "github.com/golang/protobuf",
-            "github.com/pkg/errors",
-            "github.com/jinzhu/gorm",
-            "github.com/labstack/echo",
-            "github.com/urfave/cli",
-            "go.uber.org/zap",
-            "golang.org/x/net",
-            "golang.org/x/crypto",
-            "github.com/google/uuid",
-        ],
-        "packagist" => &[
-            "symfony/console",
-            "laravel/framework",
-            "guzzlehttp/guzzle",
-            "monolog/monolog",
-            "phpunit/phpunit",
-            "doctrine/orm",
-            "twig/twig",
-            "psr/log",
-            "composer/semver",
-            "ramsey/uuid",
-            "league/flysystem",
-            "symfony/http-foundation",
-            "symfony/event-dispatcher",
-            "nesbot/carbon",
-            "intervention/image",
-            "spatie/laravel-permission",
-            "phpmailer/phpmailer",
-            "vlucas/phpdotenv",
-            "mockery/mockery",
-            "swiftmailer/swiftmailer",
-        ],
-        "nuget" => &[
-            "newtonsoft.json",
-            "serilog",
-            "nunit",
-            "xunit",
-            "moq",
-            "automapper",
-            "fluentvalidation",
-            "dapper",
-            "polly",
-            "nlog",
-            "swashbuckle.aspnetcore",
-            "microsoft.extensions.logging",
-            "microsoft.entityframeworkcore",
-            "system.text.json",
-            "mediatr",
-            "hangfire",
-            "quartz",
-            "restsharp",
-            "humanizer",
-            "csvhelper",
-        ],
-        _ => &[],
-    }
-}
-
 fn typosquatting_candidate<'a>(input: &'a VerificationInput<'a>) -> &'a str {
     if let Some(package) = input
         .registry
@@ -272,25 +96,16 @@ fn typosquatting_candidate<'a>(input: &'a VerificationInput<'a>) -> &'a str {
 }
 
 fn typosquatting_check(input: &VerificationInput<'_>) -> (VerifyCheck, bool) {
-    let package = typosquatting_candidate(input).trim().to_ascii_lowercase();
-    let popular = popular_packages(input.ecosystem);
-    if package.chars().count() >= 4 && !popular.is_empty() {
-        let threshold = if package.chars().count() >= 7 { 2 } else { 1 };
-        if let Some(close) = popular
-            .iter()
-            .copied()
-            .filter(|name| *name != package)
-            .find(|name| levenshtein(&package, name) <= threshold)
-        {
-            return (
-                check(
-                    "typosquatting",
-                    VerifyStatus::Warn,
-                    format!("package name closely resembles popular package `{close}`"),
-                ),
-                true,
-            );
-        }
+    let package = typosquatting_candidate(input).trim();
+    if let Some(close) = crate::typosquat::find_typosquat_target(input.ecosystem, package) {
+        return (
+            check(
+                "typosquatting",
+                VerifyStatus::Warn,
+                format!("package name closely resembles popular package `{close}`"),
+            ),
+            true,
+        );
     }
     (
         check(
