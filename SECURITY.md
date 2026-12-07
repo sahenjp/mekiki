@@ -6,10 +6,10 @@
 
 | Version | Supported |
 | ------- | --------- |
-| 0.3.x   | Yes       |
-| < 0.3.0 | No        |
+| 0.4.x   | Yes       |
+| < 0.4.0 | No        |
 
-Security fixes are released for the latest `0.3.x` release only. Older versions receive no backports.
+Security fixes are released for the latest `0.4.x` release only. Older versions receive no backports.
 
 ## Five layers
 

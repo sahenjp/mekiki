@@ -11,7 +11,7 @@
       "name": "mekiki",
       "source": "./",
       "description": "Read-only OSS discovery, comparison, inspection, and anti-slopsquatting verification for packages and repositories.",
-      "version": "0.3.0",
+      "version": "0.4.0",
       "license": "MIT",
       "repository": "https://github.com/sahenjp/mekiki",
       "homepage": "https://github.com/sahenjp/mekiki"

@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## 0.4.0
+
+### Security
+
+- Updated `serde_json` to 1.0.157, which addresses the advisories RUSTSEC-2026-0649 and RUSTSEC-2026-0650.
+
 ### Added
 
 - `mekiki hook`: a CLI-only pre-install gate. It parses a shell command line, a Claude Code `PreToolUse` stdin payload, or a command passed with `--command`, extracts package names from install commands across npm, crates, PyPI, RubyGems, Go, Packagist, and NuGet, and blocks the command with exit code 2 before it runs when a package is a typosquat look-alike or missing from its registry. Installs through `npx`, `bunx`, `pnpm dlx`, `yarn dlx`, `npm exec`, `pipx`, `uvx`, and `cargo binstall` are intercepted as well, and custom registry overrides (`custom_registry_override`) and remote URL installs (`unverified_remote_install`) are flagged and blocked. `--strict` blocks on warning-grade signals, `--fail-closed` blocks on internal errors instead of failing open, `--json` prints the `HookDecision` document, and `--format claude-code` prints the `hookSpecificOutput` deny envelope (exit 0) for Claude Code.
