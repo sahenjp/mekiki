@@ -33,11 +33,6 @@
       mekiki
     </tspan>
   </text>
-  <text x="824" y="21.5" font-size="12" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" text-anchor="end">
-    <tspan fill="#5e6e65">
-      compare / audit
-    </tspan>
-  </text>
   <text x="28" y="72" font-size="14" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
     <tspan fill="#8ed437" font-weight="700">
       $ 
