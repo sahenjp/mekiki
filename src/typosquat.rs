@@ -1,5 +1,7 @@
 //! Curated popular-package dictionaries and typosquatting similarity checks.
 
+use std::sync::OnceLock;
+
 const NPM_POPULAR: &[&str] = &[
     "react",
     "react-dom",
@@ -907,22 +909,79 @@ const NUGET_POPULAR: &[&str] = &[
     "serilog.sinks.seq",
 ];
 
-fn popular_packages(ecosystem: &str) -> &'static [&'static str] {
+#[derive(Debug)]
+struct PopularEntry {
+    raw: &'static str,
+    canonical: String,
+    skeleton: Vec<char>,
+    separatorless: String,
+    char_len: usize,
+}
+
+impl PopularEntry {
+    fn new(ecosystem: &str, raw: &'static str) -> Self {
+        let canonical = canonical_name(ecosystem, raw);
+        let skeleton: Vec<char> = canonical.chars().collect();
+        let separatorless = separatorless(&canonical);
+        let char_len = skeleton.len();
+        Self {
+            raw,
+            canonical,
+            skeleton,
+            separatorless,
+            char_len,
+        }
+    }
+}
+
+static NPM_TABLE: OnceLock<Vec<PopularEntry>> = OnceLock::new();
+static PYPI_TABLE: OnceLock<Vec<PopularEntry>> = OnceLock::new();
+static CRATES_TABLE: OnceLock<Vec<PopularEntry>> = OnceLock::new();
+static RUBYGEMS_TABLE: OnceLock<Vec<PopularEntry>> = OnceLock::new();
+static GO_TABLE: OnceLock<Vec<PopularEntry>> = OnceLock::new();
+static PACKAGIST_TABLE: OnceLock<Vec<PopularEntry>> = OnceLock::new();
+static NUGET_TABLE: OnceLock<Vec<PopularEntry>> = OnceLock::new();
+
+fn table_for(
+    lock: &'static OnceLock<Vec<PopularEntry>>,
+    ecosystem: &str,
+    popular: &'static [&'static str],
+) -> &'static [PopularEntry] {
+    lock.get_or_init(|| {
+        popular
+            .iter()
+            .copied()
+            .map(|name| PopularEntry::new(ecosystem, name))
+            .collect()
+    })
+}
+
+fn popular_table(ecosystem: &str) -> Option<&'static [PopularEntry]> {
     match ecosystem.to_ascii_lowercase().as_str() {
-        "npm" | "node" | "javascript" | "js" => NPM_POPULAR,
-        "pypi" | "python" | "pip" => PYPI_POPULAR,
-        "crates" | "cargo" | "rust" => CRATES_POPULAR,
-        "rubygems" | "ruby" | "gem" => RUBYGEMS_POPULAR,
-        "go" | "golang" => GO_POPULAR,
-        "packagist" | "php" | "composer" => PACKAGIST_POPULAR,
-        "nuget" | "dotnet" | "csharp" => NUGET_POPULAR,
-        _ => &[],
+        "npm" | "node" | "javascript" | "js" => Some(table_for(&NPM_TABLE, "npm", NPM_POPULAR)),
+        "pypi" | "python" | "pip" => Some(table_for(&PYPI_TABLE, "pypi", PYPI_POPULAR)),
+        "crates" | "cargo" | "rust" => Some(table_for(&CRATES_TABLE, "crates", CRATES_POPULAR)),
+        "rubygems" | "ruby" | "gem" => {
+            Some(table_for(&RUBYGEMS_TABLE, "rubygems", RUBYGEMS_POPULAR))
+        }
+        "go" | "golang" => Some(table_for(&GO_TABLE, "go", GO_POPULAR)),
+        "packagist" | "php" | "composer" => {
+            Some(table_for(&PACKAGIST_TABLE, "packagist", PACKAGIST_POPULAR))
+        }
+        "nuget" | "dotnet" | "csharp" => Some(table_for(&NUGET_TABLE, "nuget", NUGET_POPULAR)),
+        _ => None,
     }
 }
 
 /// Optimal String Alignment (Damerau-Levenshtein) distance: like
 /// Levenshtein, but an adjacent character transposition costs 1.
-fn osa_distance(a: &[char], b: &[char]) -> usize {
+fn osa_distance(
+    a: &[char],
+    b: &[char],
+    prev2: &mut Vec<usize>,
+    prev: &mut Vec<usize>,
+    cur: &mut Vec<usize>,
+) -> usize {
     if a.is_empty() {
         return b.len();
     }
@@ -930,9 +989,11 @@ fn osa_distance(a: &[char], b: &[char]) -> usize {
         return a.len();
     }
     let width = b.len() + 1;
-    let mut prev2: Vec<usize> = vec![0; width];
-    let mut prev: Vec<usize> = (0..=b.len()).collect();
-    let mut cur: Vec<usize> = vec![0; width];
+    for j in 0..width {
+        prev2[j] = 0;
+        prev[j] = j;
+        cur[j] = 0;
+    }
     for i in 1..=a.len() {
         cur[0] = i;
         for j in 1..=b.len() {
@@ -949,8 +1010,8 @@ fn osa_distance(a: &[char], b: &[char]) -> usize {
                 cur[j] = prev2[j - 2] + 1;
             }
         }
-        prev2.clone_from(&prev);
-        std::mem::swap(&mut prev, &mut cur);
+        std::mem::swap(prev2, prev);
+        std::mem::swap(prev, cur);
     }
     prev[b.len()]
 }
@@ -1043,11 +1104,9 @@ const COMBOSQUAT_SUFFIXES: &[&str] = &[
 ];
 const COMBOSQUAT_PREFIXES: &[&str] = &["py", "node", "rust", "python", "go"];
 
-fn combosquat_target(
-    candidate: &str,
-    canonical_popular: &[(&'static str, String)],
-) -> Option<&'static str> {
-    for (name, canonical) in canonical_popular {
+fn combosquat_target(candidate: &str, canonical_popular: &[PopularEntry]) -> Option<&'static str> {
+    for entry in canonical_popular {
+        let canonical = entry.canonical.as_str();
         for separator in ['-', '_'] {
             for prefix in COMBOSQUAT_PREFIXES {
                 let prefix_len = prefix.len() + 1;
@@ -1056,7 +1115,7 @@ fn combosquat_target(
                     && candidate.as_bytes().get(prefix.len()) == Some(&(separator as u8))
                     && candidate.ends_with(canonical)
                 {
-                    return Some(name);
+                    return Some(entry.raw);
                 }
             }
             for suffix in COMBOSQUAT_SUFFIXES {
@@ -1066,7 +1125,7 @@ fn combosquat_target(
                     && candidate.as_bytes().get(canonical.len()) == Some(&(separator as u8))
                     && candidate.ends_with(suffix)
                 {
-                    return Some(name);
+                    return Some(entry.raw);
                 }
             }
         }
@@ -1096,10 +1155,7 @@ pub struct TyposquatMatch {
 /// `-` and `_` identify distinct packages, because that is a real typosquatting
 /// vector there.
 pub fn find_typosquat_match(ecosystem: &str, package: &str) -> Option<TyposquatMatch> {
-    let popular = popular_packages(ecosystem);
-    if popular.is_empty() {
-        return None;
-    }
+    let canonical_popular = popular_table(ecosystem)?;
     let raw_candidate = canonical_name_unfolded(ecosystem, package);
     if raw_candidate.chars().count() < 4 || raw_candidate.is_empty() {
         return None;
@@ -1107,36 +1163,31 @@ pub fn find_typosquat_match(ecosystem: &str, package: &str) -> Option<TyposquatM
     let candidate = fold_confusables(&raw_candidate);
     let homoglyph_folded = candidate != raw_candidate;
 
-    let canonical_popular: Vec<(&'static str, String)> = popular
-        .iter()
-        .copied()
-        .map(|name| (name, canonical_name(ecosystem, name)))
-        .collect();
     if canonical_popular
         .iter()
-        .any(|(_, canonical)| *canonical == raw_candidate)
+        .any(|entry| entry.canonical == raw_candidate)
     {
         return None;
     }
 
     if homoglyph_folded
-        && let Some((name, _)) = canonical_popular
+        && let Some(entry) = canonical_popular
             .iter()
-            .find(|(_, canonical)| *canonical == candidate)
+            .find(|entry| entry.canonical == candidate)
     {
         return Some(TyposquatMatch {
-            target: name,
+            target: entry.raw,
             kind: TyposquatMatchKind::Homoglyph,
         });
     }
 
     let candidate_separatorless = separatorless(&candidate);
-    if let Some((name, _)) = canonical_popular
+    if let Some(entry) = canonical_popular
         .iter()
-        .find(|(_, canonical)| separatorless(canonical) == candidate_separatorless)
+        .find(|entry| entry.separatorless == candidate_separatorless)
     {
         return Some(TyposquatMatch {
-            target: name,
+            target: entry.raw,
             kind: if homoglyph_folded {
                 TyposquatMatchKind::Homoglyph
             } else {
@@ -1145,7 +1196,7 @@ pub fn find_typosquat_match(ecosystem: &str, package: &str) -> Option<TyposquatM
         });
     }
 
-    if let Some(name) = combosquat_target(&candidate, &canonical_popular) {
+    if let Some(name) = combosquat_target(&candidate, canonical_popular) {
         return Some(TyposquatMatch {
             target: name,
             kind: TyposquatMatchKind::Combosquat,
@@ -1153,21 +1204,29 @@ pub fn find_typosquat_match(ecosystem: &str, package: &str) -> Option<TyposquatM
     }
 
     if let Some(reversed) = reversed_hyphen_parts(&candidate)
-        && let Some((name, _)) = canonical_popular
+        && let Some(entry) = canonical_popular
             .iter()
-            .find(|(_, canonical)| **canonical == reversed)
+            .find(|entry| entry.canonical == reversed)
     {
         return Some(TyposquatMatch {
-            target: name,
+            target: entry.raw,
             kind: TyposquatMatchKind::Reversed,
         });
     }
 
     let candidate_len = candidate.chars().count();
     let candidate_chars: Vec<char> = candidate.chars().collect();
+    let max_popular_len = canonical_popular
+        .iter()
+        .map(|entry| entry.char_len)
+        .max()
+        .unwrap_or(0);
+    let mut prev2 = vec![0; max_popular_len + 1];
+    let mut prev = vec![0; max_popular_len + 1];
+    let mut cur = vec![0; max_popular_len + 1];
     let mut best: Option<(&'static str, usize)> = None;
-    for (name, canonical) in &canonical_popular {
-        let popular_len = canonical.chars().count();
+    for entry in canonical_popular {
+        let popular_len = entry.char_len;
         let threshold = if candidate_len >= 7 && popular_len >= 7 {
             2
         } else {
@@ -1178,12 +1237,17 @@ pub fn find_typosquat_match(ecosystem: &str, package: &str) -> Option<TyposquatM
         if popular_len.abs_diff(candidate_len) > threshold {
             continue;
         }
-        let popular_chars: Vec<char> = canonical.chars().collect();
-        let distance = osa_distance(&candidate_chars, &popular_chars);
+        let distance = osa_distance(
+            &candidate_chars,
+            &entry.skeleton,
+            &mut prev2,
+            &mut prev,
+            &mut cur,
+        );
         if distance <= threshold {
             match best {
                 Some((_, best_distance)) if best_distance <= distance => {}
-                _ => best = Some((*name, distance)),
+                _ => best = Some((entry.raw, distance)),
             }
         }
     }

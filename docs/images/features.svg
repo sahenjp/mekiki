@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 780 150" role="img" aria-label="mekiki の主な機能: 実行前に止める、実データで選ぶ、秘密は出さない">
+  <g font-family="system-ui, -apple-system, sans-serif">
+    <rect x="15" y="15" width="240" height="120" rx="12" fill="#161b22" stroke="#30363d" stroke-width="1.5"/>
+    <rect x="35" y="33" width="36" height="4" rx="2" fill="#f0883e"/>
+    <text x="35" y="72" font-size="17" font-weight="700" fill="#f0883e">実行前に止める</text>
+    <text x="35" y="96" font-size="13" fill="#c9d1d9"><tspan x="35" dy="0">npm / pip / cargo 実行前に</tspan><tspan x="35" dy="19">偽物を自動ブロック</tspan></text>
+    <rect x="270" y="15" width="240" height="120" rx="12" fill="#161b22" stroke="#30363d" stroke-width="1.5"/>
+    <rect x="290" y="33" width="36" height="4" rx="2" fill="#58a6ff"/>
+    <text x="290" y="72" font-size="17" font-weight="700" fill="#58a6ff">実データで選ぶ</text>
+    <text x="290" y="96" font-size="13" fill="#c9d1d9"><tspan x="290" dy="0">GitHub と 7 レジストリから</tspan><tspan x="290" dy="19">比較・一括監査</tspan></text>
+    <rect x="525" y="15" width="240" height="120" rx="12" fill="#161b22" stroke="#30363d" stroke-width="1.5"/>
+    <rect x="545" y="33" width="36" height="4" rx="2" fill="#3fb950"/>
+    <text x="545" y="72" font-size="17" font-weight="700" fill="#3fb950">秘密は出さない</text>
+    <text x="545" y="96" font-size="13" fill="#c9d1d9"><tspan x="545" dy="0">API キーやローカルパスを</tspan><tspan x="545" dy="19">外へ送らない</tspan></text>
+  </g>
+</svg>

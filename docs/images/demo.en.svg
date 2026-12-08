@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 270" role="img" aria-label="mekiki blocking an AI agent's typosquat (lodahs) install attempt">
+  <rect x="10" y="10" width="700" height="250" rx="12" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+  <circle cx="34" cy="34" r="6.5" fill="#ff5f56"/>
+  <circle cx="58" cy="34" r="6.5" fill="#ffbd2e"/>
+  <circle cx="82" cy="34" r="6.5" fill="#27c93f"/>
+  <text x="360" y="39" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="13" fill="#8b949e">Claude Code / Terminal</text>
+  <line x1="10" y1="56" x2="710" y2="56" stroke="#30363d" stroke-width="1.5"/>
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
+    <text x="30" y="82" font-size="13" fill="#8b949e"># The AI agent tries to install a fake package</text>
+    <text x="30" y="110" font-size="15" fill="#e6edf3"><tspan fill="#3fb950" font-weight="700">$</tspan> npm install lodahs</text>
+    <rect x="30" y="124" width="152" height="26" rx="13" fill="#f85149"/>
+    <text x="106" y="141" text-anchor="middle" font-size="13" font-weight="700" fill="#ffffff">BLOCKED (exit 2)</text>
+    <text x="30" y="176" font-size="15" font-weight="700" fill="#ff7b72">mekiki hook intercepted installation</text>
+    <text x="30" y="202" font-size="15" fill="#e6edf3">- npm/lodahs: typosquatting_suspected <tspan fill="#ffa657">(looks like lodash)</tspan></text>
+    <text x="30" y="230" font-size="15" fill="#e6edf3">Safe install allowed: $ npm install lodash  -&gt;</text>
+    <rect x="466" y="212" width="64" height="24" rx="12" fill="#238636"/>
+    <text x="498" y="229" text-anchor="middle" font-size="13" font-weight="700" fill="#ffffff">PASS</text>
+  </g>
+</svg>

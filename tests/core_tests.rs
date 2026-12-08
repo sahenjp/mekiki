@@ -13,7 +13,7 @@ use mekiki::{
 };
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
     let shifted = days_since_epoch + 719_468;
@@ -1373,6 +1373,32 @@ fn cache_get_stale_and_touch_preserve_expired_etag_entries() {
 }
 
 #[test]
+fn cache_creates_expires_at_index_and_prunes_expired_rows() {
+    use rusqlite::OptionalExtension;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cache.db");
+    let cache = Cache::open(&path).unwrap();
+    cache
+        .put("expired-key", "test", "payload", None, -10)
+        .unwrap();
+
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let index_name: Option<String> = conn
+        .query_row(
+            "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_entries_expires_at'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .unwrap();
+    assert_eq!(index_name.as_deref(), Some("idx_entries_expires_at"));
+
+    assert_eq!(cache.prune_expired(0).unwrap(), 1);
+    assert_eq!(cache.stats().unwrap().entries, 0);
+}
+
+#[test]
 fn parse_manifest_extracts_cargo_dependencies() {
     let targets = mekiki::audit::parse_manifest(
         "Cargo.toml",
@@ -1607,6 +1633,30 @@ fn expanded_typosquatting_never_flags_exact_or_pep503_popular_names() {
     assert_eq!(
         mekiki::typosquat::find_typosquat_target("crates", "csv-parser"),
         None
+    );
+}
+
+#[test]
+fn typosquatting_repeated_calls_remain_exact_and_fast() {
+    let started = Instant::now();
+    for _ in 0..256 {
+        assert_eq!(
+            mekiki::typosquat::find_typosquat_target("npm", "lodahs"),
+            Some("lodash")
+        );
+        assert_eq!(
+            mekiki::typosquat::find_typosquat_target("pypi", "python_dateutil"),
+            None
+        );
+        assert_eq!(
+            mekiki::typosquat::find_typosquat_target("crates", "tokioo"),
+            Some("tokio")
+        );
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "768 repeated typosquat lookups took {:?}",
+        started.elapsed()
     );
 }
 

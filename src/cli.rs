@@ -780,30 +780,31 @@ async fn verify_hook_packages(
     targets: Vec<HookPackage>,
 ) -> Result<Vec<VerifyReport>, EngineError> {
     let mut slots: Vec<Option<VerifyReport>> = (0..targets.len()).map(|_| None).collect();
-    for (chunk_idx, chunk) in targets.chunks(4).enumerate() {
-        let base = chunk_idx * 4;
-        let mut set = tokio::task::JoinSet::new();
-        for (offset, target) in chunk.iter().enumerate() {
-            let idx = base + offset;
-            let target = target.clone();
-            let engine = Engine::with_cache(engine.cfg.clone(), Arc::clone(&engine.cache));
-            set.spawn(async move {
-                let result = engine
-                    .verify(VerifyParams {
-                        target: target.package,
-                        ecosystem: Some(target.ecosystem),
-                        repo: None,
-                        version: None,
-                    })
-                    .await;
-                (idx, result)
-            });
-        }
-        while let Some(joined) = set.join_next().await {
-            let (idx, result) = joined
-                .map_err(|e| EngineError::Invalid(format!("hook verification task failed: {e}")))?;
-            slots[idx] = Some(result?);
-        }
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(8));
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, target) in targets.into_iter().enumerate() {
+        let engine = Engine::with_cache(engine.cfg.clone(), Arc::clone(&engine.cache));
+        let semaphore = Arc::clone(&semaphore);
+        set.spawn(async move {
+            let _permit = semaphore
+                .acquire_owned()
+                .await
+                .expect("hook semaphore closed");
+            let result = engine
+                .verify(VerifyParams {
+                    target: target.package,
+                    ecosystem: Some(target.ecosystem),
+                    repo: None,
+                    version: None,
+                })
+                .await;
+            (idx, result)
+        });
+    }
+    while let Some(joined) = set.join_next().await {
+        let (idx, result) = joined
+            .map_err(|e| EngineError::Invalid(format!("hook verification task failed: {e}")))?;
+        slots[idx] = Some(result?);
     }
     Ok(slots.into_iter().flatten().collect())
 }

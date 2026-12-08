@@ -44,7 +44,13 @@ impl Cache {
     fn init(c: Connection) -> Result<Self, CacheError> {
         c.pragma_update(None, "journal_mode", "WAL")?;
         c.busy_timeout(std::time::Duration::from_millis(5000))?;
-        c.execute_batch("CREATE TABLE IF NOT EXISTS entries (key TEXT PRIMARY KEY, namespace TEXT NOT NULL, payload TEXT NOT NULL, etag TEXT, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);")?;
+        c.execute_batch(
+            "PRAGMA synchronous = NORMAL;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -8000;
+             CREATE TABLE IF NOT EXISTS entries (key TEXT PRIMARY KEY, namespace TEXT NOT NULL, payload TEXT NOT NULL, etag TEXT, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
+             CREATE INDEX IF NOT EXISTS idx_entries_expires_at ON entries(expires_at);",
+        )?;
         let cache = Self {
             conn: Arc::new(Mutex::new(c)),
             put_count: AtomicU64::new(0),

@@ -214,6 +214,30 @@ async fn engine_verify_offline_accepts_rubygems_and_go() {
 }
 
 #[tokio::test]
+async fn engine_audit_preserves_input_order_across_sliding_window() {
+    let engine = offline_engine();
+    let targets: Vec<mekiki::audit::AuditTarget> = (0..24)
+        .map(|idx| mekiki::audit::AuditTarget {
+            ecosystem: "crates".into(),
+            package: format!("orderedpkg{idx:02}"),
+            version: None,
+        })
+        .collect();
+    let expected: Vec<String> = targets
+        .iter()
+        .map(|target| target.package.clone())
+        .collect();
+
+    let report = engine.audit("test-packages".into(), targets).await.unwrap();
+    let actual: Vec<String> = report
+        .results
+        .iter()
+        .map(|result| result.target.clone())
+        .collect();
+    assert_eq!(actual, expected);
+}
+
+#[tokio::test]
 async fn engine_verify_package_auto_resolves_registry_github_repo_from_cache() {
     let cache = Arc::new(Cache::open_in_memory().unwrap());
     let registry = RegistryInfo {

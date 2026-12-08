@@ -317,31 +317,32 @@ impl Engine {
         }
 
         let mut slots: Vec<Option<VerifyReport>> = (0..validated.len()).map(|_| None).collect();
-        for (chunk_idx, chunk) in validated.chunks(4).enumerate() {
-            let base = chunk_idx * 4;
-            let mut set = tokio::task::JoinSet::new();
-            for (offset, target) in chunk.iter().enumerate() {
-                let idx = base + offset;
-                let target = target.clone();
-                let engine = Engine::with_cache(self.cfg.clone(), Arc::clone(&self.cache));
-                set.spawn(async move {
-                    let result = engine
-                        .verify(VerifyParams {
-                            target: target.package,
-                            ecosystem: Some(target.ecosystem),
-                            repo: None,
-                            version: target.version,
-                        })
-                        .await;
-                    (idx, result)
-                });
-            }
-            while let Some(joined) = set.join_next().await {
-                let (idx, result) = joined.map_err(|e| {
-                    EngineError::Invalid(format!("audit verification task failed: {e}"))
-                })?;
-                slots[idx] = Some(result?);
-            }
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(8));
+        let mut set = tokio::task::JoinSet::new();
+        for (idx, target) in validated.into_iter().enumerate() {
+            let engine = Engine::with_cache(self.cfg.clone(), Arc::clone(&self.cache));
+            let semaphore = Arc::clone(&semaphore);
+            set.spawn(async move {
+                let _permit = semaphore
+                    .acquire_owned()
+                    .await
+                    .expect("audit semaphore closed");
+                let result = engine
+                    .verify(VerifyParams {
+                        target: target.package,
+                        ecosystem: Some(target.ecosystem),
+                        repo: None,
+                        version: target.version,
+                    })
+                    .await;
+                (idx, result)
+            });
+        }
+        while let Some(joined) = set.join_next().await {
+            let (idx, result) = joined.map_err(|e| {
+                EngineError::Invalid(format!("audit verification task failed: {e}"))
+            })?;
+            slots[idx] = Some(result?);
         }
         let results: Vec<VerifyReport> = slots.into_iter().flatten().collect();
         let passed = results

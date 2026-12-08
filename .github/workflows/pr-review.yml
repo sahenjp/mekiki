@@ -1,0 +1,215 @@
+name: PR Review Checklist
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: pr-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review-checklist:
+    name: Post review checklist
+    runs-on: ubuntu-latest
+    # Pwn-request safety: this job deliberately performs NO checkout and runs
+    # NO PR code. It only reads the pull request via the GitHub API, so it is
+    # safe to run on pull_request_target (which grants a write token) and works
+    # for fork PRs.
+    steps:
+      - name: Post or update sticky checklist
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const marker = '<!-- mekiki-pr-review -->';
+            const pr = context.payload.pull_request;
+
+            const files = await github.paginate(github.rest.pulls.listFiles, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: pr.number,
+              per_page: 100,
+            });
+
+            const paths = files.map((f) => f.filename);
+            const churn = files.reduce(
+              (sum, f) => sum + (f.additions || 0) + (f.deletions || 0),
+              0,
+            );
+
+            function diffTier(lines) {
+              if (lines <= 10) return 'XS';
+              if (lines <= 100) return 'S';
+              if (lines <= 500) return 'M';
+              if (lines <= 2000) return 'L';
+              return 'XL';
+            }
+
+            const tier = diffTier(churn);
+
+            const surfaces = [
+              {
+                heading: '`src/security/` (DLP, sanitization, SafeHttpClient)',
+                items: [
+                  'All network access still goes through `SafeHttpClient`: host allowlist intact, redirects disabled, response and timeout caps enforced. No raw HTTP client was introduced.',
+                  'Every new user-supplied input is validated through the DLP helpers before any network activity.',
+                  'All untrusted upstream text passes through `clean` before entering a result struct, report, or cache entry.',
+                ],
+                matches: (p) => p.startsWith('src/security/'),
+              },
+              {
+                heading: '`src/hook.rs` (pre-install gate)',
+                items: [
+                  'Command parsing and package extraction still reject malformed or adversarial input instead of guessing.',
+                  'The allow/deny decision cannot be bypassed by edge-case inputs (empty, repeated flags, Unicode homoglyphs).',
+                ],
+                matches: (p) => p === 'src/hook.rs',
+              },
+              {
+                heading: '`src/mcp/` (MCP server surface)',
+                items: [
+                  'The MCP surface stays read-only and sandboxed; `oss_audit` still never takes filesystem paths.',
+                  'Per-call `privacy` arguments may only tighten, never relax, the configured profile.',
+                  'The localhost HTTP daemon retains its binding, auth, and size limits.',
+                ],
+                matches: (p) => p.startsWith('src/mcp/'),
+              },
+              {
+                heading: '`src/update.rs` (self-update)',
+                items: [
+                  'Releases are still applied only after SHA-256 checksum verification.',
+                  '`mekiki update` remains CLI-only; no new invocation path from MCP or hook.',
+                ],
+                matches: (p) => p === 'src/update.rs',
+              },
+              {
+                heading: '`Cargo.toml` (dependencies and version)',
+                items: [
+                  'New dependencies were vetted against slopsquatting and carry an allowlisted license (cargo deny must pass).',
+                  'Version alignment holds: Cargo.toml, plugin.json, and marketplace.json stay on the same CalVer.',
+                ],
+                matches: (p) => p === 'Cargo.toml',
+              },
+              {
+                heading: '`.github/workflows/` (CI/CD)',
+                items: [
+                  'Permissions are minimal for every new or changed job.',
+                  'Untrusted PR code is never executed under `pull_request_target`.',
+                  'Pinned action versions stay on majors consistent with the rest of the workflows.',
+                ],
+                matches: (p) => p.startsWith('.github/workflows/'),
+              },
+            ];
+
+            const touched = surfaces.filter((s) => paths.some(s.matches));
+
+            // Detect test updates: tests/ files, or inline #[cfg(test)] modules
+            // inside changed src/*.rs files (fetched read-only via the API,
+            // capped to keep this job cheap).
+            const testPathChanged = paths.some(
+              (p) => p.startsWith('tests/') || p.includes('/tests/') || /_tests\.rs$/.test(p),
+            );
+            let inlineTests = false;
+            const srcRust = paths.filter((p) => p.startsWith('src/') && p.endsWith('.rs')).slice(0, 10);
+            for (const path of srcRust) {
+              try {
+                const res = await github.rest.repos.getContent({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  ref: pr.base.sha,
+                  path,
+                  mediaType: { format: 'raw' },
+                });
+                if (typeof res.data === 'string' && res.data.includes('#[cfg(test)]')) {
+                  inlineTests = true;
+                  break;
+                }
+              } catch (error) {
+                core.info(`Could not fetch ${path}: ${error.message}`);
+              }
+            }
+            const testsUpdated = testPathChanged || inlineTests;
+            const srcChanged = paths.some((p) => p.startsWith('src/') || p === 'Cargo.toml');
+            const docsUpdated = paths.some(
+              (p) =>
+                /^README/.test(p) ||
+                p === 'CHANGELOG.md' ||
+                p.startsWith('docs/') ||
+                p === 'SECURITY.md' ||
+                p === 'CONTRIBUTING.md',
+            );
+
+            const lines = [];
+            lines.push(marker);
+            lines.push('## Review checklist');
+            lines.push('');
+            lines.push(
+              `**Diff size: ${tier}** (${churn} changed line${churn === 1 ? '' : 's'} across ${files.length} file${files.length === 1 ? '' : 's'})`,
+            );
+            lines.push('');
+            if (touched.length > 0) {
+              lines.push('### Security-sensitive surfaces touched');
+              for (const surface of touched) {
+                lines.push('');
+                lines.push(`**${surface.heading}**`);
+                for (const item of surface.items) {
+                  lines.push(`- [ ] ${item}`);
+                }
+              }
+              lines.push('');
+            } else {
+              lines.push('_No security-sensitive surfaces touched._');
+              lines.push('');
+            }
+            lines.push('### Tests and docs');
+            if (srcChanged) {
+              lines.push(
+                testsUpdated
+                  ? '- [x] Tests appear to be updated alongside `src/` changes (tests/ or inline `#[cfg(test)]`).'
+                  : '- [ ] `src/` changed but no test updates were detected in `tests/` or inline `#[cfg(test)]` modules. Please add or update tests.',
+              );
+              lines.push(
+                docsUpdated
+                  ? '- [x] Docs appear to be updated alongside `src/` changes (README, CHANGELOG, docs/, or SECURITY.md).'
+                  : '- [ ] `src/` changed but no doc updates were detected (README*, CHANGELOG.md, docs/). Per AGENTS.md, behavior changes must be documented in the same pull request.',
+              );
+            } else {
+              lines.push('- [x] No `src/` changes; tests and docs companion checks not required.');
+            }
+            lines.push('');
+            lines.push(`_Updated automatically for commit ${pr.head.sha.slice(0, 7)}._`);
+
+            const body = lines.join('\n');
+
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: pr.number,
+              per_page: 100,
+            });
+            const botComment = comments.find(
+              (c) => c.body && c.body.includes(marker) && c.user && c.user.type === 'Bot',
+            );
+            const existing = botComment || comments.find((c) => c.body && c.body.includes(marker));
+
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body,
+              });
+              core.info(`Updated sticky review comment ${existing.id}`);
+            } else {
+              const { data: created } = await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: pr.number,
+                body,
+              });
+              core.info(`Created sticky review comment ${created.id}`);
+            }

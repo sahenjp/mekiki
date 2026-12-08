@@ -4,7 +4,8 @@ use crate::{
     security::{net::SafeHttpClient, sanitize_untrusted, scrub_secrets, validate_repo_slug},
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Mutex, OnceLock};
 use thiserror::Error;
 pub mod depsdev;
 pub mod github;
@@ -135,7 +136,26 @@ pub fn clean(value: &str, max: usize) -> (String, bool) {
     (scrub_secrets(&s.text), s.injection_suspected)
 }
 pub(crate) fn client(cfg: &RuntimeConfig) -> Result<SafeHttpClient, ClientError> {
-    Ok(SafeHttpClient::new(cfg.search_url.as_deref())?)
+    static CLIENTS: OnceLock<Mutex<HashMap<Option<String>, SafeHttpClient>>> = OnceLock::new();
+    const MAX_POOLED_CLIENTS: usize = 16;
+
+    let key = cfg.search_url.clone();
+    let pool = CLIENTS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(client) = pool
+        .lock()
+        .expect("client pool mutex poisoned")
+        .get(&key)
+        .cloned()
+    {
+        return Ok(client);
+    }
+
+    let constructed = SafeHttpClient::new(cfg.search_url.as_deref())?;
+    let mut clients = pool.lock().expect("client pool mutex poisoned");
+    if !clients.contains_key(&key) && clients.len() >= MAX_POOLED_CLIENTS {
+        clients.clear();
+    }
+    Ok(clients.entry(key).or_insert(constructed).clone())
 }
 pub(crate) fn online(profile: PrivacyProfile) -> bool {
     profile != PrivacyProfile::Offline

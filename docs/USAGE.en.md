@@ -1,0 +1,65 @@
+# mekiki Usage Reference
+
+Detailed reference moved over from the README. If you are new here, start with the [README](../README.en.md).
+
+## Commands
+
+| Command | What it does | Example |
+|---|---|---|
+| `hook` | Checks install commands and automatically blocks fake or nonexistent packages | `echo 'npm install lodahs' \| mekiki hook` |
+| `verify` | Confirms in one shot that a package or repository is real and safe | `mekiki verify serde --ecosystem crates` |
+| `audit` | Verifies every dependency in a dependency file at once (`--sarif` for CI code scanning) | `mekiki audit Cargo.lock` |
+| `compare` | Compares several libraries or repositories in a table | `mekiki compare tokio-rs/tokio BurntSushi/rust-csv` |
+| `discover` | Searches for OSS candidates that fit your needs | `mekiki discover "Rust async HTTP client"` |
+| `inspect` | Looks inside a repository without cloning it | `mekiki inspect tokio-rs/tokio` |
+| `alternatives` | Finds maintained replacements for stale libraries | `mekiki alternatives BurntSushi/rust-csv --language Rust` |
+| `update` | Checks for a newer release and self-updates (SHA-256 verified) | `mekiki update --check` |
+| `doctor` | Runs environment and connectivity diagnostics | `mekiki doctor` |
+| `setup` | Prints MCP / hook setup snippets | `mekiki setup --client claude-code` |
+
+Every command returns JSON with `--json`. Inspect the local cache with `mekiki cache stats`.
+
+## Actual output of `mekiki compare`
+
+```console
+$ mekiki compare tokio-rs/tokio BurntSushi/rust-csv
+# OSS comparison (profile: production-safe, privacy: Standard)
+
+| # | Repository | Score | Stars | License | Latest | Downloads | Deps | CVEs | Scorecard | Risk flags |
+|---|---|---:|---:|---|---|---:|---:|---:|---:|---|
+| 1 | tokio-rs/tokio | 92.2 | 33943 | MIT | tokio-1.54.1 | 1298.3M | - | 0 | 6.9 | - |
+| 2 | BurntSushi/rust-csv | 75.5 | 1968 | Unlicense | 1.4.0 | 312.9M | - | 0 | 3.2 | - |
+```
+
+## Connecting AI agents (MCP / Agent Skill / hook)
+
+- `mekiki setup --client claude-code` (also `codex` / `cursor` / `all`): prints the MCP server registration snippet. Paste it into your client configuration file.
+- `mekiki setup --hook`: prints the automatic install blocking (PreToolUse hook) snippet.
+- `mekiki mcp`: starts the MCP server over stdio directly.
+- Agent Skill: drop `skills/mekiki` into your harness's skills directory to load the built-in selection workflow guide.
+
+## GitHub authentication
+
+Set `GITHUB_TOKEN` or `GH_TOKEN`, or run `gh auth login`. With credentials, mekiki fetches more metadata over GraphQL; without them it falls back to unauthenticated REST (60 requests per hour).
+
+## HTTP daemon
+
+`mekiki serve --host 127.0.0.1 --port 18790 --idle-timeout 1800` runs a persistent daemon serving `/mcp` and `/healthz`, protected by a per-install Bearer token (mode 0600).
+
+Token file paths:
+
+- Linux: `~/.config/mekiki/daemon.token`
+- macOS: `~/Library/Application Support/mekiki/daemon.token`
+- Windows: `%APPDATA%\mekiki\daemon.token`
+- Override with the `MEKIKI_TOKEN_FILE` environment variable
+
+## Self-hosted search (optional)
+
+Point `MEKIKI_SEARCH_URL` at a SearXNG-compatible instance to reinforce discovery even further. Without it, `discover` still runs at full strength: it searches GitHub, the official registries (crates.io, npm, and RubyGems), and Hacker News in parallel, with no extra setup required.
+
+## Related documentation
+
+- [SECURITY.md](../SECURITY.md) - threat model and residual limits
+- [ARCHITECTURE.md](ARCHITECTURE.md) - internals
+- [SCHEMA.md](SCHEMA.md) - JSON output contract
+- [llms.txt](../llms.txt) / [AGENTS.md](../AGENTS.md) - AI-friendly project guides
