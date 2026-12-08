@@ -16,22 +16,30 @@
 
 <p align="center">日本語 | <a href="README.en.md">English</a></p>
 
-<h3 align="center">偽パッケージは、もう入れなくていい。</h3>
-
-<p align="center">AIエージェントのインストール前に実在と安全をチェック。あなたのコードや秘密情報は外に送りません。</p>
-
 <p align="center">
-  <a href="#aiエージェントにそのまま導入してもらうコピペ用">インストール</a> ·
-  <a href="docs/USAGE.md">使い方</a> ·
-  <a href="SECURITY.md">セキュリティ</a> ·
-  <a href="https://github.com/sahenjp/mekiki/issues">不具合の報告</a>
+  <a href="#aiエージェントに導入してもらうコピペ用">導入</a> ·
+  <a href="#できること">できること</a> ·
+  <a href="docs/USAGE.md">詳しい使い方</a> ·
+  <a href="SECURITY.md">セキュリティ</a>
 </p>
 
-<p align="center"><img src="docs/images/demo.svg" alt="mekikiがタイポスクワット (lodahs) のインストールをブロックする様子" width="680"></p>
+コーディングエージェントは、幻覚やタイポで実在しないパッケージを平気でインストールしようとします。mekiki（目利き）はその一手前で本物のレジストリと照合し、危険なものは自動でブロックします。あなたの秘密情報もローカルのコードも、外には送りません。
 
-## AIエージェントにそのまま導入してもらう（コピペ用）
+## 実際の動き
 
-Claude Code / Codex / Cursor に、下のプロンプトを丸ごとコピーして貼り付けるだけ。インストールから動作確認、MCP登録、インストール自動ブロックまで、エージェントが全部行います。
+`lodahs` は lodash のタイポスクワットです。エージェントがこのコマンドを実行しても、`mekiki hook` が検査して exit 2 で止めます。エージェントはブロックの理由を受け取り、本物のパッケージを選び直します。
+
+```console
+$ echo 'npm install lodahs' | mekiki hook
+Blocked package installation:
+- npm/lodahs: typosquatting_suspected, known_vulnerabilities, low_scorecard, missing_license
+$ echo $?
+2
+```
+
+## AIエージェントに導入してもらう（コピペ用）
+
+Claude Code / Codex / Cursor に、下のプロンプトを丸ごと貼り付けるだけです。インストールから動作確認、MCP登録、インストール自動ブロックまで、エージェントが全部行います。
 
 ```text
 mekiki (https://github.com/sahenjp/mekiki) をこの環境に導入してください。
@@ -43,28 +51,42 @@ mekiki (https://github.com/sahenjp/mekiki) をこの環境に導入してくだ�
 
 ## できること
 
-<p align="center"><img src="docs/images/features.svg" alt="mekikiの主な機能: 実行前に止める、実データで選ぶ、秘密は出さない" width="100%"></p>
+### 実行前に止める（`mekiki hook`）
+
+`npm`、`npx`、`pip`、`uv`、`cargo`、`go`、`gem`、`composer`、`dotnet` のインストールコマンドを自動検査し、タイポスクワット・既知の脆弱性・レジストリ上の不正な上書きをブロックします。
+
+### 実データで選ぶ（`compare` / `discover` / `inspect` / `alternatives`）
+
+GitHub・公式レジストリ・deps.dev・HN を並列で集計し、最新の実データで候補を比較します。RustXNG がなくても単体で動作します。
 
 ```console
-$ echo 'npm install lodahs' | mekiki hook          # 偽パッケージをブロック
-$ mekiki compare tokio-rs/tokio BurntSushi/rust-csv # 候補を実データで比較
-$ mekiki audit Cargo.lock                           # 依存を一括監査
+$ mekiki compare tokio-rs/tokio BurntSushi/rust-csv
+# OSS comparison (profile: production-safe, privacy: Standard)
+
+| # | Repository | Score | Stars | License | Latest | Downloads | CVEs | Scorecard |
+|---|-----------|------:|------:|---------|--------|----------:|-----:|----------:|
+| 1 | tokio-rs/tokio | 92.2 | 34008 | MIT | tokio-1.54.1 | 1312.6M | 0 | 6.9 |
+| 2 | BurntSushi/rust-csv | 75.5 | 1969 | Unlicense | 1.4.0 | 315.8M | 0 | 3.2 |
 ```
 
-その他のコマンド (verify / discover / inspect / alternatives / doctor など) とすべてのオプションは [docs/USAGE.md](docs/USAGE.md) を参照。`mekiki update --yes` で自己更新できます。
+### 依存をまとめて監査（`mekiki audit`）
 
-## 手動でインストール
+`Cargo.lock`、`package-lock.json`、`pnpm-lock.yaml`、`yarn.lock`、`uv.lock`、`poetry.lock`、`requirements.txt`、`go.mod`、`composer.lock`、`Gemfile.lock` の固定バージョンを一括検査します。`--sarif` で CI コードスキャン向けの出力にも対応します。
 
-- `cargo binstall mekiki` (ビルド済みバイナリ)
-- `cargo install mekiki` (ソースからビルド)
-- [GitHub Releases](https://github.com/sahenjp/mekiki/releases/latest) (Linux / macOS / Windows)
+## 手動でインストール・更新
 
-## ドキュメント・開発
+- `cargo binstall mekiki`（ビルド済みバイナリ）
+- `cargo install mekiki`（ソースからビルド）
+- [GitHub Releases](https://github.com/sahenjp/mekiki/releases/latest)（Linux / macOS / Windows）
+- `mekiki update --yes`（自己更新。ダウンロードしたバイナリを SHA-256 チェックサムで検証してから適用します）
 
-- 使い方: [docs/USAGE.md](docs/USAGE.md)
-- セキュリティ: [SECURITY.md](SECURITY.md)
-- 開発に参加: [CONTRIBUTING.md](CONTRIBUTING.md) / [AGENTS.md](AGENTS.md)
-- AI 向け要約: [llms.txt](llms.txt)
+## 安全性とドキュメント
+
+- 秘密情報・トークン・ローカルパスは送信前にブロック。通信先はレジストリと GitHub などの公式 API に限定した読み取り専用です。
+- 取り込んだテキストはプロンプトインジェクション対策としてサニタイズされ、不審な指示は隔離されます。
+- トークンはキャッシュ・ログ・レポートに書き出されません。
+
+詳しくは [docs/USAGE.md](docs/USAGE.md)、[SECURITY.md](SECURITY.md)、[CONTRIBUTING.md](CONTRIBUTING.md)、[AGENTS.md](AGENTS.md)、AI 向け要約の [llms.txt](llms.txt) を参照してください。
 
 ## クレジット・ライセンス
 
