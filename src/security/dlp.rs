@@ -49,6 +49,8 @@ fn patterns() -> &'static [Regex] {
             r"(?is)-----BEGIN [A-Z ]*PRIVATE KEY-----",
             r"eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+",
             r"(?i)Authorization\s*:\s*Bearer\s+\S+",
+            r"(?i)Authorization\s*:\s*Basic\s+\S+",
+            r"(?i)\bx-api-key\s*:\s*\S{8,}",
             r"(?i)\bBearer\s+[A-Za-z0-9._\-]{16,}",
             QUERY_SECRET_PATTERN,
         ]
@@ -74,7 +76,22 @@ fn private_ip_pattern() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
         Regex::new(
-            r"\b(?:127\.|10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|169\.254\.)\d{1,3}(?:\.\d{1,3}){0,2}\b",
+            [
+                // IPv4 loopback/private/link-local
+                r"\b(?:127\.|10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|169\.254\.)\d{1,3}(?:\.\d{1,3}){0,2}\b",
+                // CGNAT 100.64.0.0/10
+                r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b",
+                // benchmarking 198.18.0.0/15
+                r"\b198\.1[89]\.\d{1,3}\.\d{1,3}\b",
+                // IPv6 ULA fc00::/7
+                r"\bf[cd][0-9a-f]{2}::[0-9a-f:]*",
+                // IPv6 link-local fe80::/10
+                r"\bfe[89ab][0-9a-f]::[0-9a-f:]*",
+                // IPv4-compatible/mapped IPv6 (::10.0.0.1, ::ffff:10.0.0.1)
+                r"::(?:[0-9a-f]{1,4}:)?(?:\d{1,3}\.){3}\d{1,3}\b",
+            ]
+            .join("|")
+            .as_str(),
         )
         .unwrap()
     })
@@ -86,6 +103,16 @@ fn repo_slug_pattern() -> &'static Regex {
 fn repo_file_path_pattern() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| Regex::new(r"^[A-Za-z0-9_./@+-]+$").unwrap())
+}
+fn hex_token_pattern() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(r"(?i)\b[0-9a-f]{32,}\b").unwrap())
+}
+fn secret_keyword_pattern() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:api[-_]?key|key|token|secret|password|auth|credential)s?\b").unwrap()
+    })
 }
 fn entropy(s: &str) -> f64 {
     let mut counts = [0usize; 256];
@@ -101,6 +128,61 @@ fn entropy(s: &str) -> f64 {
             -p * p.log2()
         })
         .sum()
+}
+
+/// Commit-context words that mark a query as a harmless commit-hash lookup
+/// (e.g. `git commit <sha>`), not a leaked secret.
+const COMMIT_CONTEXT_WORDS: &[&str] = &[
+    "git", "commit", "commits", "sha", "sha1", "sha256", "revision", "rev", "tag", "tags",
+    "checkout", "hash", "tree", "blob", "refs", "ref", "head", "branch", "master", "main",
+    "revert", "diff", "blame", "log", "pick", "cherry",
+];
+
+/// True when every word in the query is either a commit hash or git context.
+fn is_commit_hash_only_query(value: &str) -> bool {
+    let mut has_hash = false;
+    for word in value.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if word.is_empty() {
+            continue;
+        }
+        if word.len() >= 7 && word.chars().all(|c| c.is_ascii_hexdigit()) {
+            has_hash = true;
+            continue;
+        }
+        let lowered = word.to_ascii_lowercase();
+        if !COMMIT_CONTEXT_WORDS.contains(&lowered.as_str()) {
+            return false;
+        }
+    }
+    has_hash
+}
+
+/// Detect secret-grade hex blobs (32+ hex chars): always when a secret
+/// keyword names them, at 40+ chars (git-sha-like), or at high entropy.
+/// Standalone commit-hash-only queries stay allowed.
+fn hex_secret_violation(value: &str, cfg: &DlpPolicy) -> bool {
+    if is_commit_hash_only_query(value) {
+        return false;
+    }
+    let has_secret_keyword = secret_keyword_pattern().is_match(value);
+    for token in hex_token_pattern().find_iter(value) {
+        let token = token.as_str();
+        let token_entropy = entropy(token);
+        if token_entropy < 3.3 {
+            continue;
+        }
+        if cfg
+            .allowlist_tokens
+            .iter()
+            .any(|t| token.eq_ignore_ascii_case(t))
+        {
+            continue;
+        }
+        if has_secret_keyword || token.len() >= 40 || token_entropy >= 3.5 {
+            return true;
+        }
+    }
+    false
 }
 pub fn validate_query(query: &str, cfg: &DlpPolicy) -> Result<String, DlpError> {
     validate_safe_arg(query, cfg)
@@ -125,6 +207,9 @@ pub fn validate_safe_arg(value: &str, cfg: &DlpPolicy) -> Result<String, DlpErro
         return Err(DlpError::PrivateIp);
     }
     if cfg.block_high_entropy {
+        if hex_secret_violation(value, cfg) {
+            return Err(DlpError::HighEntropy);
+        }
         for word in value.split_whitespace() {
             let normalized = word.trim_matches(|c: char| !c.is_ascii_alphanumeric());
             if normalized.len() >= cfg.high_entropy_min_len

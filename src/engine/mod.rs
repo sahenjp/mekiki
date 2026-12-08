@@ -117,13 +117,15 @@ pub struct InspectParams {
     pub files: Vec<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VerifyParams {
     pub target: String,
     #[serde(default)]
     pub ecosystem: Option<String>,
     #[serde(default)]
     pub repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -192,3 +192,42 @@ class BridgeTests(unittest.TestCase):
 
 
 if __name__ == "__main__": unittest.main()
+
+
+class BridgeAuditTests(unittest.TestCase):
+    def test_audit_routes_to_cli_despite_daemon_and_forwards_path_options(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            out = root / "args.json"
+            script = _make_fake_binary(root)
+            manifest = root / "requirements.txt"
+            manifest.write_text("requests==2.31.0\n")
+            sarif = root / "audit.sarif"
+            with server() as (_httpd, url):
+                env = dict(os.environ, MEKIKI_DAEMON_URL=url, MEKIKI_BIN=str(script), OUT=str(out))
+                result = subprocess.run(
+                    [sys.executable, str(BRIDGE), "audit", str(manifest), "--sarif", str(sarif), "--limit", "7", "--privacy", "offline", "--json"],
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                json.loads(out.read_text()),
+                ["audit", "--sarif", str(sarif), "--limit", "7", "--privacy", "offline", str(manifest), "--json"],
+            )
+
+    def test_audit_cli_argument_forwarding_without_sarif(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            out = root / "args.json"
+            script = _make_fake_binary(root)
+            env = dict(os.environ, MEKIKI_BIN=str(script), OUT=str(out), MEKIKI_DAEMON_URL="http://127.0.0.1:1")
+            result = subprocess.run(
+                [sys.executable, str(BRIDGE), "audit", "Cargo.lock", "--limit", "3"],
+                env=env,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(out.read_text()), ["audit", "--limit", "3", "Cargo.lock"])

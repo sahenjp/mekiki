@@ -1,0 +1,79 @@
+# mekiki
+
+> Privacy-first OSS supply-chain gate for AI coding agents: verify packages and repositories against real registries before installation, and block typosquatted or AI-invented (slopsquatted) package names automatically.
+
+mekiki is a read-only open-source discovery and verification tool. It checks every package name against the real registry before anything is installed, blocks look-alike names (typosquatting) and invented names (slopsquatting), compares OSS candidates with live data, and audits whole dependency manifests. It never sends your code or secrets anywhere: outbound queries are capped and DLP-filtered, and every fetch is read-only. Supports npm, crates (Rust), PyPI, RubyGems, Go, Packagist, and NuGet.
+
+## Quick install
+
+```sh
+cargo binstall mekiki        # preferred, prebuilt binary
+cargo install mekiki         # fallback, builds from source
+# or download from https://github.com/sahenjp/mekiki/releases/latest
+mekiki doctor                # verify environment and connectivity
+```
+
+## Commands
+
+- `mekiki hook`: pre-install gate. Reads a shell command or Claude Code PreToolUse JSON from stdin (or `--command`), extracts package names, blocks with exit code 2 when a name is a typosquat, missing from its registry, deprecated or yanked, or carries known vulnerabilities. `--strict` also blocks warning-grade signals, `--fail-closed` blocks on internal errors, `--json` prints the `HookDecision` document, `--format claude-code` prints the Claude Code deny envelope.
+- `mekiki verify <target> --ecosystem <ecosystem>`: one-shot check that a package or repository is real and safe. Returns a `VerifyReport` with per-check `Pass` / `Warn` / `Fail` status and a `recommended_action`.
+- `mekiki audit <manifest-or-lockfile>`: verifies every dependency in one pass (`Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`, plus lockfiles). `--sarif <path>` writes SARIF 2.1.0 for CI.
+- `mekiki compare <owner/repo> ...`: side-by-side comparison with stars, license, latest release, downloads, transitive deps, CVEs, and OpenSSF Scorecard.
+- `mekiki discover "<query>"`: scored multi-source search (GitHub, official crates.io / npm / RubyGems registries, Hacker News, and optional self-hosted web search, all in parallel). Works standalone at full strength with no extra setup.
+- `mekiki inspect <owner/repo>`: read-only look at one repository, no cloning.
+- `mekiki alternatives <target>`: maintained replacements for a stale or bloated library.
+- `mekiki setup --client <claude-code|codex|cursor|claude-desktop|all>`: prints ready-to-paste MCP config snippets. Never edits your config files.
+- `mekiki setup --hook`: prints the ready-to-paste Claude Code PreToolUse hook snippet.
+- `mekiki update --check` / `mekiki update --yes`: check for and apply a newer release. CLI-only, SHA-256 checksum verified.
+- `mekiki doctor`: environment and connectivity diagnostics.
+- `mekiki serve`: localhost HTTP daemon (127.0.0.1, Bearer token at 0600). `mekiki mcp`: MCP server over stdio.
+
+Every command accepts `--json`. All outputs follow the versioned contract in `docs/SCHEMA.md`.
+
+## MCP tools
+
+Register with `mekiki setup --client <client>`. Six tools, all read-only (annotated `readOnlyHint` in `tools/list`), all sharing the same engine and security policy as the CLI. The server sends `instructions` on `initialize` describing the workflow below.
+
+- `oss_discover` (recommended_action: none needed, read-only): scored discovery across GitHub, official registry search (crates.io, npm, RubyGems), Hacker News, and optional self-hosted search.
+- `oss_compare` (read-only): compare 1 to 8 repositories.
+- `oss_inspect` (read-only): non-clone inspection of one repository.
+- `oss_verify` (recommended_action: read `status` and `recommended_action`, block the install on `Fail`): final anti-slopsquatting gate. Reject `Fail`, explain every `Warn`, require `Pass` for production.
+- `oss_alternatives` (read-only): maintained replacements for a legacy or archived target.
+- `oss_audit` (read-only): one-pass verification of every dependency. Takes inline `manifest_type` + `manifest_content` or a `packages` list; never reads filesystem paths.
+
+## PreToolUse hook setup
+
+Register the hook so every install command is checked before it runs. Run `mekiki setup --hook` and paste the printed snippet into `~/.claude/settings.json`:
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [{ "type": "command", "command": "mekiki hook --format claude-code" }]
+      }
+    ]
+  }
+}
+```
+
+Blocked commands surface to the agent as a deny decision with the reason. The hook never executes the parsed command.
+
+## Security invariants
+
+- Read-only: never clones, builds, or executes untrusted repositories; never installs packages.
+- Outbound DLP: queries capped at 200 chars; secrets, tokens, local paths, emails, and private IPs are blocked from leaving.
+- Network only to a hardcoded host allowlist; redirects disabled; every response sanitized against prompt injection before use.
+- No code, file contents, or secrets are sent anywhere; only package names and search terms leave the machine.
+- `mekiki update` is CLI-only and verifies SHA-256 checksums before applying a release.
+
+## Docs
+
+- README (English): https://github.com/sahenjp/mekiki/blob/main/README.en.md
+- README (Japanese): https://github.com/sahenjp/mekiki/blob/main/README.md
+- Security model: https://github.com/sahenjp/mekiki/blob/main/SECURITY.md
+- Architecture: https://github.com/sahenjp/mekiki/blob/main/docs/ARCHITECTURE.md
+- JSON output contract: https://github.com/sahenjp/mekiki/blob/main/docs/SCHEMA.md
+- Contributor and agent guidelines: https://github.com/sahenjp/mekiki/blob/main/AGENTS.md
+- Changelog: https://github.com/sahenjp/mekiki/blob/main/CHANGELOG.md

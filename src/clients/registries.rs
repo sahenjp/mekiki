@@ -171,7 +171,7 @@ fn parse_go_response(package: &str, v: &Value) -> RegistryInfo {
         package: package.to_owned(),
         exists: true,
         latest_version: clean_opt(v.get("Version").and_then(Value::as_str), 128),
-        created_at: v.get("Time").and_then(Value::as_str).map(str::to_owned),
+        created_at: None,
         downloads_total: None,
         downloads_recent: None,
         repo_url: None,
@@ -220,8 +220,23 @@ fn select_latest_version(mut versions: Vec<&Value>, skip_dev: bool) -> Option<&V
         .max_by(|a, b| compare_versions(version_of(a), version_of(b)))
 }
 
+fn oldest_timestamp<'a>(timestamps: impl Iterator<Item = Option<&'a str>>) -> Option<String> {
+    timestamps
+        .flatten()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .min()
+        .map(str::to_owned)
+}
+
 fn parse_packagist_response(package: &str, v: &Value) -> RegistryInfo {
-    let selected = select_latest_version(packagist_versions(package, v), true);
+    let versions = packagist_versions(package, v);
+    let selected = select_latest_version(versions.clone(), true);
+    let created_at = oldest_timestamp(
+        versions
+            .iter()
+            .map(|ver| ver.get("time").and_then(Value::as_str)),
+    );
     let abandoned = selected.and_then(|ver| match ver.get("abandoned") {
         Some(Value::String(replacement)) if !replacement.trim().is_empty() => Some(format!(
             "package is abandoned; use {}",
@@ -237,10 +252,7 @@ fn parse_packagist_response(package: &str, v: &Value) -> RegistryInfo {
         exists: selected.is_some(),
         latest_version: selected
             .and_then(|ver| clean_opt(ver.get("version").and_then(Value::as_str), 128)),
-        created_at: selected
-            .and_then(|ver| ver.get("time"))
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        created_at,
         downloads_total: None,
         downloads_recent: None,
         repo_url: selected.and_then(|ver| {
@@ -313,7 +325,14 @@ fn parse_nuget_deprecation(deprecation: Option<&Value>) -> Option<String> {
 }
 
 fn parse_nuget_response(package: &str, v: &Value) -> RegistryInfo {
-    let selected = nuget_catalog_entries(v)
+    let entries = nuget_catalog_entries(v);
+    let created_at = oldest_timestamp(entries.iter().map(|entry| {
+        entry
+            .get("catalogEntry")
+            .and_then(|c| c.get("published"))
+            .and_then(Value::as_str)
+    }));
+    let selected = entries
         .into_iter()
         .max_by(|a, b| compare_versions(nuget_version_of(a), nuget_version_of(b)));
     let catalog = selected.and_then(|entry| entry.get("catalogEntry"));
@@ -323,10 +342,7 @@ fn parse_nuget_response(package: &str, v: &Value) -> RegistryInfo {
         exists: catalog.is_some(),
         latest_version: catalog
             .and_then(|c| clean_opt(c.get("version").and_then(Value::as_str), 128)),
-        created_at: catalog
-            .and_then(|c| c.get("published"))
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        created_at,
         downloads_total: None,
         downloads_recent: None,
         repo_url: catalog
@@ -698,6 +714,162 @@ async fn rubygems_lookup(c: &SafeHttpClient, package: &str) -> Result<RegistryIn
     Ok(parse_rubygems_response(package, &v, versions.as_ref()))
 }
 
+fn registry_search_kind(language_hint: Option<&str>, query: &str) -> Option<&'static str> {
+    let hint = language_hint
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(str::to_owned)
+        .or_else(|| super::github::infer_language_hint(query).map(str::to_owned))?;
+    match hint.to_ascii_lowercase().as_str() {
+        "rust" | "cargo" | "crates" => Some("crates"),
+        "javascript" | "typescript" | "node" | "nodejs" | "npm" => Some("npm"),
+        "ruby" | "gem" | "rubygems" => Some("rubygems"),
+        _ => None,
+    }
+}
+
+fn registry_search_query(query: &str, language: &str) -> String {
+    let canonical = match language {
+        "crates" => "rust",
+        "npm" => "javascript",
+        "rubygems" => "ruby",
+        other => other,
+    };
+    query
+        .split_whitespace()
+        .filter(|token| {
+            !super::github::language_token_eq(token, canonical)
+                && !super::github::language_token_eq(token, language)
+                && !super::github::language_token_eq(token, "typescript")
+                && !super::github::is_search_filler(token)
+        })
+        .take(6)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn push_slug(out: &mut Vec<String>, slug: Option<String>) {
+    if let Some(slug) = slug
+        && !out.iter().any(|s| s.eq_ignore_ascii_case(&slug))
+    {
+        out.push(slug);
+    }
+}
+
+pub(crate) fn parse_crates_search_slugs(v: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for krate in v
+        .get("crates")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        push_slug(
+            &mut out,
+            krate
+                .get("repository")
+                .and_then(Value::as_str)
+                .and_then(github_repo_slug),
+        );
+    }
+    out
+}
+
+pub(crate) fn parse_npm_search_slugs(v: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for object in v
+        .get("objects")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        push_slug(
+            &mut out,
+            object
+                .get("package")
+                .and_then(|p| p.get("links"))
+                .and_then(|l| l.get("repository"))
+                .and_then(Value::as_str)
+                .and_then(github_repo_slug),
+        );
+    }
+    out
+}
+
+pub(crate) fn parse_rubygems_search_slugs(v: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for gem in v.as_array().into_iter().flatten() {
+        push_slug(
+            &mut out,
+            gem.get("source_code_uri")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| gem.get("homepage_uri").and_then(Value::as_str))
+                .and_then(github_repo_slug),
+        );
+    }
+    out
+}
+
+/// Search the language registry that matches the request and extract GitHub
+/// repository slugs. This uses only first-party registry endpoints already in
+/// the network allowlist, so useful discovery remains available without a
+/// configured RustXNG instance.
+pub async fn search_registry_slugs(
+    cfg: &RuntimeConfig,
+    cache: &Cache,
+    language_hint: Option<&str>,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<String>, ClientError> {
+    let Some(kind) = registry_search_kind(language_hint, query) else {
+        return Ok(Vec::new());
+    };
+    if !online(cfg.privacy) {
+        return Ok(Vec::new());
+    }
+    let limit = limit.clamp(1, 25);
+    let search_query = {
+        let q = registry_search_query(query, kind);
+        if q.trim().is_empty() {
+            query
+                .split_whitespace()
+                .take(6)
+                .collect::<Vec<_>>()
+                .join(" ")
+        } else {
+            q
+        }
+    };
+    if search_query.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let key = format!("registry-search:{kind}:{search_query}:{limit}");
+    if let Some(v) = parse_cached(cache, &key)? {
+        return Ok(v);
+    }
+    let encoded = url_encode(&search_query);
+    let url = match kind {
+        "crates" => {
+            format!("https://crates.io/api/v1/crates?q={encoded}&per_page={limit}&sort=downloads")
+        }
+        "npm" => format!("https://registry.npmjs.org/-/v1/search?text={encoded}&size={limit}"),
+        "rubygems" => format!("https://rubygems.org/api/v1/search.json?query={encoded}"),
+        _ => return Ok(Vec::new()),
+    };
+    let c = client(cfg)?;
+    let body = c.get_json::<Value>(&url, None).await?;
+    let mut slugs = match kind {
+        "crates" => parse_crates_search_slugs(&body),
+        "npm" => parse_npm_search_slugs(&body),
+        "rubygems" => parse_rubygems_search_slugs(&body),
+        _ => Vec::new(),
+    };
+    slugs.truncate(limit);
+    cache_json(cache, &key, "registry-search", &slugs, 21600, None)?;
+    Ok(slugs)
+}
+
 pub async fn lookup(
     cfg: &RuntimeConfig,
     cache: &Cache,
@@ -874,7 +1046,7 @@ mod tests {
     }
 
     #[test]
-    fn go_response_extracts_version_and_time() {
+    fn go_response_extracts_version_but_not_latest_time_as_creation() {
         let body = json!({
             "Version": "v1.4.2",
             "Time": "2024-05-06T07:08:09Z"
@@ -883,7 +1055,7 @@ mod tests {
         assert_eq!(info.ecosystem, "go");
         assert!(info.exists);
         assert_eq!(info.latest_version.as_deref(), Some("v1.4.2"));
-        assert_eq!(info.created_at.as_deref(), Some("2024-05-06T07:08:09Z"));
+        assert!(info.created_at.is_none());
         assert!(info.fetch_attempted);
     }
 
@@ -918,7 +1090,7 @@ mod tests {
         assert_eq!(info.latest_version.as_deref(), Some("1.10.0"));
         assert_eq!(
             info.created_at.as_deref(),
-            Some("2014-05-01T00:00:00+00:00")
+            Some("2014-01-01T00:00:00+00:00")
         );
         assert_eq!(
             info.repo_url.as_deref(),
@@ -963,7 +1135,7 @@ mod tests {
         });
         let info = parse_nuget_response("Newtonsoft.Json", &body);
         assert_eq!(info.latest_version.as_deref(), Some("13.0.10"));
-        assert_eq!(info.created_at.as_deref(), Some("2026-01-01T00:00:00Z"));
+        assert_eq!(info.created_at.as_deref(), Some("2021-01-01T00:00:00Z"));
         assert_eq!(
             info.repo_url.as_deref(),
             Some("https://github.com/JamesNK/Newtonsoft.Json")
@@ -975,6 +1147,47 @@ mod tests {
                 .is_some_and(|s| s.contains("use System.Text.Json")),
             "{:?}",
             info.deprecated_or_yanked
+        );
+    }
+
+    #[test]
+    fn crates_search_slugs_extract_and_dedupe_github_repositories() {
+        let body = json!({
+            "crates": [
+                {"repository": "https://github.com/serde-rs/serde"},
+                {"repository": "https://github.com/serde-rs/serde.git"},
+                {"repository": "https://gitlab.com/example/not-github"},
+                {"repository": null}
+            ]
+        });
+        assert_eq!(parse_crates_search_slugs(&body), vec!["serde-rs/serde"]);
+    }
+
+    #[test]
+    fn npm_search_slugs_extract_repository_links() {
+        let body = json!({
+            "objects": [
+                {"package": {"links": {"repository": "git+https://github.com/colinhacks/zod.git"}}},
+                {"package": {"links": {"repository": "vercel/next.js"}}},
+                {"package": {"links": {"repository": "https://gitlab.com/example/not-github"}}}
+            ]
+        });
+        assert_eq!(
+            parse_npm_search_slugs(&body),
+            vec!["colinhacks/zod", "vercel/next.js"]
+        );
+    }
+
+    #[test]
+    fn rubygems_search_slugs_prefer_source_code_then_homepage() {
+        let body = json!([
+            {"source_code_uri": "https://github.com/rails/rails", "homepage_uri": "https://rubyonrails.org"},
+            {"source_code_uri": "", "homepage_uri": "git@github.com:rubocop/rubocop.git"},
+            {"source_code_uri": null, "homepage_uri": "https://gitlab.com/example/not-github"}
+        ]);
+        assert_eq!(
+            parse_rubygems_search_slugs(&body),
+            vec!["rails/rails", "rubocop/rubocop"]
         );
     }
 }

@@ -9,7 +9,7 @@ use mekiki::{
     report::{escape_html, render_compare_html, write_compare_html},
     scoring::{ScoreBreakdown, ScoredCandidate, score_repo},
     security::{DlpError, net::SafeHttpClient},
-    verify::{VerificationInput, VerifyStatus, evaluate_verification},
+    verify::{VerificationInput, VerifyReport, VerifyStatus, evaluate_verification},
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -775,6 +775,7 @@ async fn engine_validates_arguments_before_network() {
             target: format!("rust {ghp}"),
             ecosystem: None,
             repo: None,
+            version: None,
         })
         .await
         .unwrap_err();
@@ -792,6 +793,7 @@ async fn engine_verify_offline_warns_instead_of_target_missing() {
             target: "csv-parser".to_owned(),
             ecosystem: Some("crates".to_owned()),
             repo: None,
+            version: None,
         })
         .await
         .unwrap();
@@ -1525,6 +1527,7 @@ fn render_audit_sarif_is_valid_json_and_sarif_210() {
         warned: 0,
         failed: 1,
         results: vec![verification],
+        truncated_count: 0,
     };
     let rendered = mekiki::audit::render_audit_sarif(&report);
     let sarif: serde_json::Value = serde_json::from_str(&rendered).unwrap();
@@ -1717,4 +1720,323 @@ fn parse_manifest_with_limit_enforces_caller_supplied_limit() {
             .len(),
         1
     );
+}
+
+#[cfg(test)]
+mod red_team_b_accuracy_regressions {
+    use super::*;
+
+    fn names_versions(targets: &[mekiki::audit::AuditTarget]) -> Vec<(&str, &str, Option<&str>)> {
+        targets
+            .iter()
+            .map(|t| {
+                (
+                    t.ecosystem.as_str(),
+                    t.package.as_str(),
+                    t.version.as_deref(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn audit_targets_include_exact_versions_from_lockfiles_and_pins() {
+        let cargo_lock = mekiki::audit::parse_manifest(
+            "Cargo.lock",
+            r#"
+[[package]]
+name = "serde"
+version = "1.0.219"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            names_versions(&cargo_lock),
+            vec![("crates", "serde", Some("1.0.219"))]
+        );
+
+        let package_lock = mekiki::audit::parse_manifest(
+            "package-lock.json",
+            r#"{"lockfileVersion":3,"packages":{"node_modules/@scope/pkg":{"version":"1.2.3"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            names_versions(&package_lock),
+            vec![("npm", "@scope/pkg", Some("1.2.3"))]
+        );
+
+        let requirements = mekiki::audit::parse_manifest(
+            "requirements.txt",
+            "requests[security]==2.31.0\nnumpy>=1.26\n",
+        )
+        .unwrap();
+        assert_eq!(
+            names_versions(&requirements),
+            vec![
+                ("pypi", "requests", Some("2.31.0")),
+                ("pypi", "numpy", None)
+            ]
+        );
+
+        let go_mod =
+            mekiki::audit::parse_manifest("go.mod", "require github.com/gin-gonic/gin v1.10.0\n")
+                .unwrap();
+        assert_eq!(
+            names_versions(&go_mod),
+            vec![("go", "github.com/gin-gonic/gin", Some("v1.10.0"))]
+        );
+    }
+
+    #[test]
+    fn cargo_manifest_uses_renamed_workspace_and_target_dependencies() {
+        let targets = mekiki::audit::parse_manifest(
+            "Cargo.toml",
+            r#"
+[dependencies]
+innocent = { package = "real-crate", version = "=1.2.3" }
+
+[workspace.dependencies]
+shared = { version = "=2.0.0" }
+
+[target.'cfg(unix)'.dependencies]
+unix-only = "=3.1.0"
+"#,
+        )
+        .unwrap();
+        let mut got = names_versions(&targets);
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                ("crates", "real-crate", Some("1.2.3")),
+                ("crates", "shared", Some("2.0.0")),
+                ("crates", "unix-only", Some("3.1.0")),
+            ]
+        );
+    }
+
+    #[test]
+    fn package_json_includes_optional_and_peer_dependencies() {
+        let targets = mekiki::audit::parse_manifest(
+            "package.json",
+            r#"{"dependencies":{"react":"18.3.1"},"optionalDependencies":{"fsevents":"2.3.3"},"peerDependencies":{"typescript":"5.6.2"}}"#,
+        )
+        .unwrap();
+        let mut got = names_versions(&targets);
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                ("npm", "fsevents", Some("2.3.3")),
+                ("npm", "react", Some("18.3.1")),
+                ("npm", "typescript", Some("5.6.2")),
+            ]
+        );
+    }
+
+    #[test]
+    fn new_lockfile_parsers_extract_names_and_exact_versions() {
+        let cases: Vec<(&str, &str, &str, &str)> = vec![
+            (
+                "pnpm-lock.yaml",
+                "lockfileVersion: '9.0'\npackages:\n  '@scope/pkg@1.2.3':\n    resolution: {integrity: x}\n  react@18.3.1:\n    resolution: {integrity: y}\n",
+                "@scope/pkg",
+                "1.2.3",
+            ),
+            (
+                "yarn.lock",
+                "# yarn lockfile v1\n\"@scope/pkg@^1.0.0\":\n  version \"1.2.3\"\nreact@^18:\n  version \"18.3.1\"\n",
+                "@scope/pkg",
+                "1.2.3",
+            ),
+            (
+                "uv.lock",
+                "version = 1\n[[package]]\nname = \"requests\"\nversion = \"2.31.0\"\nsource = { registry = \"https://pypi.org/simple\" }\n",
+                "requests",
+                "2.31.0",
+            ),
+            (
+                "poetry.lock",
+                "[[package]]\nname = \"requests\"\nversion = \"2.31.0\"\n",
+                "requests",
+                "2.31.0",
+            ),
+            (
+                "composer.lock",
+                r#"{"packages":[{"name":"monolog/monolog","version":"3.7.0"}],"packages-dev":[]}"#,
+                "monolog/monolog",
+                "3.7.0",
+            ),
+            (
+                "Gemfile.lock",
+                "GEM\n  remote: https://rubygems.org/\n  specs:\n    rails (7.1.4)\n      rake (= 13.0.0)\n    rake (13.0.0)\n\nPLATFORMS\n  ruby\n",
+                "rails",
+                "7.1.4",
+            ),
+        ];
+        for (filename, content, package, version) in cases {
+            let targets = mekiki::audit::parse_manifest(filename, content).unwrap();
+            assert!(
+                names_versions(&targets)
+                    .iter()
+                    .any(|(_, p, v)| *p == package && *v == Some(version)),
+                "{filename} missing {package} {version}: {targets:?}"
+            );
+        }
+
+        let composer_json = mekiki::audit::parse_manifest(
+            "composer.json",
+            r#"{"require":{"monolog/monolog":"3.7.0"},"require-dev":{"phpunit/phpunit":"10.5.0"}}"#,
+        )
+        .unwrap();
+        assert!(names_versions(&composer_json).contains(&(
+            "packagist",
+            "monolog/monolog",
+            Some("3.7.0")
+        )));
+    }
+
+    #[test]
+    fn parse_manifest_counted_reports_truncated_unique_dependencies() {
+        let content = r#"{"dependencies":{"a":"1.0.0","b":"1.0.0","c":"1.0.0"}}"#;
+        let parsed = mekiki::audit::parse_manifest_counted("package.json", content, 2).unwrap();
+        assert_eq!(parsed.targets.len(), 2);
+        assert_eq!(parsed.truncated_count, 1);
+
+        let policy = Policy::default().unwrap();
+        let verification = evaluate_verification(VerificationInput {
+            target: "a",
+            ecosystem: "npm",
+            resolved_repo: None,
+            repo: None,
+            detail: None,
+            registry: None,
+            deps: None,
+            offline: true,
+            repo_lookup_failed: false,
+            policy: &policy,
+        });
+        let report = mekiki::audit::AuditReport {
+            source: "package.json".into(),
+            total: 1,
+            passed: 0,
+            warned: 1,
+            failed: 0,
+            results: vec![verification],
+            truncated_count: 2,
+        };
+        assert!(
+            mekiki::audit::render_audit_markdown(&report)
+                .contains("Note: 2 additional dependencies omitted due to limit")
+        );
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["truncated_count"], 2);
+    }
+
+    #[test]
+    fn typosquatting_detects_combosquatting_and_unicode_homoglyphs() {
+        assert_eq!(
+            mekiki::typosquat::find_typosquat_target("npm", "lodash-utils"),
+            Some("lodash")
+        );
+        assert_eq!(
+            mekiki::typosquat::find_typosquat_target("pypi", "py-requests"),
+            Some("requests")
+        );
+        assert_eq!(
+            mekiki::typosquat::find_typosquat_target("npm", "react-official"),
+            Some("react")
+        );
+        assert_eq!(
+            mekiki::typosquat::find_typosquat_target("pypi", "rеquests"),
+            Some("requests"),
+            "Cyrillic е should fold toward ASCII e"
+        );
+        assert_eq!(
+            mekiki::typosquat::find_typosquat_target("npm", "lodash"),
+            None
+        );
+    }
+
+    #[test]
+    fn established_package_with_downloads_and_age_avoids_edit_distance_false_positive() {
+        let policy = Policy::default().unwrap();
+        let mut registry = healthy_registry();
+        registry.package = "lodaash".into();
+        registry.created_at = Some(days_ago_rfc3339(800));
+        registry.downloads_total = Some(2_000_000);
+        registry.downloads_recent = None;
+        let report = evaluate_verification(VerificationInput {
+            target: "lodaash",
+            ecosystem: "npm",
+            resolved_repo: None,
+            repo: None,
+            detail: None,
+            registry: Some(&registry),
+            deps: None,
+            offline: false,
+            repo_lookup_failed: false,
+            policy: &policy,
+        });
+        assert!(
+            !report
+                .risk_flags
+                .contains(&"typosquatting_suspected".to_owned()),
+            "established package should not be flagged: {report:?}"
+        );
+
+        registry.downloads_total = Some(10);
+        let report = evaluate_verification(VerificationInput {
+            target: "lodaash",
+            ecosystem: "npm",
+            resolved_repo: None,
+            repo: None,
+            detail: None,
+            registry: Some(&registry),
+            deps: None,
+            offline: false,
+            repo_lookup_failed: false,
+            policy: &policy,
+        });
+        assert!(
+            report
+                .risk_flags
+                .contains(&"typosquatting_suspected".to_owned()),
+            "low-download lookalike should still be flagged: {report:?}"
+        );
+    }
+
+    #[test]
+    fn cache_prune_expired_removes_only_rows_beyond_grace_period() {
+        let c = Cache::open_in_memory().unwrap();
+        c.put("old", "test", "old", Some("etag-old"), -8 * 86_400)
+            .unwrap();
+        c.put("recent", "test", "recent", Some("etag-new"), -60)
+            .unwrap();
+        assert_eq!(c.prune_expired(7 * 86_400).unwrap(), 1);
+        assert!(c.get_stale("old").unwrap().is_none());
+        assert_eq!(c.get_stale("recent").unwrap().as_deref(), Some("recent"));
+    }
+}
+
+#[test]
+fn verify_report_serializes_recommended_action_for_each_status() {
+    for (status, action) in [
+        (VerifyStatus::Pass, "install"),
+        (VerifyStatus::Warn, "review_warnings"),
+        (VerifyStatus::Fail, "reject"),
+    ] {
+        let report = VerifyReport {
+            target: "demo".into(),
+            ecosystem: "crates".into(),
+            resolved_repo: None,
+            status,
+            checks: vec![],
+            risk_flags: vec![],
+            summary: "demo".into(),
+        };
+        let value = serde_json::to_value(&report).unwrap();
+        assert_eq!(value["recommended_action"], action);
+    }
 }

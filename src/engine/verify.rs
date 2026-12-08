@@ -48,6 +48,14 @@ impl Engine {
 
     pub async fn verify(&self, params: VerifyParams) -> Result<VerifyReport, EngineError> {
         validate_safe_arg(params.target.trim(), &self.cfg.policy.dlp)?;
+        if let Some(version) = params.version.as_deref() {
+            validate_safe_arg(version.trim(), &self.cfg.policy.dlp)?;
+        }
+        let requested_version = params
+            .version
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
         let eco_raw = params
             .ecosystem
             .as_deref()
@@ -60,7 +68,11 @@ impl Engine {
             ))
         })?;
 
-        let kind = if validate_repo_slug(&params.target).is_ok() {
+        let explicit_package_slash_name = matches!(
+            explicit,
+            VerifyEcosystem::Packagist | VerifyEcosystem::Go | VerifyEcosystem::Npm
+        );
+        let kind = if !explicit_package_slash_name && validate_repo_slug(&params.target).is_ok() {
             TargetKind::Repo(params.target.trim().to_owned())
         } else {
             validate_package_name(&params.target)?;
@@ -150,11 +162,12 @@ impl Engine {
             let dep = if defer_deps_for_registry_repo {
                 None
             } else {
-                clients::depsdev::signal(
+                clients::depsdev::signal_for_version(
                     &self.cfg,
                     &self.cache,
                     &label,
                     &package_name,
+                    requested_version,
                     resolved_repo.as_deref(),
                 )
                 .await
@@ -188,11 +201,12 @@ impl Engine {
                 if defer_deps_for_registry_repo {
                     None
                 } else {
-                    clients::depsdev::signal(
+                    clients::depsdev::signal_for_version(
                         &self.cfg,
                         &self.cache,
                         deps_eco,
                         &package_name,
+                        requested_version,
                         resolved_repo.as_deref(),
                     )
                     .await
@@ -237,11 +251,12 @@ impl Engine {
                     }
                 };
             }
-            deps = clients::depsdev::signal(
+            deps = clients::depsdev::signal_for_version(
                 &self.cfg,
                 &self.cache,
                 &eco_label,
                 &package_name,
+                requested_version,
                 resolved_repo.as_deref(),
             )
             .await
@@ -268,6 +283,15 @@ impl Engine {
         source: String,
         targets: Vec<AuditTarget>,
     ) -> Result<AuditReport, EngineError> {
+        self.audit_with_truncated_count(source, targets, 0).await
+    }
+
+    pub async fn audit_with_truncated_count(
+        &self,
+        source: String,
+        targets: Vec<AuditTarget>,
+        truncated_count: usize,
+    ) -> Result<AuditReport, EngineError> {
         if targets.len() > 200 {
             return Err(EngineError::Invalid(format!(
                 "audit supports at most 200 packages (got {})",
@@ -278,7 +302,18 @@ impl Engine {
         for target in targets {
             let ecosystem = validate_safe_arg(target.ecosystem.trim(), &self.cfg.policy.dlp)?;
             let package = validate_safe_arg(target.package.trim(), &self.cfg.policy.dlp)?;
-            validated.push(AuditTarget { ecosystem, package });
+            let version = target
+                .version
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(|v| validate_safe_arg(v, &self.cfg.policy.dlp))
+                .transpose()?;
+            validated.push(AuditTarget {
+                ecosystem,
+                package,
+                version,
+            });
         }
 
         let mut slots: Vec<Option<VerifyReport>> = (0..validated.len()).map(|_| None).collect();
@@ -295,6 +330,7 @@ impl Engine {
                             target: target.package,
                             ecosystem: Some(target.ecosystem),
                             repo: None,
+                            version: target.version,
                         })
                         .await;
                     (idx, result)
@@ -327,6 +363,7 @@ impl Engine {
             warned,
             failed,
             results,
+            truncated_count,
         })
     }
 

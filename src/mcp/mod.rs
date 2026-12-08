@@ -43,7 +43,8 @@ pub async fn handle_request(engine: &Engine, req: Value) -> Option<Value> {
         "initialize" => Ok(json!({
             "protocolVersion": PROTOCOL_VERSION,
             "capabilities": {"tools": {}},
-            "serverInfo": {"name": "mekiki", "version": env!("CARGO_PKG_VERSION")}
+            "serverInfo": {"name": "mekiki", "version": env!("CARGO_PKG_VERSION")},
+            "instructions": "Use oss_discover -> oss_compare -> oss_verify before recommending any package; require Pass (recommended_action=install) for production installs; use oss_audit with inline manifest content for bulk dependency checks."
         })),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(tools_list()),
@@ -59,8 +60,17 @@ pub async fn handle_request(engine: &Engine, req: Value) -> Option<Value> {
     })
 }
 
-fn tools_list() -> Value {
+fn tool_annotations() -> Value {
     json!({
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+    })
+}
+
+fn tools_list() -> Value {
+    let mut value = json!({
         "tools": [
             {
                 "name": "oss_discover",
@@ -112,6 +122,7 @@ fn tools_list() -> Value {
                         "package": {"type": "string", "description": "Package name (alternative to target)"},
                         "repo": {"type": "string", "description": "GitHub repository slug to cross-check, or target shorthand"},
                         "ecosystem": {"type": "string", "enum": ["github", "crates", "npm", "pypi", "rubygems", "go", "packagist", "nuget", "auto"], "description": "Ecosystem hint (default auto)"},
+                        "version": {"type": "string", "description": "Optional exact package version for version-specific vulnerability and dependency checks"},
                         "privacy": {"type": "string", "enum": ["strict", "self-hosted", "standard", "offline"]}
                     }),
                     &[]
@@ -122,8 +133,8 @@ fn tools_list() -> Value {
                 "description": "Batch-verify dependencies supplied inline as package pairs or as manifest content. Does not read filesystem paths.",
                 "inputSchema": input_schema(
                     json!({
-                        "packages": {"type": "array", "maxItems": 100, "items": {"type": "object", "properties": {"ecosystem": {"type": "string"}, "package": {"type": "string"}}, "required": ["ecosystem", "package"]}, "description": "Dependencies to verify inline"},
-                        "manifest_type": {"type": "string", "enum": ["Cargo.toml", "Cargo.lock", "package.json", "package-lock.json", "pyproject.toml", "requirements.txt", "go.mod"], "description": "Manifest format when using manifest_content"},
+                        "packages": {"type": "array", "maxItems": 100, "items": {"type": "object", "properties": {"ecosystem": {"type": "string"}, "package": {"type": "string"}, "version": {"type": "string"}}, "required": ["ecosystem", "package"]}, "description": "Dependencies to verify inline"},
+                        "manifest_type": {"type": "string", "enum": ["Cargo.toml", "Cargo.lock", "package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "pyproject.toml", "requirements.txt", "uv.lock", "poetry.lock", "composer.json", "composer.lock", "Gemfile.lock", "go.mod"], "description": "Manifest format when using manifest_content"},
                         "manifest_content": {"type": "string", "maxLength": 262144, "description": "Inline manifest content (maximum 256 KiB)"},
                         "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Maximum packages to audit (default 50, or the number of provided packages when omitted)"},
                         "privacy": {"type": "string", "enum": ["strict", "self-hosted", "standard", "offline"]}
@@ -146,7 +157,15 @@ fn tools_list() -> Value {
                 )
             }
         ]
-    })
+    });
+    if let Some(tools) = value.get_mut("tools").and_then(Value::as_array_mut) {
+        for tool in tools {
+            if let Some(obj) = tool.as_object_mut() {
+                obj.insert("annotations".to_owned(), tool_annotations());
+            }
+        }
+    }
+    value
 }
 
 fn input_schema(properties: Value, required: &[&str]) -> Value {
@@ -329,6 +348,7 @@ async fn run_verify(engine: &Engine, arguments: Value) -> Result<Value, String> 
         target,
         ecosystem: get("ecosystem"),
         repo,
+        version: get("version"),
     };
     let result = engine
         .verify(params)
@@ -342,7 +362,7 @@ async fn run_audit(engine: &Engine, arguments: Value) -> Result<Value, String> {
         .get("limit")
         .and_then(Value::as_u64)
         .map(|v| (v as usize).clamp(1, 100));
-    let (source, mut targets, limit) =
+    let (source, mut targets, limit, mut truncated_count) =
         if let Some(items) = arguments.get("packages").and_then(Value::as_array) {
             if items.is_empty() {
                 return Err("oss_audit requires at least one package".to_owned());
@@ -355,7 +375,7 @@ async fn run_audit(engine: &Engine, arguments: Value) -> Result<Value, String> {
                         .map_err(|e| format!("invalid package entry: {e}"))?,
                 );
             }
-            ("packages".to_owned(), targets, limit)
+            ("packages".to_owned(), targets, limit, 0)
         } else {
             let manifest_type = arguments
                 .get("manifest_type")
@@ -373,12 +393,20 @@ async fn run_audit(engine: &Engine, arguments: Value) -> Result<Value, String> {
                 ));
             }
             let limit = explicit_limit.unwrap_or(50);
-            let targets = crate::audit::parse_manifest_with_limit(manifest_type, content, limit)?;
-            (manifest_type.to_owned(), targets, limit)
+            let parsed = crate::audit::parse_manifest_counted(manifest_type, content, limit)?;
+            (
+                manifest_type.to_owned(),
+                parsed.targets,
+                limit,
+                parsed.truncated_count,
+            )
         };
-    targets.truncate(limit);
+    if targets.len() > limit {
+        truncated_count += targets.len() - limit;
+        targets.truncate(limit);
+    }
     let report = engine
-        .audit(source, targets)
+        .audit_with_truncated_count(source, targets, truncated_count)
         .await
         .map_err(|e| engine_error_text(&e))?;
     serde_json::to_value(&report).map_err(|e| e.to_string())

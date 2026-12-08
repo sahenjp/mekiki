@@ -138,11 +138,28 @@ pub async fn signal(
     package: &str,
     repo_slug: Option<&str>,
 ) -> Result<Option<DepsDevSignal>, ClientError> {
+    signal_for_version(cfg, cache, ecosystem, package, None, repo_slug).await
+}
+
+pub async fn signal_for_version(
+    cfg: &RuntimeConfig,
+    cache: &Cache,
+    ecosystem: &str,
+    package: &str,
+    version: Option<&str>,
+    repo_slug: Option<&str>,
+) -> Result<Option<DepsDevSignal>, ClientError> {
     if !online(cfg.privacy) {
         return Ok(None);
     }
     let eco = ecosystem.to_ascii_lowercase();
-    let key = format!("depsdev:{eco}:{package}:{}", repo_slug.unwrap_or_default());
+    let key = match version {
+        Some(v) => format!(
+            "depsdev:{eco}:{package}@{v}:{}",
+            repo_slug.unwrap_or_default()
+        ),
+        None => format!("depsdev:{eco}:{package}:{}", repo_slug.unwrap_or_default()),
+    };
     if let Some(v) = parse_cached::<Option<DepsDevSignal>>(cache, &key)? {
         return Ok(v);
     }
@@ -161,7 +178,10 @@ pub async fn signal(
         if let Ok(body) = c.get_json::<Value>(&url, None).await {
             found = true;
             out.earliest_published_at = earliest_published_at(&body);
-            if let Some(version) = default_version(&body) {
+            let selected = version
+                .map(str::to_owned)
+                .or_else(|| default_version(&body));
+            if let Some(version) = selected {
                 version_signal(&c, system, package, &version, &mut out).await;
             }
         }

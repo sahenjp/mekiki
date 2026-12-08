@@ -23,22 +23,24 @@ Run `oss_compare` on the top three to five candidates. Compare maintenance, depe
 
 ### Stage 3: Mandatory Anti-Slopsquatting Verification
 
-Run `oss_verify` for every repository or package that will be recommended. Require `PASS` for a production recommendation. Explain every `WARN`, and reject `FAIL`. Never invent download counts, dates, licenses, or CVE status. Never automatically run `npm install`, `cargo add`, or `pip install`. When a whole manifest or lockfile must be gated, run `oss_audit` (or `mekiki audit` on the CLI) to verify every dependency in one pass; manifests (`Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`) and lockfiles (`Cargo.lock`, `package-lock.json`, `requirements.txt`) are accepted, and `limit` caps the pass on large lockfiles.
+Run `oss_verify` for every repository or package that will be recommended. Require `PASS` for a production recommendation. Explain every `WARN`, and reject `FAIL`. Read the `recommended_action` field on each `VerifyReport` for the advisory next step (block, review, or proceed). Never invent download counts, dates, licenses, or CVE status. Never automatically run `npm install`, `cargo add`, or `pip install`. When a whole manifest or lockfile must be gated, run `oss_audit` (or `mekiki audit` on the CLI) to verify every dependency in one pass; manifests (`Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`) and lockfiles (`Cargo.lock`, `package-lock.json`, `requirements.txt`) are accepted, and `limit` caps the pass on large lockfiles.
 
 ## Direct MCP usage
 
-Call the six focused tools directly when the harness exposes MCP:
+Call the six focused tools directly when the harness exposes MCP. The server sends workflow `instructions` on `initialize` and marks every tool read-only in its `annotations`, so the selection workflow below can be enforced as a least-privilege, read-only session:
 
-- `oss_discover` for parallel discovery.
+- `oss_discover` for parallel discovery across GitHub, the official registry search endpoints (crates.io, npm, RubyGems), and Hacker News. It runs standalone at full strength with no self-hosted search backend configured.
 - `oss_compare` for batched repository and package comparison.
 - `oss_inspect` for deep, non-clone inspection of one repository.
-- `oss_verify` for the final anti-slopsquatting and fact-verification gate. It checks deprecated or yanked package status alongside slopsquatting, typosquatting (look-alike names), OSV advisories, OpenSSF Scorecard, license, and install-hook signals.
+- `oss_verify` for the final anti-slopsquatting and fact-verification gate. It checks deprecated or yanked package status alongside slopsquatting, typosquatting (look-alike names), OSV advisories, OpenSSF Scorecard, license, and install-hook signals, and returns a `recommended_action` with the report.
 - `oss_alternatives` for maintained replacements of legacy, archived, or bloated libraries.
 - `oss_audit` for one-pass verification of every dependency in a manifest or lockfile. Pass the manifest text inline; the tool never reads filesystem paths over MCP. On the CLI, `mekiki audit <manifest> --sarif <path>` writes a SARIF 2.1.0 report for CI code scanning.
 
 `mekiki hook` (CLI only) is the mechanical net under these tools: `mekiki setup --hook` prints a Claude Code `PreToolUse` registration snippet for `~/.claude/settings.json`, and the hook itself parses install commands before the shell runs them, blocking typosquatted or unknown packages with exit code 2. It is defense in depth on top of `oss_verify`, not a replacement.
 
 For a shareable deliverable, `mekiki report` or `mekiki compare --html report.html` writes a self-contained HTML comparison report.
+
+Keep the binary current with `mekiki update --check` (report only) and `mekiki update --yes` (download and apply after verifying the published SHA-256 checksum). The self-update is CLI-only; no MCP tool can trigger it.
 
 The tools use the `standard`, `strict`, `self-hosted`, or `offline` privacy profile as appropriate. Pass only cleaned, abstract queries.
 
@@ -57,9 +59,10 @@ python3 "<skill_dir>/scripts/mekiki_bridge.py" inspect --repo owner/repo --json
 python3 "<skill_dir>/scripts/mekiki_bridge.py" verify --repo owner/repo --json
 python3 "<skill_dir>/scripts/mekiki_bridge.py" alternatives --target owner/repo --language Rust --json
 python3 "<skill_dir>/scripts/mekiki_bridge.py" compare --repo owner/repo --repo owner/other --html report.html
+python3 "<skill_dir>/scripts/mekiki_bridge.py" audit Cargo.lock --json
 ```
 
-The bridge supports `alternatives` and `compare --html` in the CLI fallback. It first tries the localhost daemon and falls back to the `mekiki` binary. Treat transport errors as unverified evidence.
+The bridge supports `alternatives`, `compare --html`, and `audit` in the CLI fallback. It first tries the localhost daemon and falls back to the `mekiki` binary. Treat transport errors as unverified evidence.
 
 ## Output template
 

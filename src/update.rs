@@ -1,0 +1,533 @@
+use crate::config::{PrivacyProfile, RuntimeConfig};
+use crate::security::{SafeHttpClient, scrub_secrets};
+use serde::Serialize;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
+
+const RELEASE_API: &str = "https://api.github.com/repos/sahenjp/mekiki/releases/latest";
+const RELEASE_DOWNLOAD_BASE: &str = "https://github.com/sahenjp/mekiki/releases/download";
+const MAX_DOWNLOAD_BYTES: usize = 32 * 1024 * 1024;
+const ALLOWED_DOWNLOAD_HOSTS: &[&str] = &[
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ReleaseCheck {
+    pub current_version: String,
+    pub tag_name: String,
+    pub latest_version: String,
+    pub html_url: String,
+    pub update_available: bool,
+}
+
+pub fn parse_version_tuple(tag: &str) -> Option<(u64, u64, u64)> {
+    let core = tag
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .split(['+', '-'])
+        .next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+pub fn is_newer(current: &str, candidate: &str) -> bool {
+    match (parse_version_tuple(current), parse_version_tuple(candidate)) {
+        (Some(current), Some(candidate)) => candidate > current,
+        _ => false,
+    }
+}
+
+pub fn current_release_target() -> Option<(&'static str, &'static str)> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        return Some(("x86_64-unknown-linux-gnu", "tar.gz"));
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        return Some(("aarch64-unknown-linux-gnu", "tar.gz"));
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        return Some(("aarch64-apple-darwin", "tar.gz"));
+    }
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        return Some(("x86_64-pc-windows-msvc", "zip"));
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
+fn valid_release_tag(tag: &str) -> bool {
+    let core = tag
+        .strip_prefix('v')
+        .or_else(|| tag.strip_prefix('V'))
+        .unwrap_or(tag);
+    let parts: Vec<&str> = core.split('.').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
+pub fn verify_sha256_manifest(
+    checksums: &str,
+    filename: &str,
+    actual_hex: &str,
+) -> Result<(), String> {
+    let actual = actual_hex.trim().to_ascii_lowercase();
+    if actual.len() != 64 || !actual.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("internal error: computed SHA-256 is malformed".to_owned());
+    }
+    for line in checksums.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let mut parts = line.split_whitespace();
+        let Some(expected) = parts.next() else {
+            continue;
+        };
+        let Some(name) = parts.next() else { continue };
+        let name = name.strip_prefix('*').unwrap_or(name);
+        if name != filename {
+            continue;
+        }
+        if expected.len() == 64
+            && expected.bytes().all(|b| b.is_ascii_hexdigit())
+            && expected.eq_ignore_ascii_case(&actual)
+        {
+            return Ok(());
+        }
+        return Err(format!("SHA-256 mismatch for {filename}; refusing update"));
+    }
+    Err(format!(
+        "SHA256SUMS.txt does not contain an entry for {filename}; refusing update"
+    ))
+}
+
+pub async fn check_latest_release(cfg: &RuntimeConfig) -> Result<ReleaseCheck, String> {
+    if cfg.privacy == PrivacyProfile::Offline {
+        return Err(
+            "offline privacy profile: update check requires network access; rerun with a non-offline privacy profile or use `cargo install mekiki`"
+                .to_owned(),
+        );
+    }
+    let client = SafeHttpClient::new(cfg.search_url.as_deref()).map_err(|e| {
+        format!(
+            "update client setup failed: {}",
+            scrub_secrets(&e.to_string())
+        )
+    })?;
+    let body = client
+        .get_json::<Value>(RELEASE_API, None)
+        .await
+        .map_err(|e| {
+            format!(
+                "failed to check latest release: {}",
+                scrub_secrets(&e.to_string())
+            )
+        })?;
+    let tag_name = body
+        .get("tag_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "latest release response did not contain tag_name".to_owned())?
+        .to_owned();
+    let html_url = body
+        .get("html_url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| s.starts_with("https://github.com/sahenjp/mekiki/releases/"))
+        .unwrap_or("https://github.com/sahenjp/mekiki/releases/latest")
+        .to_owned();
+    let current_version = env!("CARGO_PKG_VERSION").to_owned();
+    let latest_version = tag_name.trim_start_matches(['v', 'V']).to_owned();
+    let update_available = is_newer(&current_version, &tag_name);
+    Ok(ReleaseCheck {
+        current_version,
+        tag_name,
+        latest_version,
+        html_url,
+        update_available,
+    })
+}
+
+fn update_download_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            let host = attempt
+                .url()
+                .host_str()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if ALLOWED_DOWNLOAD_HOSTS.contains(&host.as_str()) {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }))
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(60))
+        .user_agent(concat!("mekiki/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| format!("update download client setup failed: {e}"))
+}
+
+async fn download_capped(
+    client: &reqwest::Client,
+    url: &str,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    let mut response = client.get(url).send().await.map_err(|e| {
+        format!(
+            "failed to download {label}: {}",
+            scrub_secrets(&e.to_string())
+        )
+    })?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "failed to download {label}: HTTP {}",
+            response.status()
+        ));
+    }
+    if response
+        .content_length()
+        .is_some_and(|n| n as usize > MAX_DOWNLOAD_BYTES)
+    {
+        return Err(format!("{label} exceeds 32 MiB download limit"));
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| format!("failed to read {label}: {}", scrub_secrets(&e.to_string())))?
+    {
+        if out.len().saturating_add(chunk.len()) > MAX_DOWNLOAD_BYTES {
+            return Err(format!("{label} exceeds 32 MiB download limit"));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Result<Self, String> {
+        let base = std::env::temp_dir();
+        for attempt in 0..100u32 {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let path = base.join(format!(
+                "{prefix}-{}-{nonce:x}-{attempt}",
+                std::process::id()
+            ));
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("failed to create temporary directory: {e}")),
+            }
+        }
+        Err("failed to allocate a temporary directory".to_owned())
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn binary_name() -> &'static str {
+    if cfg!(windows) {
+        "mekiki.exe"
+    } else {
+        "mekiki"
+    }
+}
+
+fn archive_path_status(path: &Path) -> Result<bool, String> {
+    let mut saw_binary = false;
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(part) => saw_binary = part == std::ffi::OsStr::new(binary_name()),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "archive member `{}` is unsafe (path traversal or absolute path)",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(saw_binary && path.file_name() == Some(std::ffi::OsStr::new(binary_name())))
+}
+
+fn read_binary_limited(reader: impl Read) -> Result<Vec<u8>, String> {
+    let mut limited = reader.take((MAX_DOWNLOAD_BYTES + 1) as u64);
+    let mut out = Vec::new();
+    limited
+        .read_to_end(&mut out)
+        .map_err(|e| format!("failed to read archived binary: {e}"))?;
+    if out.len() > MAX_DOWNLOAD_BYTES {
+        return Err("extracted binary exceeds 32 MiB limit".to_owned());
+    }
+    if out.is_empty() {
+        return Err("extracted binary is empty".to_owned());
+    }
+    Ok(out)
+}
+
+fn write_extracted_binary(bytes: &[u8], dir: &Path) -> Result<PathBuf, String> {
+    let out = dir.join(binary_name());
+    fs::write(&out, bytes).map_err(|e| format!("failed to write extracted binary: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&out, fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("failed to mark extracted binary executable: {e}"))?;
+    }
+    Ok(out)
+}
+
+fn extract_tar_gz(archive: &[u8], dir: &Path) -> Result<PathBuf, String> {
+    let decoder = flate2::read::GzDecoder::new(std::io::Cursor::new(archive));
+    let mut archive = tar::Archive::new(decoder);
+    let entries = archive
+        .entries()
+        .map_err(|e| format!("failed to read release archive: {e}"))?;
+    for entry in entries {
+        let mut entry = entry.map_err(|e| format!("failed to read release archive: {e}"))?;
+        let path = entry
+            .path()
+            .map_err(|e| format!("failed to read archive member path: {e}"))?
+            .into_owned();
+        if !archive_path_status(&path)? {
+            continue;
+        }
+        if !entry.header().entry_type().is_file() {
+            return Err(format!(
+                "archive member `{}` is not a regular file",
+                path.display()
+            ));
+        }
+        let bytes = read_binary_limited(&mut entry)?;
+        return write_extracted_binary(&bytes, dir);
+    }
+    Err("release archive did not contain the mekiki binary".to_owned())
+}
+
+fn zip_raw_path_is_unsafe(name: &str) -> bool {
+    name.starts_with(['/', '\\'])
+        || name.as_bytes().get(1) == Some(&b':')
+        || name.split(['/', '\\']).any(|part| part == "..")
+}
+
+fn extract_zip(archive: &[u8], dir: &Path) -> Result<PathBuf, String> {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(archive))
+        .map_err(|e| format!("failed to read release archive: {e}"))?;
+    for index in 0..archive.len() {
+        let mut file = archive
+            .by_index(index)
+            .map_err(|e| format!("failed to read release archive: {e}"))?;
+        let raw_name = file
+            .name()
+            .map(|n| n.into_owned())
+            .unwrap_or_else(|_| "<invalid>".to_owned());
+        if zip_raw_path_is_unsafe(&raw_name) {
+            return Err(format!(
+                "archive member `{raw_name}` is unsafe (path traversal or absolute path)"
+            ));
+        }
+        let path = file
+            .enclosed_name()
+            .ok_or_else(|| format!("archive member `{raw_name}` is unsafe"))?;
+        if !archive_path_status(&path)? {
+            continue;
+        }
+        if !file.is_file() {
+            return Err(format!(
+                "archive member `{}` is not a regular file",
+                path.display()
+            ));
+        }
+        let bytes = read_binary_limited(&mut file)?;
+        return write_extracted_binary(&bytes, dir);
+    }
+    Err("release archive did not contain the mekiki binary".to_owned())
+}
+
+fn install_guidance() -> &'static str {
+    "Install manually with `cargo install mekiki` or `cargo binstall mekiki`."
+}
+
+fn replace_error(target: &Path, action: &str, error: std::io::Error) -> String {
+    format!(
+        "failed to {action} `{}`: {error}. {}",
+        target.display(),
+        install_guidance()
+    )
+}
+
+#[cfg(unix)]
+fn replace_current_exe(new_binary: &Path) -> Result<PathBuf, String> {
+    let target =
+        std::env::current_exe().map_err(|e| format!("failed to locate current executable: {e}"))?;
+    let dir = target
+        .parent()
+        .ok_or_else(|| "current executable has no parent directory".to_owned())?;
+    let tmp = dir.join(format!(".mekiki-update-{}", std::process::id()));
+    fs::copy(new_binary, &tmp).map_err(|e| replace_error(&target, "stage update beside", e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)) {
+            let _ = fs::remove_file(&tmp);
+            return Err(replace_error(&target, "mark update executable for", e));
+        }
+    }
+    if let Err(e) = fs::rename(&tmp, &target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(replace_error(&target, "replace", e));
+    }
+    Ok(target)
+}
+
+#[cfg(windows)]
+fn replace_current_exe(new_binary: &Path) -> Result<PathBuf, String> {
+    let target =
+        std::env::current_exe().map_err(|e| format!("failed to locate current executable: {e}"))?;
+    let old = target.with_file_name(format!(
+        "{}.old",
+        target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("mekiki.exe")
+    ));
+    if old.exists() {
+        fs::remove_file(&old).map_err(|e| replace_error(&old, "remove previous backup", e))?;
+    }
+    fs::rename(&target, &old).map_err(|e| replace_error(&target, "move current executable", e))?;
+    if let Err(e) = fs::copy(new_binary, &target) {
+        let _ = fs::rename(&old, &target);
+        return Err(replace_error(&target, "install updated executable", e));
+    }
+    Ok(target)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn replace_current_exe(_new_binary: &Path) -> Result<PathBuf, String> {
+    Err(format!(
+        "self-update is unsupported on this platform. {}",
+        install_guidance()
+    ))
+}
+
+pub async fn apply_update(release: &ReleaseCheck) -> Result<PathBuf, String> {
+    let Some((target, archive_ext)) = current_release_target() else {
+        return Err(format!(
+            "self-update is unsupported for this OS/architecture. {}",
+            install_guidance()
+        ));
+    };
+    let tag = release.tag_name.trim();
+    if !valid_release_tag(tag) {
+        return Err(format!(
+            "release tag `{tag}` is not a strict vMajor.Minor.Patch CalVer tag; refusing update"
+        ));
+    }
+    let filename = format!("mekiki-{tag}-{target}.{archive_ext}");
+    let base = format!("{RELEASE_DOWNLOAD_BASE}/{tag}");
+    let archive_url = format!("{base}/{filename}");
+    let sums_url = format!("{base}/SHA256SUMS.txt");
+    let client = update_download_client()?;
+    let (archive, sums) = tokio::join!(
+        download_capped(&client, &archive_url, &filename),
+        download_capped(&client, &sums_url, "SHA256SUMS.txt")
+    );
+    let archive = archive?;
+    let sums = sums?;
+    let sums =
+        String::from_utf8(sums).map_err(|_| "SHA256SUMS.txt is not valid UTF-8".to_owned())?;
+    let digest = Sha256::digest(&archive);
+    verify_sha256_manifest(&sums, &filename, &hex::encode(digest))?;
+
+    let temp = TempDir::new("mekiki-update")?;
+    let extracted = if archive_ext == "zip" {
+        extract_zip(&archive, &temp.path)?
+    } else {
+        extract_tar_gz(&archive, &temp.path)?
+    };
+    replace_current_exe(&extracted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_version_tuple_accepts_calver_and_prefixed_semver() {
+        assert_eq!(parse_version_tuple("0.4.0"), Some((0, 4, 0)));
+        assert_eq!(parse_version_tuple("v2026.12.4"), Some((2026, 12, 4)));
+        assert_eq!(parse_version_tuple("2027.1.0"), Some((2027, 1, 0)));
+        assert_eq!(parse_version_tuple("1.2"), None);
+        assert_eq!(parse_version_tuple("1.2.x"), None);
+        assert_eq!(parse_version_tuple("1.2.3.4"), None);
+        assert!(valid_release_tag("v2026.12.4"));
+        assert!(!valid_release_tag("v2026.12.4+../../evil"));
+        assert!(!valid_release_tag("v2026.12.4-rc.1"));
+    }
+
+    #[test]
+    fn is_newer_orders_old_semver_and_calver() {
+        assert!(is_newer("0.4.0", "2026.12.0"));
+        assert!(is_newer("2026.12.0", "2026.12.4"));
+        assert!(is_newer("2026.12.4", "v2027.1.0"));
+        assert!(!is_newer("2026.12.4", "2026.12.4"));
+        assert!(!is_newer("2026.12.4", "2026.12.3"));
+        assert!(!is_newer("bad", "2026.12.4"));
+    }
+
+    #[test]
+    fn verify_sha256_manifest_accepts_exact_matching_entry() {
+        let hash = "a".repeat(64);
+        let manifest = format!(
+            "{}  mekiki-v2026.12.4-x86_64-unknown-linux-gnu.tar.gz\n",
+            hash
+        );
+        assert!(
+            verify_sha256_manifest(
+                &manifest,
+                "mekiki-v2026.12.4-x86_64-unknown-linux-gnu.tar.gz",
+                &hash
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn verify_sha256_manifest_rejects_mismatch_missing_entry_and_bad_hash() {
+        let good = "a".repeat(64);
+        let bad = "b".repeat(64);
+        let file = "mekiki-v2026.12.4-x86_64-unknown-linux-gnu.tar.gz";
+        let manifest = format!("{good}  {file}\n");
+        assert!(verify_sha256_manifest(&manifest, file, &bad).is_err());
+        assert!(verify_sha256_manifest(&manifest, "other.tar.gz", &good).is_err());
+        assert!(verify_sha256_manifest(&manifest, file, "not-a-hash").is_err());
+    }
+}

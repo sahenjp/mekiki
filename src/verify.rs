@@ -3,6 +3,7 @@ use crate::clients::{
 };
 use crate::config::Policy;
 use crate::scoring::{days_old, license_is_copyleft};
+use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,7 +37,7 @@ pub struct VerifyCheck {
     pub detail: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct VerifyReport {
     pub target: String,
     pub ecosystem: String,
@@ -45,6 +46,35 @@ pub struct VerifyReport {
     pub checks: Vec<VerifyCheck>,
     pub risk_flags: Vec<String>,
     pub summary: String,
+}
+
+pub fn recommended_action_for_status(status: VerifyStatus) -> &'static str {
+    match status {
+        VerifyStatus::Pass => "install",
+        VerifyStatus::Warn => "review_warnings",
+        VerifyStatus::Fail => "reject",
+    }
+}
+
+impl Serialize for VerifyReport {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let mut state = serializer.serialize_struct("VerifyReport", 8)?;
+        state.serialize_field("target", &self.target)?;
+        state.serialize_field("ecosystem", &self.ecosystem)?;
+        state.serialize_field("resolved_repo", &self.resolved_repo)?;
+        state.serialize_field("status", &self.status)?;
+        state.serialize_field(
+            "recommended_action",
+            recommended_action_for_status(self.status),
+        )?;
+        state.serialize_field("checks", &self.checks)?;
+        state.serialize_field("risk_flags", &self.risk_flags)?;
+        state.serialize_field("summary", &self.summary)?;
+        state.end()
+    }
 }
 
 pub struct VerificationInput<'a> {
@@ -95,14 +125,49 @@ fn typosquatting_candidate<'a>(input: &'a VerificationInput<'a>) -> &'a str {
     }
 }
 
+fn established_historical_package(input: &VerificationInput<'_>) -> bool {
+    let Some(registry) = input.registry.filter(|r| r.exists) else {
+        return false;
+    };
+    let enough_downloads = registry.downloads_total.is_some_and(|d| d >= 1_000_000)
+        || registry.downloads_recent.is_some_and(|d| d >= 50_000);
+    if !enough_downloads {
+        return false;
+    }
+    registry
+        .created_at
+        .as_deref()
+        .or_else(|| input.deps.and_then(|d| d.earliest_published_at.as_deref()))
+        .and_then(|d| days_old(Some(d)))
+        .is_some_and(|age| age >= 365)
+}
+
 fn typosquatting_check(input: &VerificationInput<'_>) -> (VerifyCheck, bool) {
     let package = typosquatting_candidate(input).trim();
-    if let Some(close) = crate::typosquat::find_typosquat_target(input.ecosystem, package) {
+    if let Some(matched) = crate::typosquat::find_typosquat_match(input.ecosystem, package) {
+        if matched.kind == crate::typosquat::TyposquatMatchKind::EditDistance
+            && established_historical_package(input)
+        {
+            return (
+                check(
+                    "typosquatting",
+                    VerifyStatus::Pass,
+                    format!(
+                        "edit-distance resemblance to `{}` suppressed for established package",
+                        matched.target
+                    ),
+                ),
+                false,
+            );
+        }
         return (
             check(
                 "typosquatting",
                 VerifyStatus::Warn,
-                format!("package name closely resembles popular package `{close}`"),
+                format!(
+                    "package name closely resembles popular package `{}`",
+                    matched.target
+                ),
             ),
             true,
         );

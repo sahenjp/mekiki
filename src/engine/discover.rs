@@ -44,7 +44,7 @@ impl Engine {
         let limit = params.limit.unwrap_or(10).clamp(1, MAX_DISCOVER_LIMIT);
         let fetch = (limit.saturating_mul(2)).min(100);
 
-        let (gh, hn_hits, web) = tokio::join!(
+        let (gh, hn_hits, web, registry_slugs) = tokio::join!(
             clients::github::search_repos(
                 &self.cfg,
                 &self.cache,
@@ -60,6 +60,13 @@ impl Engine {
                 params.language.as_deref(),
                 limit
             ),
+            clients::registries::search_registry_slugs(
+                &self.cfg,
+                &self.cache,
+                params.language.as_deref(),
+                &query,
+                RUSTXNG_SLUG_BACKFILL,
+            ),
         );
 
         let mut warnings = Vec::new();
@@ -69,6 +76,7 @@ impl Engine {
         let mut summaries = unwrap_client(gh, "github search", &mut warnings);
         let hn_mentions = unwrap_client(hn_hits, "hn search", &mut warnings);
         let web_hits = unwrap_client(web, "web search", &mut warnings);
+        let registry_slugs = unwrap_client(registry_slugs, "registry search", &mut warnings);
 
         let mut details_map: HashMap<String, RepoDetails> = HashMap::new();
         if self.cfg.privacy != PrivacyProfile::Offline {
@@ -81,8 +89,11 @@ impl Engine {
             for d in backfill_repo_details(
                 &self.cfg,
                 &self.cache,
-                &web_hits,
-                &hn_mentions,
+                BackfillSources {
+                    registry_slugs: &registry_slugs,
+                    web_hits: &web_hits,
+                    hn_mentions: &hn_mentions,
+                },
                 &mut seen,
                 backfill_language,
                 &mut warnings,
@@ -173,15 +184,23 @@ impl Engine {
             .as_deref()
             .or_else(|| target_summary.as_ref().and_then(|s| s.language.as_deref()));
         let fetch = (limit.saturating_mul(3)).min(100);
-        let (gh, hn_hits, web) = tokio::join!(
+        let (gh, hn_hits, web, registry_slugs) = tokio::join!(
             clients::github::search_repos(&self.cfg, &self.cache, &gh_query, lang, fetch),
             clients::hn::search(&self.cfg, &self.cache, &mention_query, limit),
             clients::rustxng::search(&self.cfg, &self.cache, &mention_query, lang, limit),
+            clients::registries::search_registry_slugs(
+                &self.cfg,
+                &self.cache,
+                lang,
+                &mention_query,
+                RUSTXNG_SLUG_BACKFILL,
+            ),
         );
 
         let mut summaries = unwrap_client(gh, "github search", &mut warnings);
         let hn_mentions = unwrap_client(hn_hits, "hn search", &mut warnings);
         let web_hits = unwrap_client(web, "web search", &mut warnings);
+        let registry_slugs = unwrap_client(registry_slugs, "registry search", &mut warnings);
 
         let mut seen_slugs: HashSet<String> = HashSet::new();
         summaries.retain(|s| {
@@ -199,8 +218,11 @@ impl Engine {
             for d in backfill_repo_details(
                 &self.cfg,
                 &self.cache,
-                &web_hits,
-                &hn_mentions,
+                BackfillSources {
+                    registry_slugs: &registry_slugs,
+                    web_hits: &web_hits,
+                    hn_mentions: &hn_mentions,
+                },
                 &mut seen,
                 backfill_language,
                 &mut warnings,
@@ -266,13 +288,21 @@ fn push_backfill_slug(slug: &str, seen: &mut HashSet<String>, extra: &mut Vec<St
     }
 }
 
-fn backfill_slugs(
-    web_hits: &[SearchHit],
-    hn_mentions: &[HnMention],
-    seen: &mut HashSet<String>,
-) -> Vec<String> {
+struct BackfillSources<'a> {
+    registry_slugs: &'a [String],
+    web_hits: &'a [SearchHit],
+    hn_mentions: &'a [HnMention],
+}
+
+fn backfill_slugs(sources: &BackfillSources<'_>, seen: &mut HashSet<String>) -> Vec<String> {
     let mut extra = Vec::new();
-    for hit in web_hits {
+    for slug in sources.registry_slugs {
+        if extra.len() >= RUSTXNG_SLUG_BACKFILL {
+            break;
+        }
+        push_backfill_slug(slug, seen, &mut extra);
+    }
+    for hit in sources.web_hits {
         if extra.len() >= RUSTXNG_SLUG_BACKFILL {
             break;
         }
@@ -280,7 +310,7 @@ fn backfill_slugs(
             push_backfill_slug(slug, seen, &mut extra);
         }
     }
-    for mention in hn_mentions {
+    for mention in sources.hn_mentions {
         if extra.len() >= RUSTXNG_SLUG_BACKFILL {
             break;
         }
@@ -294,13 +324,12 @@ fn backfill_slugs(
 async fn backfill_repo_details(
     cfg: &RuntimeConfig,
     cache: &Arc<Cache>,
-    web_hits: &[SearchHit],
-    hn_mentions: &[HnMention],
+    sources: BackfillSources<'_>,
     seen: &mut HashSet<String>,
     language: Option<&str>,
     warnings: &mut Vec<String>,
 ) -> Vec<RepoDetails> {
-    let extra = backfill_slugs(web_hits, hn_mentions, seen);
+    let extra = backfill_slugs(&sources, seen);
     if extra.is_empty() {
         return Vec::new();
     }

@@ -2,7 +2,34 @@
 
 ## [Unreleased]
 
-## 0.4.0
+## 2026.12.4
+
+### Changed
+
+- Switched to Semver-compatible CalVer versioning (`YYYY.M.PATCH`, for example `2026.12.4`). The date fields carry the release date, and the patch field bumps within a month: `v2026.12.4` -> `v2027.1.0`. The JSON output contract in `docs/SCHEMA.md` keeps its own independent version and additive, non-breaking compatibility policy.
+- Red Team A/B security and accuracy hardening: adversarial review passes over the verification pipeline, the hook parser, the DLP layer, and inbound sanitization tightened thresholds, closed parsing gaps, and removed false verdicts without loosening any block.
+
+### Added
+
+- RustXNG-free registry discovery: `discover` and `oss_discover` now query the official crates.io, npm, and RubyGems search endpoints in parallel with GitHub and Hacker News, so full-strength discovery works standalone with no self-hosted search backend configured.
+- AI-friendly MCP: the server sends `instructions` on `initialize`, annotates every tool with a read-only `annotations` block in `tools/list`, and `VerifyReport` gains a `recommended_action` field telling the agent what to do next (block the install, review the warnings, or proceed).
+- `mekiki update`: CLI-only self-update. `--check` reports the latest available release, `--yes` downloads and applies it after verifying the published SHA-256 checksum. There is no update path over MCP.
+- `llms.txt`: an LLM-friendly project index at the repository root for coding agents.
+- Public `AGENTS.md`: neutral contributor and coding-agent guidelines covering project layout, required verification commands, security invariants, versioning, and docs sync.
+- `mekiki hook` hardening: recursive shell indirection analysis for `$(...)`, backticks, `sh -c`, `eval`, `{...}` and `(...)` groups, `command`, `exec`, and `xargs` wrappers; raw-token checks for `@https://` and `npm:`-style alias specifiers; case-insensitive environment-variable handling; blocking of `npm config set` and `pip config set` registry-poisoning commands; and parsing of `bun i`, `pnpm i`, `yarn global add`, `deno add` (npm specifiers), `pip3.x`, and `python3.x -m pip` install forms.
+- Version-pinned lockfile verification through deps.dev, with Cargo renamed dependencies and workspace/target-scoped dependencies resolved to their canonical crates.io names.
+- Expanded lockfile support in `mekiki audit` and `oss_audit`: `pnpm-lock.yaml`, `yarn.lock`, `uv.lock`, `poetry.lock`, `composer.json`, `composer.lock`, and `Gemfile.lock` alongside the existing manifest and lockfile formats.
+- Truncation reporting: when an audit is capped by `limit`, the report exposes `truncated_count` with the number of unverified remaining packages.
+- Slash-containing package names are routed to registries that use path-shaped names (Packagist `vendor/package`, Go module paths) instead of being rejected.
+- Combosquatting detection: package names that embed popular brands or well-known names in compound form are flagged alongside typosquats.
+- Unicode homoglyph detection: package names using look-alike Unicode characters (for example Cyrillic letters in Latin-looking names) are flagged before installation.
+- Go, Packagist, and NuGet registry entries now report the oldest published version's `created_at` as the package creation date, improving slopsquatting age checks on those ecosystems.
+- Automatic pruning of expired rows from the local SQLite cache, so the cache no longer grows without bound.
+- The MCP stdio transport enforces a 1 MiB line cap and rejects oversized lines instead of buffering them.
+- DLP hardening: hex-encoded secret detection, Basic authentication credential patterns, IPv6 unique-local addresses, and IPv4 CGNAT ranges are blocked in outbound queries.
+- The Python bridge (`skills/mekiki/scripts/mekiki_bridge.py`) supports the `audit` subcommand in both daemon and CLI fallback modes.
+
+## 2026.12.3
 
 ### Security
 
@@ -15,7 +42,7 @@
 - Expanded the typosquatting detection in `src/typosquat.rs`: curated popular-package dictionaries for all seven ecosystems, name normalization (separator folding, lowercase), and OSA (Optimal String Alignment, restricted Damerau-Levenshtein) distance with adjacent transposition cost 1 under length-scaled thresholds, so single transpositions and one- or two-edit look-alikes of popular packages are caught.
 - `mekiki audit` and `oss_audit` now accept lockfiles and requirement files: `Cargo.lock`, `package-lock.json`, and `requirements.txt` alongside the existing manifests, with `[tool.poetry.dependencies]` support in `pyproject.toml`. Over MCP, `oss_audit` takes either `manifest_type` plus `manifest_content` (up to 256 KiB) or an inline `packages` list of up to 100 `{ecosystem, package}` pairs, and the optional `limit` argument caps the pass (1 to 100 over MCP, 1 to 200 for `mekiki audit --limit`, default 50 on both surfaces).
 
-## 0.3.0
+## 2026.12.2
 
 ### Added
 
@@ -25,7 +52,7 @@
 - `docs/SCHEMA.md`: the versioned JSON output contract for CLI `--json` and all MCP tools, including the SARIF mapping and the semantic-versioning compatibility policy.
 - Homebrew formula template (`packaging/homebrew/mekiki.rb.tmpl`) and an opt-in release job that publishes the rendered formula to the tap configured in `vars.HOMEBREW_TAP_REPO`.
 
-## 0.2.1
+## 2026.12.1
 
 ### Added
 
@@ -60,7 +87,7 @@
 - Hardened daemon token handling with fail-closed token path resolution (no shared temp-dir fallback) and Unix `O_NOFOLLOW` token file opening.
 - JSON-RPC 2.0 batch handling rejects empty or oversized batches (over 32 items) with `-32600`.
 
-## 0.2.0
+## 2026.12.0
 
 - Updated `rusqlite` to use patched SQLite bindings and replaced `chrono` timestamp handling with stdlib UTC date parsing.
 - `mekiki setup --client all|claude-code|codex|cursor|claude-desktop` now prints ready-to-paste MCP setup snippets. It never edits client configuration files.

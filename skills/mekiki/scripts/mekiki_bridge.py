@@ -139,6 +139,8 @@ def make_parser() -> argparse.ArgumentParser:
     inspect.add_argument("--repo"); inspect.add_argument("--topic"); inspect.add_argument("--file", action="append", default=[]); inspect.add_argument("values", nargs="*")
     verify = sub.add_parser("verify"); _add_common(verify)
     verify.add_argument("--repo"); verify.add_argument("--ecosystem"); verify.add_argument("--package"); verify.add_argument("values", nargs="*")
+    audit = sub.add_parser("audit"); _add_common(audit)
+    audit.add_argument("path", nargs="?"); audit.add_argument("--sarif"); audit.add_argument("--limit", type=int)
     health_parser = sub.add_parser("health")
     health_parser.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     return parser
@@ -198,6 +200,11 @@ def _cli_command(exe: str, args: argparse.Namespace) -> list[str]:
             if value is not None: command += ["--" + key, str(value)]
         if args.target is not None: command += ["--target", args.target]
         command += args.values
+    elif args.command == "audit":
+        if args.sarif is not None: command += ["--sarif", args.sarif]
+        if args.limit is not None: command += ["--limit", str(args.limit)]
+        if args.privacy is not None: command += ["--privacy", args.privacy]
+        if args.path is not None: command.append(args.path)
     else:
         if args.repo is not None: command += ["--repo", args.repo]
         for key in ("topic", "ecosystem", "package"):
@@ -217,7 +224,8 @@ def main() -> int:
         print(json.dumps(data, ensure_ascii=False)); return 0
     status = health(url)
     html_report = args.command == "compare" and getattr(args, "html", None) is not None
-    if status is not None and not html_report:
+    cli_only = html_report or args.command == "audit"
+    if status is not None and not cli_only:
         if status.get("api_version") != 1: print("warning: daemon api_version is not 1; trying CLI fallback", file=sys.stderr)
         else: return call_daemon(url, args.command, _arguments(args))
     exe = binary()

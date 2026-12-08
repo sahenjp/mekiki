@@ -14,23 +14,124 @@
 
 [日本語](README.md) | English
 
-mekiki is a zero-leakage OSS firewall and a pre-install gate for coding agents. Outbound DLP and prompt-injection quarantine keep secrets in, and `mekiki hook` blocks install commands that carry typosquatted or nonexistent (slopsquatted) packages before the shell ever sees them. Discovery, comparison, and auditing run against GitHub, package registries, deps.dev, and Hacker News live, so agents pick libraries on verified facts instead of memory. The name comes from the Japanese word "目利き" (a connoisseur's eye for judging quality).
+AI coding agents sometimes get package installs wrong: they invent package names that do not exist, or mistype real ones. Those names are often already registered by attackers, and installing them can hand over your API keys or even your keystrokes.
 
-It works as an MCP server, a CLI, or an Agent Skill (`skills/mekiki`).
+**mekiki** checks every name against the real package registry before anything is installed, and automatically stops the install when something looks wrong. It never sends your code or secrets anywhere. The name comes from the Japanese word "mekiki" (目利き), a connoisseur's eye for judging quality.
 
-## What it does
+It works as a standalone CLI, as an MCP server, and as an Agent Skill. It supports seven ecosystems: npm, crates (Rust), PyPI, RubyGems, Go, Packagist, and NuGet.
 
-| Command | MCP tool | What you get |
+## Let your AI agent install it (copy & paste)
+
+Already using an AI coding agent such as Claude Code, Codex, or Cursor? No setup needed on your side. Copy the prompt below and paste it straight into your agent. It will install mekiki, verify the installation, register the MCP server, and wire up automatic install blocking (the PreToolUse hook) for you.
+
+```text
+Install mekiki (https://github.com/sahenjp/mekiki) into this environment, as follows.
+
+1. Install (stop at the first method that succeeds):
+   a. cargo binstall mekiki
+   b. If that fails: cargo install mekiki
+   c. If that also fails: download the binary for this OS and architecture from
+      https://github.com/sahenjp/mekiki/releases/latest and place it on the PATH
+2. Run mekiki doctor and report any errors it finds.
+3. Run mekiki setup --client claude-code and apply the printed MCP config snippet
+   to your client configuration file (use --client codex for Codex, or
+   --client cursor for Cursor).
+4. Run mekiki setup --hook and apply the printed PreToolUse hook config as well.
+   From then on, package install commands are checked before they run.
+5. Finally run echo 'npm install lodahs' | mekiki hook and confirm that it is
+   blocked with exit code 2, then report the result.
+```
+
+## When does it help?
+
+**1. It automatically blocks fake packages the moment an AI tries to install them**
+
+When an AI tries to run something like `npm install lodahs`, mekiki steps in first, judges the name to be a likely typosquat (a malicious look-alike of the popular `lodash`), and blocks the install:
+
+```console
+$ echo 'npm install lodahs' | mekiki hook
+Blocked package installation:
+- npm/lodahs: typosquatting_suspected
+$ echo $?
+2
+```
+
+Register it once with `mekiki setup --hook` and every install command is checked automatically from then on.
+
+**2. It compares candidate libraries side by side with real data**
+
+Instead of asking "which async library should I use in Rust?", you can see candidates lined up with real numbers: stars, license, latest release, download counts, and vulnerability counts, all fetched live from GitHub and the registries.
+
+```console
+$ mekiki compare tokio-rs/tokio BurntSushi/rust-csv
+```
+
+**3. It checks a whole project's dependencies at once**
+
+Hand it a dependency file such as `Cargo.lock` or `package-lock.json` and it verifies every package listed in it. Wire it into CI and your dependency safety check runs itself.
+
+```console
+$ mekiki audit Cargo.lock
+```
+
+## Get started in 30 seconds
+
+**Step 1: Install**
+
+```sh
+cargo install mekiki
+```
+
+To skip the build, grab a prebuilt binary:
+
+```sh
+cargo binstall mekiki
+```
+
+You can also download binaries for Linux, macOS, and Windows directly from [GitHub Releases](https://github.com/sahenjp/mekiki/releases/latest).
+
+**Step 2: Try one command right now**
+
+```console
+$ echo 'npm install lodahs' | mekiki hook
+Blocked package installation:
+- npm/lodahs: typosquatting_suspected
+$ echo $?
+2
+```
+
+`lodahs` is a well-known typosquat: a malicious look-alike of `lodash` that has actually been registered on the registry. mekiki identified it as fake and blocked it with exit code 2. That is the core of what mekiki does.
+
+**Step 3: Connect it to your AI agent**
+
+Print the config snippet that registers mekiki as an MCP server in Claude Code, Codex, or Cursor:
+
+```sh
+mekiki setup --client claude-code
+```
+
+To also enable automatic blocking of installs:
+
+```sh
+mekiki setup --hook
+```
+
+Paste the printed snippet into your config file, and every install command gets checked from then on.
+
+## Commands
+
+| Command | What it does | Example |
 |---|---|---|
-| `discover` | `oss_discover` | Parallel GitHub search, backfilled with HN and web hits, scored for relevance |
-| `compare` | `oss_compare` | Side-by-side comparison of up to 8 repos (Stars / License / Release / Downloads / Transitive Deps / CVEs / OpenSSF Scorecard); `--html` and `report` also write a single-file HTML table |
-| `inspect` | `oss_inspect` | Tree, manifests, `CHANGELOG.md`, and issues without cloning |
-| `verify` | `oss_verify` | One-shot check for existence, registry backlink, typosquatting and slopsquatting detection, deprecated / yanked status, CVEs, Scorecard, and install hooks |
-| `alternatives` | `oss_alternatives` | Maintained replacements for legacy, heavy, or archived libraries |
-| `audit` | `oss_audit` | Verifies every dependency in a manifest (`Cargo.toml` and friends) or lockfile (`Cargo.lock`, `package-lock.json`, `requirements.txt`) in one pass; `--limit` caps the pass and `--sarif` writes a SARIF 2.1.0 report |
-| `hook` | - | CLI-only gate: parses install commands, runs typosquatting and existence checks, and blocks with exit code 2 when a check trips (`--strict`, `--fail-closed`, `--format claude-code`, `--json`) |
+| `hook` | Checks install commands and automatically blocks fake or nonexistent packages | `echo 'npm install lodahs' \| mekiki hook` |
+| `verify` | Confirms in one shot that a package or repository is real and safe | `mekiki verify serde --ecosystem crates` |
+| `audit` | Verifies every dependency in a dependency file at once | `mekiki audit Cargo.lock` |
+| `compare` | Compares several libraries or repositories in a table | `mekiki compare tokio-rs/tokio BurntSushi/rust-csv` |
+| `discover` | Searches for OSS candidates that fit your needs | `mekiki discover "Rust async HTTP client"` |
+| `inspect` | Looks inside a repository without cloning it | `mekiki inspect tokio-rs/tokio` |
+| `alternatives` | Finds maintained replacements for stale libraries | `mekiki alternatives BurntSushi/rust-csv --language Rust` |
+| `update` | Checks for a newer release and self-updates (SHA-256 verified) | `mekiki update --check` |
 
-### Example output
+Actual output of `mekiki compare`:
 
 ```console
 $ mekiki compare tokio-rs/tokio BurntSushi/rust-csv
@@ -42,127 +143,32 @@ $ mekiki compare tokio-rs/tokio BurntSushi/rust-csv
 | 2 | BurntSushi/rust-csv | 75.5 | 1968 | Unlicense | 1.4.0 | 312.9M | - | 0 | 3.2 | - |
 ```
 
-## Pre-install gate (mekiki hook)
+Every command returns JSON with `--json`, and `mekiki doctor` diagnoses your environment and connectivity. Use `mekiki update --check` to see whether a newer release is available and `mekiki update --yes` to self-update (the downloaded binary is verified against its SHA-256 checksum before it is applied).
 
-`mekiki hook` reads one command line from stdin (or the JSON payload Claude Code pipes to a `PreToolUse` hook), extracts package names from install commands across seven ecosystems (npm, crates, PyPI, RubyGems, Go, Packagist, NuGet), and runs typosquatting and existence checks on the spot. It also parses installs through `npx`, `bunx`, `pnpm dlx`, `yarn dlx`, `npm exec`, `pipx`, `uvx`, and `cargo binstall`, and flags custom registry overrides (`custom_registry_override`) and remote URL installs (`unverified_remote_install`). When a check trips, it blocks the command with exit code 2. It never executes the command itself.
+## Built-in safety
 
-```console
-$ echo 'npm install lodahs' | mekiki hook
-Blocked package installation:
-- npm/lodahs: typosquatting_suspected
-```
+- **Never sends your secrets out.** Outbound queries are capped at 200 characters, and anything containing API keys, tokens, local file paths, email addresses, or private IPs is blocked from being sent.
+- **Never sends your code or local file contents.** Only package names and search terms leave your machine.
+- **Never clones or runs untrusted repositories.** Every check is a read-only query against package registries and GitHub.
+- **Blocks fake packages automatically.** Both typo look-alikes of popular packages (typosquatting) and invented names that do not exist (slopsquatting) are blocked before installation. Rogue custom-registry overrides are detected too.
+- **Talks only to a fixed allowlist.** Redirects are disabled, and fetched text is stripped of and quarantined against prompt injection before use.
 
-A block exits with code 2 and the command does not run.
+The full threat model and residual limits are documented in [SECURITY.md](SECURITY.md).
 
-Under Claude Code, register it as a `PreToolUse` hook. `mekiki setup --hook` prints the snippet to paste into `~/.claude/settings.json`:
+## Advanced and contributing
 
-```sh
-mekiki setup --hook
-```
+- **GitHub authentication**: set `GITHUB_TOKEN` or `GH_TOKEN`, or run `gh auth login`. With credentials, mekiki fetches more metadata over GraphQL; without them it falls back to unauthenticated REST (60 requests per hour).
+- **HTTP daemon**: `mekiki serve --host 127.0.0.1 --port 18790 --idle-timeout 1800` runs a persistent daemon serving `/mcp` and `/healthz`, protected by a Bearer token (mode 0600).
+- **Self-hosted search (optional)**: point `MEKIKI_SEARCH_URL` at a SearXNG-compatible instance to reinforce discovery even further. Without it, `discover` still runs at full strength: it searches GitHub, the official registries (crates.io, npm, and RubyGems), and Hacker News in parallel, with no extra setup required.
+- **MCP server**: `mekiki mcp` starts the MCP server over stdio.
+- **Agent Skill**: drop `skills/mekiki` into your harness's skills directory to load the built-in selection workflow guide.
 
-```json
-{
-  "hooks": {
-    "PreToolUse": [
-      {
-        "matcher": "Bash",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "mekiki hook --format claude-code"
-          }
-        ]
-      }
-    ]
-  }
-}
-```
-
-You can optionally append `--strict` (also blocks on warning-grade signals) or `--fail-closed` (also blocks on internal errors) to the `command`.
-
-Once registered, Claude Code calls `mekiki hook` for every shell command the agent runs; a block returns `permissionDecision: "deny"` and the reason to the agent. The hook fails open by default: an internal error lets the command through. `--fail-closed` flips errors to a block, and `--strict` also blocks on warning-grade signals. `--json` prints the machine-readable decision, and `--command '<command>'` passes the command as an argument instead of stdin.
-
-## Install
-
-Install from crates.io:
-
-```sh
-cargo install mekiki
-```
-
-With [cargo-binstall](https://github.com/cargo-bins/cargo-binstall) you get the prebuilt binary directly:
-
-```sh
-cargo binstall mekiki
-```
-
-Prebuilt archives are also on [GitHub Releases](https://github.com/sahenjp/mekiki/releases/latest): Linux x86_64 and arm64, macOS arm64, and Windows x86_64, each published with `SHA256SUMS.txt` and SLSA build provenance.
-
-To build from source:
-
-```sh
-cargo install --git https://github.com/sahenjp/mekiki
-# or, from a clone:
-cargo install --path .
-```
-
-### GitHub API authentication
-
-Set `GITHUB_TOKEN` or `GH_TOKEN`, or run `gh auth login`. With credentials, mekiki batches metadata over GraphQL. Without them, it falls back to unauthenticated REST limited to 60 requests per hour, with reduced metadata.
-
-## Usage
-
-```sh
-mekiki discover "Rust async HTTP client" --language Rust
-mekiki compare tokio-rs/tokio BurntSushi/rust-csv
-mekiki inspect tokio-rs/tokio
-mekiki verify serde --ecosystem crates
-mekiki audit Cargo.toml --sarif audit.sarif
-mekiki audit Cargo.lock --limit 30
-mekiki alternatives BurntSushi/rust-csv --language Rust
-mekiki report tokio-rs/tokio BurntSushi/rust-csv --out report.html
-mekiki setup --hook
-echo 'npm install lodahs' | mekiki hook --strict
-```
-
-Every command accepts `--json` for machine-readable output; the `mekiki hook` JSON contract is in [docs/SCHEMA.md](docs/SCHEMA.md). Run `mekiki doctor` to check your environment and connectivity.
-
-## MCP server and Agent Skill
-
-`mekiki mcp` runs the MCP server over stdio. `mekiki setup --client all` prints ready-to-paste config snippets for Claude Code, Codex, Cursor, and Claude Desktop (individually: `claude-code`, `codex`, `cursor`, `claude-desktop`).
-
-Drop `skills/mekiki` into your harness's skills directory, or install it via the bundled `.claude-plugin/`, to load the selection workflow and lookup guide as an Agent Skill.
-
-## HTTP daemon and self-hosted search
-
-For a persistent daemon:
-
-```sh
-mekiki serve --host 127.0.0.1 --port 18790 --idle-timeout 1800
-```
-
-The daemon serves `/mcp` and `/healthz`, protecting `/mcp` requests with a Bearer token stored at `~/.config/mekiki/daemon.token` on Linux and other Unix systems, `~/Library/Application Support/mekiki/daemon.token` on macOS, and `%APPDATA%\mekiki\daemon.token` on Windows. On Linux and macOS it is written with mode `0600`. Set `MEKIKI_TOKEN_FILE` to change the location.
-
-To supplement discovery with self-hosted search, point `MEKIKI_SEARCH_URL` at a RustXNG or SearXNG instance. Engines default to `github,hackernews,reddit` and can be changed with `MEKIKI_SEARCH_ENGINES`. The setting is optional: mekiki runs on GitHub, HN Algolia, deps.dev, and the registries alone, and falls back to GitHub and Hacker News hits when the search instance is unreachable.
-
-## Security and privacy
-
-- Outbound queries are capped at 200 characters and blocked if they contain secrets, tokens, local paths, email addresses, or private IPs.
-- Outbound requests go only to a fixed host allowlist with redirects disabled.
-- Inbound text is sanitized to strip HTML comments, invisible Unicode (including Tag Block characters), and image beacons.
-- Prompt-injection patterns are flagged and quarantined, and secret-shaped strings are scrubbed before anything is written to the cache.
-- Privacy profiles support `standard`, `self-hosted`, `strict`, and `offline`; per-call MCP `privacy` overrides can only tighten the server's configured profile, never relax it.
-
-See [SECURITY.md](SECURITY.md) for the full threat model and residual limits.
-
-## Contributing
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, verification commands, and security invariants. For internals and registry-extension guidance, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); for the JSON output contract, see [docs/SCHEMA.md](docs/SCHEMA.md).
+To contribute, see [CONTRIBUTING.md](CONTRIBUTING.md). For an LLM-friendly project index see [llms.txt](llms.txt), and for contributor and coding-agent guidelines see [AGENTS.md](AGENTS.md). For internals see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), and for the JSON output contract see [docs/SCHEMA.md](docs/SCHEMA.md).
 
 ## Credits
 
-Original concept and idea by StudioYebisu.
+Original concept by StudioYebisu.
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE) for details.

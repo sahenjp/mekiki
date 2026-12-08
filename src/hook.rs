@@ -32,6 +32,45 @@ pub struct HookPlan {
     pub policy_blocks: Vec<BlockedPackage>,
 }
 
+const SHELL_TOOL_NAMES: &[&str] = &[
+    "bash",
+    "shell",
+    "run_command",
+    "run_shell_command",
+    "execute_command",
+    "shell_command",
+    "bash_command",
+    "terminal",
+    "exec",
+    "sh",
+    "zsh",
+    "powershell",
+    "cmd",
+];
+
+/// Extract the shell command from a hook payload field: either a plain
+/// string or an array of command words joined with shell-safe spacing.
+fn command_from_value(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        Value::Array(items) => {
+            let joined = items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let trimmed = joined.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        _ => None,
+    }
+}
+
 /// Parse a PreToolUse hook payload (or a bare command string) into the shell
 /// command to inspect. Returns `Err` when the payload looks like JSON but
 /// cannot be parsed, so callers can distinguish malformed input from
@@ -47,19 +86,9 @@ pub fn parse_hook_stdin(input: &str) -> Result<Option<String>, String> {
     let value: Value =
         serde_json::from_str(trimmed).map_err(|_| "malformed hook JSON payload".to_owned())?;
     if let Some(tool_name) = value.get("tool_name").and_then(Value::as_str) {
-        let shell_tool = [
-            "bash",
-            "shell",
-            "run_command",
-            "terminal",
-            "exec",
-            "sh",
-            "zsh",
-            "powershell",
-            "cmd",
-        ]
-        .iter()
-        .any(|name| tool_name.eq_ignore_ascii_case(name));
+        let shell_tool = SHELL_TOOL_NAMES
+            .iter()
+            .any(|name| tool_name.eq_ignore_ascii_case(name));
         if !shell_tool {
             return Ok(None);
         }
@@ -68,14 +97,13 @@ pub fn parse_hook_stdin(input: &str) -> Result<Option<String>, String> {
     let command = [
         tool_input.and_then(|v| v.get("command")),
         tool_input.and_then(|v| v.get("cmd")),
+        tool_input.and_then(|v| v.get("args")),
         value.get("command"),
     ]
     .into_iter()
     .flatten()
-    .filter_map(Value::as_str)
-    .map(str::trim)
-    .find(|s| !s.is_empty())
-    .map(str::to_owned);
+    .filter_map(command_from_value)
+    .next();
     Ok(command)
 }
 
@@ -83,18 +111,159 @@ pub fn extract_command_from_hook_stdin(input: &str) -> Option<String> {
     parse_hook_stdin(input).ok().flatten()
 }
 
+fn matching_paren(chars: &[char], open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut j = open;
+    while j < chars.len() {
+        let c = chars[j];
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            }
+            j += 1;
+            continue;
+        }
+        match c {
+            '\'' if !in_double => in_single = true,
+            '"' => in_double = !in_double,
+            '\\' => j += 1,
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(j);
+                }
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    None
+}
+
+/// `(` starts a subshell only in command position.
+fn is_command_position(chars: &[char], index: usize) -> bool {
+    index == 0
+        || matches!(
+            chars[index - 1],
+            ' ' | '\t' | '\r' | '\n' | ';' | '&' | '|' | '(' | '<' | '>'
+        )
+}
+
+/// `{ ...; }` brace groups start with a standalone `{` word in command
+/// position.
+fn is_brace_group_start(chars: &[char], index: usize) -> bool {
+    is_command_position(chars, index) && chars.get(index + 1).is_none_or(|c| c.is_whitespace())
+}
+
+fn matching_brace(chars: &[char], open: usize) -> Option<usize> {
+    let mut groups = 0usize;
+    let mut params = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut j = open + 1;
+    while j < chars.len() {
+        let c = chars[j];
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            }
+            j += 1;
+            continue;
+        }
+        match c {
+            '\'' if !in_double => in_single = true,
+            '"' => in_double = !in_double,
+            '\\' => j += 1,
+            '$' if chars.get(j + 1) == Some(&'{') => params += 1,
+            '{' if is_brace_group_start(chars, j) => groups += 1,
+            '}' if params > 0 => params -= 1,
+            '}' => {
+                if groups == 0 {
+                    return Some(j);
+                }
+                groups -= 1;
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Extract the inner command strings hidden behind shell indirection:
+/// command substitution `$(...)` and backticks, subshells `(...)`, and
+/// brace groups `{ ...; }`. `sh -c`/`eval` scripts are unwrapped in
+/// `parse_segment` where words are already quote-resolved.
+fn extract_shell_indirections(command: &str) -> Vec<String> {
+    let chars: Vec<char> = command.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            '\'' if !in_double => in_single = true,
+            '"' => in_double = !in_double,
+            '\\' => i += 1,
+            '`' => {
+                if let Some(end) = (i + 1..chars.len()).find(|&j| chars[j] == '`') {
+                    out.push(chars[i + 1..end].iter().collect());
+                    i = end;
+                }
+            }
+            '$' if chars.get(i + 1) == Some(&'(') => {
+                if let Some(end) = matching_paren(&chars, i + 1) {
+                    out.push(chars[i + 2..end].iter().collect());
+                    i = end;
+                } else {
+                    i += 1;
+                }
+            }
+            '(' if is_command_position(&chars, i) => {
+                if let Some(end) = matching_paren(&chars, i) {
+                    out.push(chars[i + 1..end].iter().collect());
+                    i = end;
+                }
+            }
+            '{' if is_brace_group_start(&chars, i) => {
+                if let Some(end) = matching_brace(&chars, i) {
+                    out.push(chars[i + 1..end].iter().collect());
+                    i = end;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out
+}
+
 fn split_shell_segments(command: &str) -> Vec<String> {
+    let chars: Vec<char> = command.chars().collect();
     let mut out = Vec::new();
     let mut current = String::new();
-    let mut quote = None;
-    let mut chars = command.chars().peekable();
-    while let Some(c) = chars.next() {
+    let mut quote: Option<char> = None;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
         match quote {
             Some(q) => {
                 current.push(c);
                 if c == '\\' && q != '\'' {
-                    if let Some(next) = chars.next() {
+                    if let Some(&next) = chars.get(i + 1) {
                         current.push(next);
+                        i += 1;
                     }
                 } else if c == q {
                     quote = None;
@@ -106,14 +275,32 @@ fn split_shell_segments(command: &str) -> Vec<String> {
                     current.push(c);
                 } else if c == '\\' {
                     current.push(c);
-                    if let Some(next) = chars.next() {
+                    if let Some(&next) = chars.get(i + 1) {
                         current.push(next);
+                        i += 1;
+                    }
+                } else if c == '(' {
+                    // Copy `(...)` spans (subshells, `$(...)`, `<(...)`)
+                    // verbatim so separators inside are not treated as
+                    // belonging to the outer command.
+                    if let Some(end) = matching_paren(&chars, i) {
+                        current.extend(&chars[i..=end]);
+                        i = end;
+                    } else {
+                        current.push(c);
+                    }
+                } else if c == '`' {
+                    if let Some(end) = (i + 1..chars.len()).find(|&j| chars[j] == '`') {
+                        current.extend(&chars[i..=end]);
+                        i = end;
+                    } else {
+                        current.push(c);
                     }
                 } else if matches!(c, '\n' | ';' | '|' | '&') {
                     // consume both chars for && or ||, only the current char
                     // for single &, |, ;, and newline
-                    if matches!(c, '&' | '|') && chars.peek() == Some(&c) {
-                        chars.next();
+                    if matches!(c, '&' | '|') && chars.get(i + 1) == Some(&c) {
+                        i += 1;
                     }
                     let segment = current.trim();
                     if !segment.is_empty() {
@@ -125,6 +312,7 @@ fn split_shell_segments(command: &str) -> Vec<String> {
                 }
             }
         }
+        i += 1;
     }
     let segment = current.trim();
     if !segment.is_empty() {
@@ -196,70 +384,88 @@ fn is_env_assignment(token: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// Normalize a command head: strip the directory part and Windows
+/// extensions, and lowercase, so `/usr/bin/npm`, `npm.cmd`, `NPM`, and
+/// `./node_modules/.bin/npm` all resolve to `npm` (version suffixes such
+/// as `pip3.12` are preserved).
+fn normalize_command_head(word: &str) -> String {
+    let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
+    let stem = name
+        .strip_suffix(".cmd")
+        .or_else(|| name.strip_suffix(".exe"))
+        .or_else(|| name.strip_suffix(".bat"))
+        .unwrap_or(name);
+    stem.to_ascii_lowercase()
+}
+
+const SUDO_WRAPPER_VALUE_OPTIONS: &[&str] = &[
+    "-u", "-g", "-h", "-p", "-C", "-T", "-R", "--user", "--group", "--host", "--prompt", "--chdir",
+    "--role", "--type",
+];
+
+const ENV_WRAPPER_VALUE_OPTIONS: &[&str] = &["-u", "--unset", "-S", "--split-string"];
+
+const NICE_WRAPPER_VALUE_OPTIONS: &[&str] = &["-n", "--adjustment"];
+
+const XARGS_WRAPPER_VALUE_OPTIONS: &[&str] = &[
+    "-n",
+    "--max-args",
+    "-d",
+    "--delimiter",
+    "-s",
+    "--max-chars",
+    "-E",
+    "--eof",
+    "-P",
+    "--max-procs",
+    "-I",
+    "--replace",
+];
+
+/// Wrappers that run the following command unchanged: (value-taking option
+/// list, whether env assignments may follow). `{` is stripped so `{ ...;
+/// }` groups fall through to normal parsing.
+fn wrapper_spec(head: &str) -> Option<(&'static [&'static str], bool)> {
+    match head {
+        "env" => Some((ENV_WRAPPER_VALUE_OPTIONS, true)),
+        "sudo" => Some((SUDO_WRAPPER_VALUE_OPTIONS, false)),
+        "nice" => Some((NICE_WRAPPER_VALUE_OPTIONS, false)),
+        "xargs" => Some((XARGS_WRAPPER_VALUE_OPTIONS, false)),
+        "command" | "exec" | "nohup" | "time" | "corepack" | "{" => Some((&[], false)),
+        _ => None,
+    }
+}
+
 fn strip_leading_wrappers(words: &[String]) -> &[String] {
     let mut i = 0;
     loop {
-        let start = i;
         while i < words.len() && is_env_assignment(&words[i]) {
             i += 1;
         }
-        if i < words.len() && words[i] == "env" {
-            i += 1;
-            while i < words.len() {
-                let token = &words[i];
-                if token == "--" {
-                    i += 1;
-                    break;
-                }
-                if is_env_assignment(token) {
-                    i += 1;
-                    continue;
-                }
-                if matches!(token.as_str(), "-u" | "--unset") {
-                    i += 2;
-                    continue;
-                }
-                if token.starts_with('-') {
-                    i += 1;
-                    continue;
-                }
+        let Some((value_options, env_style)) = words
+            .get(i)
+            .and_then(|w| wrapper_spec(&normalize_command_head(w)))
+        else {
+            break;
+        };
+        i += 1;
+        while i < words.len() {
+            let token = words[i].as_str();
+            if token == "--" {
+                i += 1;
                 break;
             }
-        }
-        if i < words.len() && words[i] == "sudo" {
-            i += 1;
-            while i < words.len() {
-                let token = &words[i];
-                if token == "--" {
-                    i += 1;
-                    break;
-                }
-                if !token.starts_with('-') {
-                    break;
-                }
-                let takes_value = matches!(
-                    token.as_str(),
-                    "-u" | "-g"
-                        | "-h"
-                        | "-p"
-                        | "-C"
-                        | "-T"
-                        | "-R"
-                        | "--user"
-                        | "--group"
-                        | "--host"
-                        | "--prompt"
-                        | "--chdir"
-                        | "--role"
-                        | "--type"
-                );
+            if env_style && is_env_assignment(token) {
                 i += 1;
-                if takes_value && i < words.len() {
+                continue;
+            }
+            if token.starts_with('-') {
+                i += 1;
+                if value_options.contains(&token) && i < words.len() {
                     i += 1;
                 }
+                continue;
             }
-        }
-        if i == start {
             break;
         }
     }
@@ -444,8 +650,21 @@ const PYPI_RUNNER_VALUE_OPTIONS: &[&str] = &[
     "-p",
 ];
 
-const REGISTRY_OVERRIDE_FLAGS: &[&str] =
-    &["--registry", "--index-url", "--extra-index-url", "--source"];
+const REGISTRY_OVERRIDE_FLAGS: &[&str] = &[
+    "--registry",
+    "--index-url",
+    "--extra-index-url",
+    "--source",
+    "--index",
+    "--default-index",
+];
+
+/// npm/pnpm config files that can silently redirect the registry.
+const NPM_CONFIG_FILE_FLAGS: &[&str] = &["--userconfig", "--globalconfig"];
+
+/// uv registry override flags accepted anywhere in the argument list,
+/// including before the subcommand.
+const UV_INDEX_OVERRIDE_FLAGS: &[&str] = &["--index", "--default-index"];
 
 const REGISTRY_OVERRIDE_ENV_KEYS: &[&str] = &[
     "npm_config_registry",
@@ -456,7 +675,15 @@ const REGISTRY_OVERRIDE_ENV_KEYS: &[&str] = &[
 ];
 
 fn is_registry_override_env_key(key: &str) -> bool {
-    REGISTRY_OVERRIDE_ENV_KEYS.contains(&key) || key.starts_with("CARGO_REGISTRIES_")
+    if REGISTRY_OVERRIDE_ENV_KEYS
+        .iter()
+        .any(|k| k.eq_ignore_ascii_case(key))
+    {
+        return true;
+    }
+    const CARGO_PREFIX: &str = "CARGO_REGISTRIES_";
+    key.get(..CARGO_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(CARGO_PREFIX))
 }
 
 fn is_remote_spec(token: &str) -> bool {
@@ -465,6 +692,62 @@ fn is_remote_spec(token: &str) -> bool {
     ]
     .iter()
     .any(|prefix| token.starts_with(prefix))
+}
+
+/// Schemes that, when they appear after the `@` in a package spec, make the
+/// install an unverified remote-source install (`pkg@https://...`,
+/// `pkg@git+...`, `pkg@github:...`, `pkg@file:...`, PEP 508 `pkg @ ...`).
+const REMOTE_SOURCE_SCHEMES: &[&str] = &[
+    "https://", "http://", "git+", "git://", "github:", "file:", "hg+", "svn+", "bzr+",
+];
+
+/// Detect a remote source smuggled into the version/spec slot of a package
+/// token. Returns the source substring (`https://evil.com/x.tgz`), so the
+/// decoy package name is never verified in its place.
+fn remote_source_in_version(token: &str) -> Option<String> {
+    let mut rest = token;
+    while let Some(at) = rest.find('@') {
+        let candidate = rest[at + 1..].trim_start();
+        if REMOTE_SOURCE_SCHEMES
+            .iter()
+            .any(|scheme| candidate.starts_with(scheme))
+        {
+            return Some(candidate.trim_end().to_owned());
+        }
+        rest = &rest[at + 1..];
+    }
+    None
+}
+
+/// npm alias install `alias@npm:real-pkg` (or `@scope/alias@npm:real`):
+/// the package that actually gets installed is the aliased target, not the
+/// decoy alias name.
+fn npm_alias_target(token: &str) -> Option<&str> {
+    let index = token.find("@npm:")?;
+    if index == 0 {
+        return None;
+    }
+    Some(&token[index + "@npm:".len()..])
+}
+
+/// Resolve a raw npm package token to the name to verify: the alias target
+/// for `alias@npm:real`, otherwise the plain name once the version is
+/// stripped. `None` when the version part points at a remote source — the
+/// token is then a policy block, never a verify target.
+fn npm_name_from_token(token: &str) -> Option<String> {
+    if remote_source_in_version(token).is_some() {
+        return None;
+    }
+    let resolved = npm_alias_target(token).unwrap_or(token);
+    Some(strip_npm_version(resolved).to_owned())
+}
+
+/// Same rule for Python requirement tokens (PEP 508 direct references).
+fn python_name_from_token(token: &str) -> Option<String> {
+    if remote_source_in_version(token).is_some() {
+        return None;
+    }
+    Some(strip_python_requirement(token).to_owned())
 }
 
 /// Resolve the value of a space- or `=`-form option (`--flag value` or
@@ -582,6 +865,18 @@ fn detect_policy_blocks(
                 ),
             );
         }
+        if let Some(value) = flag_value(token, args, index, NPM_CONFIG_FILE_FLAGS) {
+            push_policy_block(
+                blocks,
+                seen,
+                ecosystem,
+                &value,
+                "custom_registry_override",
+                format!(
+                    "custom config file override `{token} {value}` bypasses mekiki registry verification"
+                ),
+            );
+        }
     }
     for token in scan_tokens {
         if is_remote_spec(token) {
@@ -593,7 +888,52 @@ fn detect_policy_blocks(
                 "unverified_remote_install",
                 format!("remote URL install `{token}` bypasses mekiki registry verification"),
             );
+        } else if let Some(source) = remote_source_in_version(token) {
+            push_policy_block(
+                blocks,
+                seen,
+                ecosystem,
+                &source,
+                "unverified_remote_install",
+                format!("remote source install `{token}` bypasses mekiki registry verification"),
+            );
         }
+    }
+}
+
+/// Flag `<pm> config set <key> <value>` commands that persist a registry or
+/// index override (`npm config set registry ...`, `pip config set
+/// global.index-url ...`). `args` starts after `config set`.
+fn detect_config_set_poisoning(
+    ecosystem: &str,
+    args: &[String],
+    key_markers: &[&str],
+    blocks: &mut Vec<BlockedPackage>,
+    seen: &mut BTreeSet<(String, String)>,
+) {
+    let positionals: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .filter(|t| !t.starts_with('-'))
+        .collect();
+    let key = positionals
+        .first()
+        .copied()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if let Some(value) = positionals.get(1)
+        && key_markers.iter().any(|marker| key.contains(marker))
+    {
+        push_policy_block(
+            blocks,
+            seen,
+            ecosystem,
+            value,
+            "custom_registry_override",
+            format!(
+                "`config set {key} {value}` persists a registry override that bypasses mekiki registry verification"
+            ),
+        );
     }
 }
 
@@ -603,7 +943,9 @@ fn parse_npm_like(
     args: &[String],
 ) {
     for token in positional_args(args, NPM_VALUE_OPTIONS) {
-        push_unique(out, seen, "npm", strip_npm_version(&token));
+        if let Some(name) = npm_name_from_token(&token) {
+            push_unique(out, seen, "npm", &name);
+        }
     }
 }
 
@@ -642,13 +984,17 @@ fn parse_npm_runner(
             index += 1;
             continue;
         }
-        if flag_packages.is_empty() {
-            push_unique(out, seen, "npm", strip_npm_version(token));
+        if flag_packages.is_empty()
+            && let Some(name) = npm_name_from_token(token)
+        {
+            push_unique(out, seen, "npm", &name);
         }
         break;
     }
     for package in flag_packages {
-        push_unique(out, seen, "npm", strip_npm_version(&package));
+        if let Some(name) = npm_name_from_token(&package) {
+            push_unique(out, seen, "npm", &name);
+        }
     }
 }
 
@@ -693,13 +1039,17 @@ fn parse_pypi_runner(
             index += 1;
             continue;
         }
-        if flag_packages.is_empty() {
-            push_unique(out, seen, "pypi", strip_python_requirement(token));
+        if flag_packages.is_empty()
+            && let Some(name) = python_name_from_token(token)
+        {
+            push_unique(out, seen, "pypi", &name);
         }
         break;
     }
     for package in flag_packages {
-        push_unique(out, seen, "pypi", strip_python_requirement(&package));
+        if let Some(name) = python_name_from_token(&package) {
+            push_unique(out, seen, "pypi", &name);
+        }
     }
 }
 
@@ -729,6 +1079,9 @@ fn parse_cargo_binstall(
             index += 1;
             continue;
         }
+        if remote_source_in_version(token).is_some() {
+            return;
+        }
         push_unique(out, seen, "crates", strip_cargo_version(token));
         break;
     }
@@ -741,6 +1094,9 @@ fn parse_cargo(out: &mut Vec<HookPackage>, seen: &mut BTreeSet<(String, String)>
         return;
     }
     for token in positional_args(args, CARGO_VALUE_OPTIONS) {
+        if remote_source_in_version(&token).is_some() {
+            continue;
+        }
         push_unique(out, seen, "crates", strip_cargo_version(&token));
     }
 }
@@ -751,13 +1107,18 @@ fn parse_python(
     args: &[String],
 ) {
     for token in positional_args(args, PYTHON_VALUE_OPTIONS) {
-        push_unique(out, seen, "pypi", strip_python_requirement(&token));
+        if let Some(name) = python_name_from_token(&token) {
+            push_unique(out, seen, "pypi", &name);
+        }
     }
 }
 
 fn parse_go(out: &mut Vec<HookPackage>, seen: &mut BTreeSet<(String, String)>, args: &[String]) {
     for token in positional_args(args, &[]) {
         if matches!(token.as_str(), "./..." | "." | "std" | "all") {
+            continue;
+        }
+        if remote_source_in_version(&token).is_some() {
             continue;
         }
         push_unique(out, seen, "go", strip_go_version(&token));
@@ -787,29 +1148,115 @@ fn parse_composer(
     }
 }
 
-fn parse_segment(
-    segment: &str,
-    out: &mut Vec<HookPackage>,
-    seen: &mut BTreeSet<(String, String)>,
-    policy_blocks: &mut Vec<BlockedPackage>,
-    policy_seen: &mut BTreeSet<(String, String)>,
-) {
-    let raw_words = shell_words(segment);
-    let env_overrides: Vec<String> = raw_words
-        .iter()
-        .filter(|token| {
-            token
-                .split_once('=')
-                .is_some_and(|(key, _)| is_registry_override_env_key(key))
+#[derive(Default)]
+struct PlanCollector {
+    targets: Vec<HookPackage>,
+    seen: BTreeSet<(String, String)>,
+    policy_blocks: Vec<BlockedPackage>,
+    policy_seen: BTreeSet<(String, String)>,
+}
+
+/// Maximum levels of shell indirection (`sh -c`, `eval`, `$(...)`, ...).
+const MAX_INDIRECTION_DEPTH: usize = 4;
+
+/// pip-style heads: `pip`, `pip3`, `pip3.12`, ...
+fn is_pip_head(head: &str) -> bool {
+    head == "pip"
+        || head.strip_prefix("pip").is_some_and(|rest| {
+            !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit() || c == '.')
         })
-        .cloned()
-        .collect();
+}
+
+/// python-style heads: `python`, `python3`, `python3.12`, ...
+fn is_python_head(head: &str) -> bool {
+    head == "python"
+        || head
+            .strip_prefix("python")
+            .is_some_and(|rest| rest.chars().all(|c| c.is_ascii_digit() || c == '.'))
+}
+
+/// Scan a command string: parse every shell segment, then recursively scan
+/// the commands hidden behind shell indirection, up to a fixed depth. Env
+/// assignments observed in outer segments stay in scope for inner commands.
+fn scan_command(command: &str, depth: usize, inherited_env: &[String], plan: &mut PlanCollector) {
+    for segment in split_shell_segments(command) {
+        parse_segment(&segment, depth, inherited_env, plan);
+    }
+    if depth >= MAX_INDIRECTION_DEPTH {
+        return;
+    }
+    for inner in extract_shell_indirections(command) {
+        scan_command(&inner, depth + 1, inherited_env, plan);
+    }
+}
+
+fn parse_segment(segment: &str, depth: usize, inherited_env: &[String], plan: &mut PlanCollector) {
+    let raw_words = shell_words(segment);
+    let mut env_overrides: Vec<String> = inherited_env.to_vec();
+    env_overrides.extend(
+        raw_words
+            .iter()
+            .filter(|token| {
+                token
+                    .split_once('=')
+                    .is_some_and(|(key, _)| is_registry_override_env_key(key))
+            })
+            .cloned(),
+    );
     let words = strip_leading_wrappers(&raw_words);
     if words.len() < 2 {
         return;
     }
+    let head = normalize_command_head(&words[0]);
     let args = &words[1..];
-    match words[0].as_str() {
+
+    // `uv --default-index <url>` / `uv --index <url>` persist a registry
+    // override wherever they appear, including before the subcommand.
+    if head == "uv" {
+        for (index, token) in args.iter().enumerate() {
+            if let Some(value) = flag_value(token, args, index, UV_INDEX_OVERRIDE_FLAGS) {
+                push_policy_block(
+                    &mut plan.policy_blocks,
+                    &mut plan.policy_seen,
+                    "pypi",
+                    &value,
+                    "custom_registry_override",
+                    format!(
+                        "custom registry override `{token} {value}` bypasses mekiki registry verification"
+                    ),
+                );
+            }
+        }
+    }
+
+    match head.as_str() {
+        "sh" | "bash" | "zsh" | "dash" if args[0] == "-c" => {
+            if let Some(script) = args.get(1) {
+                scan_command(script, depth + 1, &env_overrides, plan);
+            }
+        }
+        "eval" => {
+            let script = args.join(" ");
+            scan_command(&script, depth + 1, &env_overrides, plan);
+        }
+        "npm" | "pnpm" | "yarn" if args[0] == "config" && args.len() >= 2 && args[1] == "set" => {
+            detect_config_set_poisoning(
+                "npm",
+                &args[2..],
+                &["registry"],
+                &mut plan.policy_blocks,
+                &mut plan.policy_seen,
+            );
+        }
+        h if is_pip_head(h) && args[0] == "config" && args.len() >= 2 && args[1] == "set" => {
+            detect_config_set_poisoning(
+                "pypi",
+                &args[2..],
+                &["index-url"],
+                &mut plan.policy_blocks,
+                &mut plan.policy_seen,
+            );
+        }
         "npm" if matches!(args[0].as_str(), "install" | "i" | "add") => {
             let rest = &args[1..];
             detect_policy_blocks(
@@ -817,22 +1264,46 @@ fn parse_segment(
                 rest,
                 &positional_args(rest, NPM_VALUE_OPTIONS),
                 &env_overrides,
-                policy_blocks,
-                policy_seen,
+                &mut plan.policy_blocks,
+                &mut plan.policy_seen,
             );
-            parse_npm_like(out, seen, rest);
+            parse_npm_like(&mut plan.targets, &mut plan.seen, rest);
         }
-        "pnpm" | "yarn" | "bun" if args[0] == "add" => {
+        "pnpm" | "yarn" | "bun" if matches!(args[0].as_str(), "add" | "install" | "i") => {
             let rest = &args[1..];
             detect_policy_blocks(
                 "npm",
                 rest,
                 &positional_args(rest, NPM_VALUE_OPTIONS),
                 &env_overrides,
-                policy_blocks,
-                policy_seen,
+                &mut plan.policy_blocks,
+                &mut plan.policy_seen,
             );
-            parse_npm_like(out, seen, rest);
+            parse_npm_like(&mut plan.targets, &mut plan.seen, rest);
+        }
+        "yarn" if args[0] == "global" && args.len() >= 2 && args[1] == "add" => {
+            let rest = &args[2..];
+            detect_policy_blocks(
+                "npm",
+                rest,
+                &positional_args(rest, NPM_VALUE_OPTIONS),
+                &env_overrides,
+                &mut plan.policy_blocks,
+                &mut plan.policy_seen,
+            );
+            parse_npm_like(&mut plan.targets, &mut plan.seen, rest);
+        }
+        "deno" if args[0] == "add" => {
+            for token in positional_args(&args[1..], &[]) {
+                if let Some(name) = token.strip_prefix("npm:") {
+                    push_unique(
+                        &mut plan.targets,
+                        &mut plan.seen,
+                        "npm",
+                        strip_npm_version(name),
+                    );
+                }
+            }
         }
         "pnpm" | "yarn" if args[0] == "dlx" => {
             let rest = &args[1..];
@@ -843,10 +1314,10 @@ fn parse_segment(
                     .into_iter()
                     .collect::<Vec<_>>(),
                 &env_overrides,
-                policy_blocks,
-                policy_seen,
+                &mut plan.policy_blocks,
+                &mut plan.policy_seen,
             );
-            parse_npm_runner(out, seen, rest);
+            parse_npm_runner(&mut plan.targets, &mut plan.seen, rest);
         }
         "npx" | "bunx" => {
             let rest = args;
@@ -857,10 +1328,10 @@ fn parse_segment(
                     .into_iter()
                     .collect::<Vec<_>>(),
                 &env_overrides,
-                policy_blocks,
-                policy_seen,
+                &mut plan.policy_blocks,
+                &mut plan.policy_seen,
             );
-            parse_npm_runner(out, seen, rest);
+            parse_npm_runner(&mut plan.targets, &mut plan.seen, rest);
         }
         "npm" if args[0] == "exec" => {
             let rest = &args[1..];
@@ -871,10 +1342,10 @@ fn parse_segment(
                     .into_iter()
                     .collect::<Vec<_>>(),
                 &env_overrides,
-                policy_blocks,
-                policy_seen,
+                &mut plan.policy_blocks,
+                &mut plan.policy_seen,
             );
-            parse_npm_runner(out, seen, rest);
+            parse_npm_runner(&mut plan.targets, &mut plan.seen, rest);
         }
         "cargo" if matches!(args[0].as_str(), "add" | "install") => {
             let rest = &args[1..];
@@ -885,10 +1356,10 @@ fn parse_segment(
                 rest,
                 &scan,
                 &env_overrides,
-                policy_blocks,
-                policy_seen,
+                &mut plan.policy_blocks,
+                &mut plan.policy_seen,
             );
-            parse_cargo(out, seen, rest);
+            parse_cargo(&mut plan.targets, &mut plan.seen, rest);
         }
         "cargo" if args[0] == "binstall" => {
             let rest = &args[1..];
@@ -899,25 +1370,43 @@ fn parse_segment(
                 rest,
                 &scan,
                 &env_overrides,
-                policy_blocks,
-                policy_seen,
+                &mut plan.policy_blocks,
+                &mut plan.policy_seen,
             );
-            parse_cargo_binstall(out, seen, rest);
+            parse_cargo_binstall(&mut plan.targets, &mut plan.seen, rest);
         }
-        "pip" | "pip3" if args[0] == "install" => {
+        h if is_pip_head(h) && args[0] == "install" => {
             let rest = &args[1..];
             detect_policy_blocks(
                 "pypi",
                 rest,
                 &positional_args(rest, PYTHON_VALUE_OPTIONS),
                 &env_overrides,
-                policy_blocks,
-                policy_seen,
+                &mut plan.policy_blocks,
+                &mut plan.policy_seen,
             );
-            parse_python(out, seen, rest);
+            parse_python(&mut plan.targets, &mut plan.seen, rest);
         }
-        "python" | "python3"
-            if args.len() >= 3 && args[0] == "-m" && args[1] == "pip" && args[2] == "install" =>
+        h if is_python_head(h)
+            && args.len() >= 4
+            && args[0] == "-m"
+            && args[1] == "pip"
+            && args[2] == "config"
+            && args[3] == "set" =>
+        {
+            detect_config_set_poisoning(
+                "pypi",
+                &args[4..],
+                &["index-url"],
+                &mut plan.policy_blocks,
+                &mut plan.policy_seen,
+            );
+        }
+        h if is_python_head(h)
+            && args.len() >= 3
+            && args[0] == "-m"
+            && args[1] == "pip"
+            && args[2] == "install" =>
         {
             let rest = &args[3..];
             detect_policy_blocks(
@@ -925,10 +1414,10 @@ fn parse_segment(
                 rest,
                 &positional_args(rest, PYTHON_VALUE_OPTIONS),
                 &env_overrides,
-                policy_blocks,
-                policy_seen,
+                &mut plan.policy_blocks,
+                &mut plan.policy_seen,
             );
-            parse_python(out, seen, rest);
+            parse_python(&mut plan.targets, &mut plan.seen, rest);
         }
         "uv" if args.len() >= 2 && args[0] == "pip" && args[1] == "install" => {
             let rest = &args[2..];
@@ -937,10 +1426,10 @@ fn parse_segment(
                 rest,
                 &positional_args(rest, PYTHON_VALUE_OPTIONS),
                 &env_overrides,
-                policy_blocks,
-                policy_seen,
+                &mut plan.policy_blocks,
+                &mut plan.policy_seen,
             );
-            parse_python(out, seen, rest);
+            parse_python(&mut plan.targets, &mut plan.seen, rest);
         }
         "uv" if args.len() >= 2
             && args[0] == "tool"
@@ -954,10 +1443,10 @@ fn parse_segment(
                     .into_iter()
                     .collect::<Vec<_>>(),
                 &env_overrides,
-                policy_blocks,
-                policy_seen,
+                &mut plan.policy_blocks,
+                &mut plan.policy_seen,
             );
-            parse_pypi_runner(out, seen, rest);
+            parse_pypi_runner(&mut plan.targets, &mut plan.seen, rest);
         }
         "pipx" if matches!(args[0].as_str(), "install" | "run") => {
             let rest = &args[1..];
@@ -968,10 +1457,10 @@ fn parse_segment(
                     .into_iter()
                     .collect::<Vec<_>>(),
                 &env_overrides,
-                policy_blocks,
-                policy_seen,
+                &mut plan.policy_blocks,
+                &mut plan.policy_seen,
             );
-            parse_pypi_runner(out, seen, rest);
+            parse_pypi_runner(&mut plan.targets, &mut plan.seen, rest);
         }
         "uvx" => {
             let rest = args;
@@ -982,10 +1471,10 @@ fn parse_segment(
                     .into_iter()
                     .collect::<Vec<_>>(),
                 &env_overrides,
-                policy_blocks,
-                policy_seen,
+                &mut plan.policy_blocks,
+                &mut plan.policy_seen,
             );
-            parse_pypi_runner(out, seen, rest);
+            parse_pypi_runner(&mut plan.targets, &mut plan.seen, rest);
         }
         "uv" | "poetry" if args[0] == "add" => {
             let rest = &args[1..];
@@ -994,10 +1483,10 @@ fn parse_segment(
                 rest,
                 &positional_args(rest, PYTHON_VALUE_OPTIONS),
                 &env_overrides,
-                policy_blocks,
-                policy_seen,
+                &mut plan.policy_blocks,
+                &mut plan.policy_seen,
             );
-            parse_python(out, seen, rest);
+            parse_python(&mut plan.targets, &mut plan.seen, rest);
         }
         "go" if matches!(args[0].as_str(), "get" | "install") => {
             let rest = &args[1..];
@@ -1006,10 +1495,10 @@ fn parse_segment(
                 rest,
                 &positional_args(rest, &[]),
                 &env_overrides,
-                policy_blocks,
-                policy_seen,
+                &mut plan.policy_blocks,
+                &mut plan.policy_seen,
             );
-            parse_go(out, seen, rest);
+            parse_go(&mut plan.targets, &mut plan.seen, rest);
         }
         "gem" if args[0] == "install" => {
             let rest = &args[1..];
@@ -1018,10 +1507,10 @@ fn parse_segment(
                 rest,
                 &positional_args(rest, RUBY_VALUE_OPTIONS),
                 &env_overrides,
-                policy_blocks,
-                policy_seen,
+                &mut plan.policy_blocks,
+                &mut plan.policy_seen,
             );
-            parse_ruby(out, seen, rest);
+            parse_ruby(&mut plan.targets, &mut plan.seen, rest);
         }
         "bundle" if args[0] == "add" => {
             let rest = &args[1..];
@@ -1030,10 +1519,10 @@ fn parse_segment(
                 rest,
                 &positional_args(rest, RUBY_VALUE_OPTIONS),
                 &env_overrides,
-                policy_blocks,
-                policy_seen,
+                &mut plan.policy_blocks,
+                &mut plan.policy_seen,
             );
-            parse_ruby(out, seen, rest);
+            parse_ruby(&mut plan.targets, &mut plan.seen, rest);
         }
         "composer" if args[0] == "require" => {
             let rest = &args[1..];
@@ -1042,17 +1531,17 @@ fn parse_segment(
                 rest,
                 &positional_args(rest, &[]),
                 &env_overrides,
-                policy_blocks,
-                policy_seen,
+                &mut plan.policy_blocks,
+                &mut plan.policy_seen,
             );
-            parse_composer(out, seen, rest);
+            parse_composer(&mut plan.targets, &mut plan.seen, rest);
         }
         "dotnet" if args[0] == "add" => {
             if let Some(pos) = args.iter().position(|t| t == "package")
                 && let Some(package) = args.get(pos + 1)
                 && !package.starts_with('-')
             {
-                push_unique(out, seen, "nuget", package);
+                push_unique(&mut plan.targets, &mut plan.seen, "nuget", package);
             }
         }
         _ => {}
@@ -1060,22 +1549,11 @@ fn parse_segment(
 }
 
 pub fn extract_install_plan(command: &str) -> HookPlan {
-    let mut targets = Vec::new();
-    let mut seen = BTreeSet::new();
-    let mut policy_blocks = Vec::new();
-    let mut policy_seen = BTreeSet::new();
-    for segment in split_shell_segments(command) {
-        parse_segment(
-            &segment,
-            &mut targets,
-            &mut seen,
-            &mut policy_blocks,
-            &mut policy_seen,
-        );
-    }
+    let mut plan = PlanCollector::default();
+    scan_command(command, 0, &[], &mut plan);
     HookPlan {
-        targets,
-        policy_blocks,
+        targets: plan.targets,
+        policy_blocks: plan.policy_blocks,
     }
 }
 

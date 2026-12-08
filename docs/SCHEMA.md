@@ -1,8 +1,10 @@
-# JSON output contract (v1.0.0)
+# JSON output contract (v1.1.0)
 
 This document is the stability contract for machine-readable output produced by `mekiki`: CLI `--json` output and the JSON returned by the MCP tools `oss_discover`, `oss_compare`, `oss_inspect`, `oss_verify`, `oss_alternatives`, and `oss_audit`. Consumers should be able to build against this document without reading the source.
 
-The contract has its own version, independent of the crate version. Current contract version: **1.0.0**. The compatibility policy is defined in [Compatibility policy](#compatibility-policy).
+The contract has its own version, independent of the crate version. Current contract version: **1.1.0** (the additive `VerifyReport.recommended_action` field over 1.0.0). The compatibility policy is defined in [Compatibility policy](#compatibility-policy).
+
+The `mekiki` release itself is versioned with CalVer (`YYYY.M.PATCH`, for example `2026.12.4`). That is independent of this contract version: the contract keeps its own SemVer and continues to follow the additive, non-breaking discipline defined in [Compatibility policy](#compatibility-policy).
 
 ## Transport
 
@@ -29,6 +31,8 @@ Tools are called through `tools/call` and return the same documents as the CLI. 
 ```
 
 A failed call returns `"isError": true` with a plain-text, secret-scrubbed message and no document. Error text is not part of this contract and may change between versions.
+
+The `initialize` response carries an `instructions` field: a short text describing the intended selection workflow (discover, compare, inspect, verify), so a connecting agent knows how the tools are meant to be combined. Every entry in `tools/list` carries an `annotations` object with `readOnlyHint: true`; all six tools are read-only. Both fields are advisory metadata for the harness, not part of the per-call document contract.
 
 ## Conventions
 
@@ -73,6 +77,7 @@ Severity is ordered `Pass` < `Warn` < `Fail`. A report-level status is always th
 | `checks` | array of VerifyCheck | Named checks, the stable unit of verification |
 | `risk_flags` | array of string | e.g. `copyleft_license`, `install_hooks` |
 | `summary` | string | One-line human summary |
+| `recommended_action` | string, optional | One-line advisory next step for a calling agent, derived from the worst status and risk flags: block the install, review the warnings, or proceed. Advisory text only; consumers decide whether and how to act on it |
 
 Example:
 
@@ -202,6 +207,8 @@ ReleaseNote: `tag` (string), `name` (string, nullable), `published_at` (string, 
 
 ### `discover` / `oss_discover`
 
+Sources run in parallel: GitHub repository search, the official registry search endpoints (crates.io, npm, and RubyGems), Hacker News, and, when configured, self-hosted web search. The registry search runs unconditionally, so `discover` works standalone at full strength with no self-hosted backend; registry hits are folded into `candidates` like any other source.
+
 | Field | Type | Notes |
 |---|---|---|
 | `query` | string | The validated query |
@@ -247,6 +254,15 @@ IssueItem: `number` (number), `title` (string), `body` (string, nullable), `stat
 
 The document is a single [VerifyReport](#verifyreport).
 
+Input (`VerifyParams`):
+
+| Field | Type | Notes |
+|---|---|---|
+| `target` | string | Package name or `owner/repo` slug |
+| `ecosystem` | string, optional | Ecosystem hint; inferred when omitted |
+| `repo` | string, optional | Explicit `owner/repo` cross-check |
+| `version` | string, optional | Pins the check to a specific version of the package. When set, registry and deps.dev evidence is resolved for that version (version-pinned verification); when omitted, the latest version is checked as before.
+
 ### `alternatives` / `oss_alternatives`
 
 | Field | Type | Notes |
@@ -265,12 +281,12 @@ The document is a single [VerifyReport](#verifyreport).
 
 Audits a batch of dependencies in one pass, verifying each package with the same pipeline as `verify`.
 
-On the CLI, `mekiki audit <manifest>` reads a manifest or lockfile file. Accepted types are the manifests `Cargo.toml`, `package.json`, `pyproject.toml`, and `go.mod`, and the lockfiles `Cargo.lock`, `package-lock.json`, and `requirements.txt`. The optional `--limit` flag caps how many packages are verified, in file order; it accepts 1 to 200 and defaults to 50.
+On the CLI, `mekiki audit <manifest>` reads a manifest or lockfile file. Accepted types are the manifests `Cargo.toml`, `package.json`, `pyproject.toml`, and `go.mod`, and the lockfiles `Cargo.lock`, `package-lock.json`, `requirements.txt`, `pnpm-lock.yaml`, `yarn.lock`, `uv.lock`, `poetry.lock`, `composer.json`, `composer.lock`, and `Gemfile.lock`. The optional `--limit` flag caps how many packages are verified, in file order; it accepts 1 to 200 and defaults to 50.
 
 Over MCP, `oss_audit` never reads a filesystem path. The call supplies one of:
 
-- `manifest_type` (`"Cargo.toml"`, `"package.json"`, `"pyproject.toml"`, `"go.mod"`, `"Cargo.lock"`, `"package-lock.json"`, or `"requirements.txt"`) plus `manifest_content` (the manifest or lockfile text inline, maximum 256 KiB), or
-- `packages`, an array of `{ "ecosystem": "...", "package": "..." }` objects with at most 100 entries.
+- `manifest_type` (`"Cargo.toml"`, `"package.json"`, `"pyproject.toml"`, `"go.mod"`, `"Cargo.lock"`, `"package-lock.json"`, `"requirements.txt"`, `"pnpm-lock.yaml"`, `"yarn.lock"`, `"uv.lock"`, `"poetry.lock"`, `"composer.json"`, `"composer.lock"`, or `"Gemfile.lock"`) plus `manifest_content` (the manifest or lockfile text inline, maximum 256 KiB), or
+- `packages`, an array of `{ "ecosystem": "...", "package": "...", "version": "..." }` objects with at most 100 entries. `ecosystem` and `package` are required; `version` is optional and pins the verification to that specific release (version-pinned verification through deps.dev).
 
 The optional `limit` argument accepts 1 to 100. It defaults to 50 for manifest audits and to `min(packages.len(), 100)` for an inline `packages` audit.
 
@@ -281,7 +297,10 @@ The optional `limit` argument accepts 1 to 100. It defaults to 50 for manifest a
 | `passed` | number | Packages whose worst check was `Pass` |
 | `warned` | number | Packages whose worst check was `Warn` |
 | `failed` | number | Packages whose worst check was `Fail`, or that could not be verified |
+| `truncated_count` | number | Number of packages that remained unverified because the audit hit the `limit` cap; `0` when everything in the source was verified |
 | `results` | array of VerifyReport | One full verification report per audited package |
+
+The inline `packages` entries are `AuditTarget` objects: `ecosystem` (string), `package` (string), and an optional `version` (string) that pins the verification to a specific release.
 
 If the manifest cannot be read or parsed, the CLI exits non-zero with a plain-text error and the MCP call returns `isError: true`; no partial document is emitted.
 
@@ -313,7 +332,7 @@ BlockedPackage:
 | `ecosystem` | string | Ecosystem key (see [Ecosystem keys](#ecosystem-keys)) |
 | `package` | string | Name as written in the command |
 | `status` | VerifyStatus | Worst check status for the package |
-| `risk_flags` | array of string | Open set, e.g. `typosquatting_suspected`, `target_missing`, `custom_registry_override`, `unverified_remote_install` |
+| `risk_flags` | array of string, open set | e.g. `typosquatting_suspected`, `target_missing`, `custom_registry_override`, `unverified_remote_install`. Look-alike detection also covers combosquatting (popular names embedded in compound names) and Unicode homoglyph look-alikes, reported through the same open set |
 | `summary` | string | One-line human evidence for the verdict |
 
 With `--strict`, warning-grade signals (such as a close-name match under the deny threshold) deny as well. On an internal error the hook fails open by default: it exits 0 and prints a plain-text warning on stderr. With `--fail-closed`, an internal error is treated as a block instead: exit 2 in the default and `--json` formats, or the deny envelope with exit 0 under `--format claude-code`.

@@ -10,4 +10,5 @@ pub mod report;
 pub mod scoring;
 pub mod security;
 pub mod typosquat;
+pub mod update;
 pub mod verify;

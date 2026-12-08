@@ -305,3 +305,130 @@ fn sanitizer_system_prompt_phrases_are_adversary_specific() {
     assert!(hostile.injection_suspected, "{hostile:?}");
     assert!(hostile.text.contains("QUARANTINED"));
 }
+
+#[test]
+fn dlp_blocks_basic_auth_and_x_api_key_headers() {
+    let p = Policy::default().unwrap().dlp;
+    for q in [
+        "Authorization: Basic dXNlcjpwYXNzd29yZA==",
+        "authorization: basic aGVsbG86c2VjcmV0",
+        "x-api-key: a1b2c3d4e5f6g7h8",
+        "X-Api-Key: 8s7d6f5g4h3j2k1l",
+    ] {
+        assert!(validate_query(q, &p).is_err(), "{q}");
+        assert!(validate_safe_arg(q, &p).is_err(), "{q}");
+    }
+    // header names without a secret value stay allowed
+    for q in ["how to send x-api-key header", "basic auth vs bearer"] {
+        assert!(validate_query(q, &p).is_ok(), "{q}");
+    }
+}
+
+#[test]
+fn dlp_blocks_high_entropy_hex_secrets() {
+    let p = Policy::default().unwrap().dlp;
+    let hex32 = "0123456789abcdef0123456789abcdef";
+    let hex40 = "0123456789abcdef0123456789abcdef01234567";
+
+    // secret-keyword context flags any high-entropy hex blob
+    for q in [
+        format!("api key {hex32}"),
+        format!("secret {hex32}"),
+        format!("token {hex32}"),
+        format!("password {hex32}"),
+    ] {
+        assert!(validate_query(&q, &p).is_err(), "{q}");
+    }
+
+    // standalone high-entropy hex blobs are flagged on their own
+    assert!(validate_query(&format!("download {hex32}"), &p).is_err());
+    assert!(validate_query(&format!("lookup {hex40}"), &p).is_err());
+
+    // commit-hash-only lookups stay allowed
+    for q in [
+        format!("git commit {hex40}"),
+        hex40.to_owned(),
+        format!("checkout {hex40}"),
+    ] {
+        assert!(validate_query(&q, &p).is_ok(), "{q}");
+    }
+
+    // low-entropy hex is not flagged
+    let low = "aaaa1111aaaa1111aaaa1111aaaa1111";
+    assert!(validate_query(&format!("data {low}"), &p).is_ok());
+}
+
+#[test]
+fn dlp_blocks_extended_private_ip_ranges() {
+    let p = Policy::default().unwrap().dlp;
+    for q in [
+        "fd00::1",
+        "fc00::abcd",
+        "fe80::1",
+        "febf::1",
+        "100.64.13.37",
+        "100.127.0.1",
+        "198.18.4.5",
+        "198.19.250.3",
+        "::10.0.0.1",
+        "::ffff:10.0.0.7",
+    ] {
+        assert_eq!(validate_query(q, &p), Err(DlpError::PrivateIp), "{q}");
+        assert_eq!(validate_safe_arg(q, &p), Err(DlpError::PrivateIp), "{q}");
+    }
+    // public and out-of-range addresses remain allowed
+    for q in [
+        "8.8.8.8",
+        "100.128.0.1",
+        "100.63.0.1",
+        "198.20.0.1",
+        "fd00:0:0:0:0:0:0:1extra",
+        "example.com",
+    ] {
+        assert!(validate_query(q, &p).is_ok(), "{q}");
+    }
+}
+
+#[test]
+fn mcp_stdio_rejects_oversized_lines_with_32600() {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_mekiki"));
+    cmd.arg("--privacy")
+        .arg("offline")
+        .arg("mcp")
+        .env("MEKIKI_CACHE", dir.path().join("cache.db"))
+        .env_remove("MEKIKI_SEARCH_URL")
+        .env_remove("RUSTXNG_URL")
+        .env_remove("SEARXNG_URL")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+
+    // a line beyond the 1 MiB cap is rejected without buffering it
+    let oversized = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"pad\":\"{}\"}}\n",
+        "a".repeat(1_048_580)
+    );
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(oversized.as_bytes()).unwrap();
+    stdin
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n")
+        .unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut lines = stdout.lines();
+    let first = lines.next().unwrap_or_default();
+    assert!(first.contains("-32600"), "first line: {first}");
+    assert!(first.contains("1 MiB"), "first line: {first}");
+    let second = lines.next().unwrap_or_default();
+    assert!(second.contains("\"id\":2"), "second line: {second}");
+    assert!(second.contains("result"), "second line: {second}");
+    assert!(lines.next().is_none(), "unexpected extra output: {stdout}");
+}

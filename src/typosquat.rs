@@ -972,7 +972,40 @@ fn pep503_normalize(name: &str) -> String {
     out
 }
 
-fn canonical_name(ecosystem: &str, name: &str) -> String {
+fn ascii_confusable(c: char) -> Option<char> {
+    match c {
+        'а' | 'α' => Some('a'),
+        'е' | 'ε' => Some('e'),
+        'о' | 'ο' => Some('o'),
+        'р' | 'ρ' => Some('p'),
+        'с' | 'ϲ' => Some('c'),
+        'х' | 'χ' => Some('x'),
+        'і' | 'ι' => Some('i'),
+        'у' | 'υ' => Some('y'),
+        'к' | 'κ' => Some('k'),
+        'т' | 'τ' => Some('t'),
+        _ => None,
+    }
+}
+
+fn fold_confusables(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if let Some(mapped) = ascii_confusable(c) {
+                return mapped;
+            }
+            let mut lower = c.to_lowercase();
+            if let (Some(first), None) = (lower.next(), lower.next())
+                && let Some(mapped) = ascii_confusable(first)
+            {
+                return mapped;
+            }
+            c
+        })
+        .collect()
+}
+
+fn canonical_name_unfolded(ecosystem: &str, name: &str) -> String {
     let trimmed = name.trim();
     match ecosystem.to_ascii_lowercase().as_str() {
         "pypi" | "python" | "pip" => pep503_normalize(trimmed),
@@ -980,6 +1013,10 @@ fn canonical_name(ecosystem: &str, name: &str) -> String {
         "go" | "golang" => trimmed.to_owned(),
         _ => trimmed.to_ascii_lowercase(),
     }
+}
+
+fn canonical_name(ecosystem: &str, name: &str) -> String {
+    fold_confusables(&canonical_name_unfolded(ecosystem, name))
 }
 
 fn separatorless(name: &str) -> String {
@@ -1001,21 +1038,74 @@ fn reversed_hyphen_parts(name: &str) -> Option<String> {
     Some(reversed.join("-"))
 }
 
+const COMBOSQUAT_SUFFIXES: &[&str] = &[
+    "utils", "official", "helper", "sdk", "cli", "core", "dev", "js", "py", "rs",
+];
+const COMBOSQUAT_PREFIXES: &[&str] = &["py", "node", "rust", "python", "go"];
+
+fn combosquat_target(
+    candidate: &str,
+    canonical_popular: &[(&'static str, String)],
+) -> Option<&'static str> {
+    for (name, canonical) in canonical_popular {
+        for separator in ['-', '_'] {
+            for prefix in COMBOSQUAT_PREFIXES {
+                let prefix_len = prefix.len() + 1;
+                if candidate.len() == prefix_len + canonical.len()
+                    && candidate.starts_with(prefix)
+                    && candidate.as_bytes().get(prefix.len()) == Some(&(separator as u8))
+                    && candidate.ends_with(canonical)
+                {
+                    return Some(name);
+                }
+            }
+            for suffix in COMBOSQUAT_SUFFIXES {
+                let suffix_len = suffix.len() + 1;
+                if candidate.len() == canonical.len() + suffix_len
+                    && candidate.starts_with(canonical)
+                    && candidate.as_bytes().get(canonical.len()) == Some(&(separator as u8))
+                    && candidate.ends_with(suffix)
+                {
+                    return Some(name);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TyposquatMatchKind {
+    Separator,
+    Reversed,
+    Combosquat,
+    Homoglyph,
+    EditDistance,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TyposquatMatch {
+    pub target: &'static str,
+    pub kind: TyposquatMatchKind,
+}
+
 /// Return the popular package that `package` suspiciously resembles, if any.
 ///
 /// Exact matches (including PEP 503 normalization for Python) are never
 /// flagged. Separator-only differences remain detections for ecosystems where
 /// `-` and `_` identify distinct packages, because that is a real typosquatting
 /// vector there.
-pub fn find_typosquat_target(ecosystem: &str, package: &str) -> Option<&'static str> {
+pub fn find_typosquat_match(ecosystem: &str, package: &str) -> Option<TyposquatMatch> {
     let popular = popular_packages(ecosystem);
     if popular.is_empty() {
         return None;
     }
-    let candidate = canonical_name(ecosystem, package);
-    if candidate.chars().count() < 4 || candidate.is_empty() {
+    let raw_candidate = canonical_name_unfolded(ecosystem, package);
+    if raw_candidate.chars().count() < 4 || raw_candidate.is_empty() {
         return None;
     }
+    let candidate = fold_confusables(&raw_candidate);
+    let homoglyph_folded = candidate != raw_candidate;
 
     let canonical_popular: Vec<(&'static str, String)> = popular
         .iter()
@@ -1024,9 +1114,20 @@ pub fn find_typosquat_target(ecosystem: &str, package: &str) -> Option<&'static 
         .collect();
     if canonical_popular
         .iter()
-        .any(|(_, canonical)| *canonical == candidate)
+        .any(|(_, canonical)| *canonical == raw_candidate)
     {
         return None;
+    }
+
+    if homoglyph_folded
+        && let Some((name, _)) = canonical_popular
+            .iter()
+            .find(|(_, canonical)| *canonical == candidate)
+    {
+        return Some(TyposquatMatch {
+            target: name,
+            kind: TyposquatMatchKind::Homoglyph,
+        });
     }
 
     let candidate_separatorless = separatorless(&candidate);
@@ -1034,7 +1135,21 @@ pub fn find_typosquat_target(ecosystem: &str, package: &str) -> Option<&'static 
         .iter()
         .find(|(_, canonical)| separatorless(canonical) == candidate_separatorless)
     {
-        return Some(name);
+        return Some(TyposquatMatch {
+            target: name,
+            kind: if homoglyph_folded {
+                TyposquatMatchKind::Homoglyph
+            } else {
+                TyposquatMatchKind::Separator
+            },
+        });
+    }
+
+    if let Some(name) = combosquat_target(&candidate, &canonical_popular) {
+        return Some(TyposquatMatch {
+            target: name,
+            kind: TyposquatMatchKind::Combosquat,
+        });
     }
 
     if let Some(reversed) = reversed_hyphen_parts(&candidate)
@@ -1042,7 +1157,10 @@ pub fn find_typosquat_target(ecosystem: &str, package: &str) -> Option<&'static 
             .iter()
             .find(|(_, canonical)| **canonical == reversed)
     {
-        return Some(name);
+        return Some(TyposquatMatch {
+            target: name,
+            kind: TyposquatMatchKind::Reversed,
+        });
     }
 
     let candidate_len = candidate.chars().count();
@@ -1069,5 +1187,17 @@ pub fn find_typosquat_target(ecosystem: &str, package: &str) -> Option<&'static 
             }
         }
     }
-    best.map(|(name, _)| name)
+    best.map(|(name, _)| TyposquatMatch {
+        target: name,
+        kind: if homoglyph_folded {
+            TyposquatMatchKind::Homoglyph
+        } else {
+            TyposquatMatchKind::EditDistance
+        },
+    })
+}
+
+/// Return the popular package that `package` suspiciously resembles, if any.
+pub fn find_typosquat_target(ecosystem: &str, package: &str) -> Option<&'static str> {
+    find_typosquat_match(ecosystem, package).map(|m| m.target)
 }

@@ -154,6 +154,13 @@ pub enum Command {
         #[command(subcommand)]
         action: CacheAction,
     },
+    /// Check for or apply a verified self-update
+    Update {
+        #[arg(long)]
+        check: bool,
+        #[arg(long)]
+        yes: bool,
+    },
     /// Run environment and connectivity diagnostics
     Doctor,
 }
@@ -421,6 +428,7 @@ pub async fn run() -> ExitCode {
                 target,
                 ecosystem,
                 repo: repo_param,
+                version: None,
             };
             finish(engine.verify(params).await, json, |r| {
                 let mut out = format!("{}\n", r.summary);
@@ -524,7 +532,7 @@ pub async fn run() -> ExitCode {
                 }
             };
             let source = path.display().to_string();
-            let targets = match crate::audit::parse_manifest_with_limit(
+            let parsed = match crate::audit::parse_manifest_counted(
                 &source,
                 &content,
                 limit.clamp(1, 200),
@@ -532,7 +540,11 @@ pub async fn run() -> ExitCode {
                 Ok(t) => t,
                 Err(e) => return fail(&e),
             };
-            match engine.audit(source, targets).await {
+            let truncated_count = parsed.truncated_count;
+            match engine
+                .audit_with_truncated_count(source, parsed.targets, truncated_count)
+                .await
+            {
                 Ok(report) => {
                     if let Some(sarif_path) = sarif
                         && let Err(e) =
@@ -622,6 +634,63 @@ pub async fn run() -> ExitCode {
                 Err(e) => fail(&e.to_string()),
             },
         },
+        Command::Update { check, yes } => {
+            match crate::update::check_latest_release(&engine.cfg).await {
+                Ok(release) => {
+                    let should_apply = yes && !check && release.update_available;
+                    if should_apply {
+                        match crate::update::apply_update(&release).await {
+                            Ok(path) => {
+                                if json {
+                                    let mut payload =
+                                        serde_json::to_value(&release).unwrap_or_default();
+                                    if let Some(obj) = payload.as_object_mut() {
+                                        obj.insert(
+                                            "updated_path".to_owned(),
+                                            serde_json::Value::String(path.display().to_string()),
+                                        );
+                                    }
+                                    match serde_json::to_string_pretty(&payload) {
+                                        Ok(text) => println!("{text}"),
+                                        Err(e) => return fail(&e.to_string()),
+                                    }
+                                } else {
+                                    println!(
+                                        "updated mekiki {} -> {} at {}",
+                                        release.current_version,
+                                        release.latest_version,
+                                        path.display()
+                                    );
+                                }
+                                ExitCode::SUCCESS
+                            }
+                            Err(e) => fail(&scrub_secrets(&e)),
+                        }
+                    } else {
+                        if json {
+                            match serde_json::to_string_pretty(&release) {
+                                Ok(text) => println!("{text}"),
+                                Err(e) => return fail(&e.to_string()),
+                            }
+                        } else {
+                            println!("current version: {}", release.current_version);
+                            println!(
+                                "latest version: {} ({})",
+                                release.latest_version, release.tag_name
+                            );
+                            if release.update_available {
+                                println!("update available: {}", release.html_url);
+                                println!("run `mekiki update --yes` to verify and apply it");
+                            } else {
+                                println!("mekiki is up to date");
+                            }
+                        }
+                        ExitCode::SUCCESS
+                    }
+                }
+                Err(e) => fail(&scrub_secrets(&e)),
+            }
+        }
         Command::Doctor => {
             let report = engine.doctor().await;
             if json {
@@ -724,6 +793,7 @@ async fn verify_hook_packages(
                         target: target.package,
                         ecosystem: Some(target.ecosystem),
                         repo: None,
+                        version: None,
                     })
                     .await;
                 (idx, result)

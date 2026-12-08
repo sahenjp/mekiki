@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes what each module in the `mekiki` codebase does, how data flows from a user query to a verified recommendation, and where to extend. Paths refer to files under `src/` unless noted. Behavior descriptions match the code on the current `main` branch. The machine-readable output contract for every command and MCP tool is specified in [SCHEMA.md](SCHEMA.md).
+This document describes what each module in the `mekiki` codebase does, how data flows from a user query to a verified recommendation, and where to extend. Paths refer to files under `src/` unless noted. Behavior descriptions match the current `main` branch. The machine-readable output contract for every command and MCP tool is specified in [SCHEMA.md](SCHEMA.md). Releases are versioned with CalVer (`YYYY.M.PATCH`, for example `2026.12.4`), while the JSON output contract keeps its own independent SemVer and additive, non-breaking compatibility policy (see [SCHEMA.md](SCHEMA.md)).
 
 ## Overview
 
@@ -54,20 +54,23 @@ plus a zero-dependency Python bridge (`skills/mekiki/scripts/mekiki_bridge.py`) 
 | `hook` | Pre-install gate: parse a shell command or a Claude Code `PreToolUse` payload, verify extracted package names, deny with exit code 2 |
 | `setup` | Print ready-to-paste MCP client snippets, and a Claude Code `PreToolUse` hook snippet via `--hook` |
 | `cache stats\|clear` | Local cache management |
+| `update` | CLI-only self-update: `--check` reports the latest release, `--yes` applies it after verifying the published SHA-256 checksum (`src/update.rs`) |
 | `doctor` | Environment and connectivity diagnostics |
 
 Configuration comes from environment variables in `RuntimeConfig::from_env` (`src/config.rs`): `MEKIKI_PRIVACY` (strict, self-hosted, standard, offline), `MEKIKI_POLICY` (policy TOML override, default embedded `config/default_policy.toml`), `MEKIKI_SEARCH_URL` / `RUSTXNG_URL` / `SEARXNG_URL` (optional self-hosted search), `MEKIKI_CACHE` (cache location), and `MEKIKI_ALLOW_UNAUTH_GITHUB`.
 
 ### MCP stdio (`src/mcp/stdio.rs`)
 
-Line-delimited JSON-RPC 2.0 on stdin/stdout. A dedicated reader thread feeds an async channel; a dedicated writer thread serializes responses and explicitly flushes stdout after every line, keeping protocol traffic clean of diagnostics (those go to stderr only). `src/mcp/mod.rs` implements `initialize`, `ping`, `tools/list`, and `tools/call` for six tools:
+Line-delimited JSON-RPC 2.0 on stdin/stdout. A dedicated reader thread feeds an async channel; a dedicated writer thread serializes responses and explicitly flushes stdout after every line, keeping protocol traffic clean of diagnostics (those go to stderr only). The reader enforces a 1 MiB cap per JSON-RPC line and rejects oversized lines instead of buffering them. `src/mcp/mod.rs` implements `initialize`, `ping`, `tools/list`, and `tools/call` for six tools:
 
-- `oss_discover` - scored discovery across GitHub, HN, and optional self-hosted web search
+- `oss_discover` - scored discovery across GitHub, the official crates.io / npm / RubyGems registry search endpoints, HN, and optional self-hosted web search
 - `oss_compare` - compare 1 to 8 repositories
 - `oss_inspect` - non-clone inspection of one repository
 - `oss_verify` - final anti-slopsquatting and fact-verification gate
 - `oss_alternatives` - maintained replacements for a legacy or bloated target
 - `oss_audit` - batch verification of dependencies supplied either as inline manifest text (`manifest_type` plus `manifest_content`) or as an inline `packages` list of `{ecosystem, package}` pairs; the MCP surface never reads filesystem paths
+
+The server is AI-friendly by construction: `initialize` returns an `instructions` field describing the intended selection workflow, and every entry in `tools/list` carries an `annotations` block with the read-only hint set, so harnesses can enforce least privilege.
 
 Every tool accepts an optional per-call `privacy` argument. The server ranks profiles (standard 0, self-hosted 1, strict 2, offline 3) and refuses any call that would relax the configured profile; tightening creates a scoped `Engine` view over the same cache. Errors and tool results pass through `scrub_secrets` before leaving the process.
 
@@ -83,11 +86,11 @@ An axum server that reuses the same JSON-RPC handler over HTTP. Hardening is lay
 
 ### Python bridge (`skills/mekiki/scripts/mekiki_bridge.py`)
 
-A standard-library-only script for harnesses without MCP. It reads the daemon token from the same platform paths, probes `MEKIKI_DAEMON_URL` (default `http://127.0.0.1:18790`, localhost enforced unless `MEKIKI_ALLOW_REMOTE_DAEMON=1`), and calls the daemon. If the daemon is unhealthy, it falls back to invoking the `mekiki` binary directly (found via `MEKIKI_BIN` or standard lookup), mirroring all five subcommands plus `compare --html`. Transport failures are reported as unverified evidence rather than swallowed.
+A standard-library-only script for harnesses without MCP. It reads the daemon token from the same platform paths, probes `MEKIKI_DAEMON_URL` (default `http://127.0.0.1:18790`, localhost enforced unless `MEKIKI_ALLOW_REMOTE_DAEMON=1`), and calls the daemon. If the daemon is unhealthy, it falls back to invoking the `mekiki` binary directly (found via `MEKIKI_BIN` or standard lookup), mirroring all five subcommands plus `compare --html` and `audit`. Transport failures are reported as unverified evidence rather than swallowed.
 
 ### Pre-install hook (`src/hook.rs`)
 
-`mekiki hook` is the CLI-only enforcement surface: a gate that sits between a coding agent and the shell. It reads the command from stdin, either as a raw shell command line or as the JSON document Claude Code pipes to a `PreToolUse` hook (the `tool_input.command` field is extracted when present), or from the `--command <command>` flag. A small tokenizer splits shell segments on newlines, `;`, `|`, and `&&`, then recognizes install commands for seven ecosystems: `npm install`, `npm i`, and `npm add`, plus the runners `npx`, `bunx`, `pnpm dlx`, `yarn dlx`, and `npm exec`, whose arguments are treated as npm packages (npm); `pnpm add`, `yarn add`, and `bun add` (npm); `python -m pip install`, `uv pip install`, `uv add`, `poetry add`, and `pipx install` (PyPI); `uvx` (PyPI); `cargo add`, `cargo install`, and `cargo binstall` (crates); `gem install` and `bundle add` (RubyGems); `go get` and `go install` (Go); `composer require` (Packagist); and `dotnet add package` (NuGet). Version specifiers, scoped package suffixes, and value-taking flags are stripped so only real package names are extracted. Every extracted package name is checked against the typosquatting detector (`src/typosquat.rs`, below) and probed on its registry.
+`mekiki hook` is the CLI-only enforcement surface: a gate that sits between a coding agent and the shell. It reads the command from stdin, either as a raw shell command line or as the JSON document Claude Code pipes to a `PreToolUse` hook (the `tool_input.command` field is extracted when present), or from the `--command <command>` flag. A small tokenizer splits shell segments on newlines, `;`, `|`, and `&&`, then recognizes install commands for seven ecosystems: `npm install`, `npm i`, and `npm add`, plus the runners `npx`, `bunx`, `pnpm dlx`, `yarn dlx`, and `npm exec`, whose arguments are treated as npm packages (npm); `pnpm add`, `pnpm i`, `yarn add`, `yarn global add`, `bun add`, and `bun i` (npm); `python -m pip install` and other `python3.x -m pip` forms, `uv pip install`, `uv add`, `poetry add`, `pipx install`, and `deno add` with npm specifiers (PyPI and npm per syntax); `uvx` (PyPI); `cargo add`, `cargo install`, and `cargo binstall` (crates); `gem install` and `bundle add` (RubyGems); `go get` and `go install` (Go); `composer require` (Packagist); and `dotnet add package` (NuGet). Version specifiers, scoped package suffixes, and value-taking flags are stripped so only real package names are extracted. Every extracted package name is checked against the typosquatting detector (`src/typosquat.rs`, below) and probed on its registry. The tokenizer also resolves shell indirection recursively: `$(...)` substitutions, backticks, `sh -c`, `eval`, `command`, `exec`, and `xargs` wrappers, and `{...}` / `(...)` groups are unwrapped so an install cannot hide inside them, and raw tokens such as `@https://...` URLs and `npm:` alias specifiers are checked as installs. Registry-poisoning commands (`npm config set` and `pip config set` writing a custom registry, with environment variables matched case-insensitively) are flagged as well.
 
 The evaluation classifies each package verdict: severe findings (`typosquatting_suspected`, `target_missing`, `slopsquat_suspect`, `deprecated_or_yanked`, `known_vulnerabilities`) block, registry overrides and remote URL installs surface as the `custom_registry_override` and `unverified_remote_install` risk flags, and warning-grade findings block only under `--strict`.
 
@@ -103,7 +106,7 @@ The engine is a module directory: `mod.rs` defines `Engine` (a `RuntimeConfig` p
 ### `discover` (`src/engine/discover.rs`)
 
 1. Validates the query (`validate_query`) and optional language against the DLP policy; clamps `limit` to 1..30 (default 10) and computes an upstream fetch size of `min(limit * 2, 100)`.
-2. Runs GitHub repo search, HN search, and self-hosted web search in parallel with `tokio::join!`. Failures in optional sources become warnings, not errors.
+2. Runs GitHub repo search, official registry search (crates.io, npm, and RubyGems search endpoints), HN search, and self-hosted web search in parallel with `tokio::join!`. The registry search runs unconditionally, so discovery works standalone at full strength with no `MEKIKI_SEARCH_URL` configured; failures in optional sources become warnings, not errors.
 3. Unless offline, backfills `RepoDetails` for slugs extracted from web and HN hits, skipping archived and fork repositories.
 4. Deduplicates by slug, scores each candidate with `score_repo` against the chosen profile, sorts by total score, truncates to the limit.
 5. Returns candidates, raw HN mentions, raw web hits, and warnings, so callers can keep evidence attached to conclusions.
@@ -132,17 +135,21 @@ The final gate. Input is a package name or `owner/repo` slug plus an ecosystem h
 
 ### `audit`
 
-The engine workflow lives in `src/engine/verify.rs`; manifest parsing and the report types live in `src/audit.rs`. The input is one dependency manifest or lockfile: on the CLI a local file path (`Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`, and the lockfiles `Cargo.lock`, `package-lock.json`, `requirements.txt`); over MCP (`oss_audit`) the manifest text itself plus an optional `manifest_type` argument, because the MCP surface never reads filesystem paths.
+The engine workflow lives in `src/engine/verify.rs`; manifest parsing and the report types live in `src/audit.rs`. The input is one dependency manifest or lockfile: on the CLI a local file path (`Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`, and the lockfiles `Cargo.lock`, `package-lock.json`, `requirements.txt`, `pnpm-lock.yaml`, `yarn.lock`, `uv.lock`, `poetry.lock`, `composer.json`, `composer.lock`, and `Gemfile.lock`); over MCP (`oss_audit`) the manifest text itself plus an optional `manifest_type` argument, because the MCP surface never reads filesystem paths.
 
-1. Parses the manifest and extracts the dependencies (name plus version requirement where the format records one). Unreadable or unparsable manifests fail fast with a plain error, before any network activity. Lockfile parsing also lives in `src/audit.rs`: `Cargo.lock` contributes every `[[package]]` name, `package-lock.json` contributes every entry under `packages` (falling back to the `dependencies` map in lockfileVersion 1), and `requirements.txt` is parsed line by line with the same specifier stripping as `pyproject.toml` dependencies, ignoring comments and blanks. `pyproject.toml` parsing covers both `[project.dependencies]` and the legacy `[tool.poetry.dependencies]` table. Names are deduplicated per (ecosystem, package) pair, in file order.
-2. Resolves each dependency to its registry ecosystem and runs the same evidence pipeline as `verify` (registry existence, typosquatting and slopsquatting checks, package status, CVEs, Scorecard, hooks), producing one `VerifyReport` per package.
-3. Emits an `AuditReport`: per-package `Pass` / `Warn` / `Fail` status, `total` / `passed` / `warned` / `failed` counts, and one full `VerifyReport` per audited package in `results`. The JSON shape is specified in [SCHEMA.md](SCHEMA.md).
+1. Parses the manifest and extracts the dependencies (name plus version requirement where the format records one). Unreadable or unparsable manifests fail fast with a plain error, before any network activity. Lockfile parsing also lives in `src/audit.rs`: `Cargo.lock` contributes every `[[package]]` name, resolving renamed dependencies and workspace/target-scoped entries to their canonical crates.io names; `package-lock.json` contributes every entry under `packages` (falling back to the `dependencies` map in lockfileVersion 1); and `pnpm-lock.yaml`, `yarn.lock`, `uv.lock`, `poetry.lock`, `composer.json` / `composer.lock`, `Gemfile.lock`, and `requirements.txt` are parsed with format-appropriate extraction, requirements line by line with the same specifier stripping as `pyproject.toml` dependencies, ignoring comments and blanks. `pyproject.toml` parsing covers both `[project.dependencies]` and the legacy `[tool.poetry.dependencies]` table. Names are deduplicated per (ecosystem, package) pair, in file order.
+2. Resolves each dependency to its registry ecosystem and runs the same evidence pipeline as `verify` (registry existence, typosquatting and slopsquatting checks, package status, CVEs, Scorecard, hooks), producing one `VerifyReport` per package. Names containing `/` are routed to the registries that use path-shaped names (Packagist `vendor/package`, Go module paths) instead of being rejected. When a target carries an explicit version, registry and deps.dev evidence is resolved for that version (version-pinned verification).
+3. Emits an `AuditReport`: per-package `Pass` / `Warn` / `Fail` status, `total` / `passed` / `warned` / `failed` counts, a `truncated_count` reporting how many packages remained unverified when the cap hit, and one full `VerifyReport` per audited package in `results`. The JSON shape is specified in [SCHEMA.md](SCHEMA.md).
 4. Because a lockfile can hold hundreds of transitive entries, the audit is capped: `--limit` on the CLI accepts 1 to 200 (default 50), and the `limit` argument on `oss_audit` accepts 1 to 100 (default 50 for manifest audits, `min(packages.len(), 100)` for an inline `packages` audit). Packages are verified in file order.
 5. `mekiki audit <manifest> --sarif <path>` additionally renders the result as a SARIF 2.1.0 log (see Reports below) for CI code scanning.
 
 ### `doctor` (`src/engine/verify.rs`)
 
 Reports the binary version, whether a GitHub token is present, the active privacy profile, cache entry counts, and whether the configured search URL answers `/readyz`. It is read-only and safe to run anywhere.
+
+### Self-update (`src/update.rs`)
+
+`mekiki update` is the only write-capable command, and it is CLI-only: no MCP tool can trigger it. `--check` queries the latest GitHub release and prints the comparison against the running version. `--yes` downloads the release archive for the current platform, verifies the binary against the SHA-256 checksum published in the release's `SHA256SUMS.txt`, and only then replaces the installed binary. A checksum mismatch aborts the update without touching the existing installation.
 
 ## Upstream clients (`src/clients/`)
 
@@ -151,7 +158,7 @@ All clients go through `SafeHttpClient` (`src/security/net.rs`), never a raw req
 | Client | Upstream | Role |
 | --- | --- | --- |
 | `github/` | api.github.com, raw.githubusercontent.com | Raw and "core" repo searches run in parallel; `batch_compare_repos` uses GraphQL when a token is available and falls back to unauthenticated REST (60 req/h) otherwise; `inspect_repo` fetches trees, files, issues, releases |
-| `registries.rs` | crates.io, registry.npmjs.org, api.npmjs.org, pypi.org, rubygems.org, proxy.golang.org, repo.packagist.org, api.nuget.org | Registry existence, latest version, creation date, download counts, repo backlink, license, deprecated or yanked status, install hooks across crates, npm, PyPI, RubyGems, Go modules, PHP (Packagist), and .NET (NuGet); `normalize_ecosystem` also accepts go, packagist, nuget, and maven aliases |
+| `registries.rs` | crates.io, registry.npmjs.org, api.npmjs.org, pypi.org, rubygems.org, proxy.golang.org, repo.packagist.org, api.nuget.org | Registry existence, latest version, creation date, download counts, repo backlink, license, deprecated or yanked status, install hooks across crates, npm, PyPI, RubyGems, Go modules, PHP (Packagist), and .NET (NuGet); the crates.io, npm, and RubyGems search endpoints also feed `discover` with standalone registry search. `normalize_ecosystem` also accepts go, packagist, nuget, and maven aliases |
 | `depsdev.rs` | api.deps.dev | Transitive dependency count, OpenSSF Scorecard score and per-check scores, OSV advisory count and IDs, earliest publish date |
 | `hn.rs` | hn.algolia.com | Community discussion signals, with filler-word filtering so marketing adjectives do not pollute queries |
 | `rustxng.rs` | self-hosted SearXNG (opt-in) | Web search fallback that only activates when `MEKIKI_SEARCH_URL` is set and the privacy profile is `standard` or `self-hosted`; extracts repo slugs from hits; default engines `github,hackernews,reddit`, overridable via `MEKIKI_SEARCH_ENGINES` |
@@ -220,7 +227,7 @@ Weights come from `config/default_policy.toml` per profile: `production-safe` (d
 
 ## Verification pipeline (`src/verify.rs`)
 
-`evaluate_verification` turns collected evidence into a list of named `VerifyCheck` entries, each `Pass`, `Warn`, or `Fail`, plus risk flags and a summary line. The overall report status is the worst check. Checks include:
+`evaluate_verification` turns collected evidence into a list of named `VerifyCheck` entries, each `Pass`, `Warn`, or `Fail`, plus risk flags and a summary line. The overall report status is the worst check. Each `VerifyReport` also carries a `recommended_action` string (specified in [SCHEMA.md](SCHEMA.md)): an advisory next step for a calling agent, derived from the worst status and risk flags (block the install, review the warnings, or proceed). It is advisory text for the caller; mekiki never acts on it. Checks include:
 
 - registry existence and identity for the resolved ecosystem
 - repository backlink: does the registry entry point back to the repository, and does the repository manifest name match
@@ -243,7 +250,7 @@ The look-alike check used by `verify`, `audit`, and `hook` lives in `src/typosqu
 - OSA (Optimal String Alignment, the restricted Damerau-Levenshtein) distance with adjacent transposition cost 1, under a length-scaled threshold (1 for short names, 2 for names of 7 characters or more), so one- and two-edit look-alikes and single transpositions of popular packages are caught;
 - separatorless and reversed-hyphen-part matching, so separator-only variants and swapped compound names are caught even when the edit distance sits at the threshold boundary.
 
-An exact match against the popular name never trips the check, and names shorter than 4 characters are skipped to keep the false-positive rate low. The dictionaries are embedded in the binary, so the check needs no network access and runs well inside `hook`'s latency budget. Registry probes add the second half of the gate: a name that clears the dictionary but does not exist on its registry is reported as a separate reason.
+Two further look-alike classes are checked alongside the distance metrics: combosquatting (a popular name embedded inside a longer compound name) and Unicode homoglyphs (look-alike characters, for example Cyrillic letters inside a Latin-looking name), both flagged before installation. An exact match against the popular name never trips the check, and names shorter than 4 characters are skipped to keep the false-positive rate low. The dictionaries are embedded in the binary, so the check needs no network access and runs well inside `hook`'s latency budget. Registry probes add the second half of the gate: a name that clears the dictionary but does not exist on its registry is reported as a separate reason.
 
 ## Reports (`src/report.rs`, `src/audit.rs`)
 

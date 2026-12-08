@@ -3,7 +3,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use std::{
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use thiserror::Error;
 #[derive(Debug, Error)]
@@ -18,7 +21,11 @@ pub struct CacheStats {
 }
 pub struct Cache {
     conn: Arc<Mutex<Connection>>,
+    put_count: AtomicU64,
 }
+
+const EXPIRED_PRUNE_GRACE_SECS: i64 = 7 * 24 * 60 * 60;
+const PRUNE_EVERY_PUTS: u64 = 32;
 impl Cache {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, CacheError> {
         if let Some(parent) = path.as_ref().parent()
@@ -38,9 +45,12 @@ impl Cache {
         c.pragma_update(None, "journal_mode", "WAL")?;
         c.busy_timeout(std::time::Duration::from_millis(5000))?;
         c.execute_batch("CREATE TABLE IF NOT EXISTS entries (key TEXT PRIMARY KEY, namespace TEXT NOT NULL, payload TEXT NOT NULL, etag TEXT, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);")?;
-        Ok(Self {
+        let cache = Self {
             conn: Arc::new(Mutex::new(c)),
-        })
+            put_count: AtomicU64::new(0),
+        };
+        cache.prune_expired(EXPIRED_PRUNE_GRACE_SECS)?;
+        Ok(cache)
     }
     fn now() -> i64 {
         std::time::SystemTime::now()
@@ -48,6 +58,15 @@ impl Cache {
             .unwrap()
             .as_secs() as i64
     }
+    pub fn prune_expired(&self, grace_secs: i64) -> Result<usize, CacheError> {
+        let now = Self::now();
+        let deleted = self.conn.lock().expect("cache mutex poisoned").execute(
+            "DELETE FROM entries WHERE expires_at + ?1 < ?2",
+            params![grace_secs, now],
+        )?;
+        Ok(deleted)
+    }
+
     pub fn normalize_key(key: &str) -> String {
         if key.contains('/') && !key.contains(char::is_whitespace) {
             key.to_string()
@@ -108,6 +127,9 @@ impl Cache {
         let now = Self::now();
         let payload = scrub_secrets(payload);
         self.conn.lock().expect("cache mutex poisoned").execute("INSERT INTO entries(key,namespace,payload,etag,created_at,expires_at) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(key) DO UPDATE SET namespace=excluded.namespace,payload=excluded.payload,etag=excluded.etag,created_at=excluded.created_at,expires_at=excluded.expires_at",params![k,namespace,&payload,etag,now,now+ttl_secs])?;
+        if (self.put_count.fetch_add(1, Ordering::Relaxed) + 1).is_multiple_of(PRUNE_EVERY_PUTS) {
+            self.prune_expired(EXPIRED_PRUNE_GRACE_SECS)?;
+        }
         Ok(())
     }
     pub fn touch(&self, key: &str, ttl_secs: i64) -> Result<bool, CacheError> {

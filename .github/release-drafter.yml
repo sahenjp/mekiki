@@ -1,3 +1,11 @@
+# Versioning: CalVer (YYYY.M.PATCH).
+# Tags look like v2026.12.0 -> v2026.12.1 -> v2027.1.0.
+# The YYYY and M fields carry the release date, so there is no automatic
+# major/minor bump to compute: a SemVer version-resolver would misread
+# "2026.12" as major 2026 and "bump" it to 2027.0.0.
+# Release maintainers set the CalVer tag on each release; release-drafter
+# resolves the version from that tag/title ($RESOLVED) and only falls back
+# to $NEXT_PATCH_VERSION when a run creates an untagged draft.
 name-template: 'v$RESOLVED_VERSION'
 tag-template: 'v$RESOLVED_VERSION'
 categories:
@@ -22,24 +30,6 @@ categories:
       - chore
 change-template: '- $TITLE @$AUTHOR (#$NUMBER)'
 change-title-escapes: '\<*_&'
-version-resolver:
-  major:
-    labels:
-      - breaking
-  minor:
-    labels:
-      - feat
-      - enhancement
-  patch:
-    labels:
-      - fix
-      - bug
-      - security
-      - docs
-      - ci
-      - dependencies
-      - chore
-  default: patch
 autolabeler:
   - label: breaking
     title:

@@ -6,10 +6,10 @@
 
 | Version | Supported |
 | ------- | --------- |
-| 0.4.x   | Yes       |
-| < 0.4.0 | No        |
+| 2026.12.x | Yes       |
+| Older releases | No    |
 
-Security fixes are released for the latest `0.4.x` release only. Older versions receive no backports.
+Versions follow CalVer (`YYYY.M.PATCH`, for example `2026.12.4`). Security fixes are released for the latest `2026.12.x` release only; older releases receive no backports.
 
 ## Five layers
 
@@ -24,6 +24,14 @@ Security fixes are released for the latest `0.4.x` release only. Older versions 
 GitHub authentication can use `GITHUB_TOKEN` or `GH_TOKEN`, or the active credentials from `gh auth login`. Without credentials, mekiki falls back to unauthenticated REST requests, limited to 60 requests per hour. GraphQL is unavailable in that fallback, so returned metadata is reduced and rate-limit failures are more likely.
 
 The daemon stores its token at `~/.config/mekiki/daemon.token` on Linux and other Unix systems, at `~/Library/Application Support/mekiki/daemon.token` on macOS, or at `%APPDATA%\mekiki\daemon.token` on Windows. Set `MEKIKI_TOKEN_FILE` to choose a different file. Keep the file readable only by the account running the daemon.
+
+## Self-update and agent-facing surfaces
+
+`mekiki update` is CLI-only. `--check` reports the latest available release and `--yes` downloads and applies it, but only after the downloaded binary is verified against the release's SHA-256 checksum. There is no update path over MCP, so no remote caller can ever trigger a binary replacement.
+
+The MCP server sends `instructions` on `initialize` and marks every tool with read-only `annotations` (`readOnlyHint`) in `tools/list`, so agent harnesses can enforce least privilege. Verification reports carry a `recommended_action` field (for example, block the install, review the warnings, or proceed). It is advisory text for the calling agent; mekiki never acts on it itself.
+
+`discover` and `oss_discover` search GitHub, the official crates.io, npm, and RubyGems search endpoints, and Hacker News in parallel. Registry search traffic is subject to the same host allowlist, DLP, and sanitization controls as every other request. An optional self-hosted search backend (`MEKIKI_SEARCH_URL`) adds web results but is never required. The Python bridge supports the `audit` subcommand in both daemon and CLI fallback modes, inheriting the same token and localhost rules.
 
 ## Residual limits
 

@@ -50,6 +50,10 @@ async fn mcp_initialize_notification_and_tools_list() {
     .unwrap();
     assert_eq!(init["result"]["protocolVersion"], "2024-11-05");
     assert_eq!(init["result"]["serverInfo"]["name"], "mekiki");
+    let instructions = init["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.contains("oss_discover -> oss_compare -> oss_verify"));
+    assert!(instructions.contains("recommended_action=install"));
+    assert!(instructions.contains("oss_audit"));
 
     let notif = handle_request(
         &engine,
@@ -79,6 +83,10 @@ async fn mcp_initialize_notification_and_tools_list() {
     }
     for t in tools {
         assert_eq!(t["inputSchema"]["type"], "object");
+        assert_eq!(t["annotations"]["readOnlyHint"], true);
+        assert_eq!(t["annotations"]["destructiveHint"], false);
+        assert_eq!(t["annotations"]["idempotentHint"], true);
+        assert_eq!(t["annotations"]["openWorldHint"], true);
     }
 }
 
@@ -197,6 +205,7 @@ async fn engine_verify_offline_accepts_rubygems_and_go() {
                 target: "rake".to_owned(),
                 ecosystem: Some(eco.to_owned()),
                 repo: None,
+                version: None,
             })
             .await
             .unwrap_or_else(|e| panic!("ecosystem {eco} rejected: {e}"));
@@ -283,6 +292,7 @@ async fn engine_verify_package_auto_resolves_registry_github_repo_from_cache() {
             target: "zod".to_owned(),
             ecosystem: Some("npm".to_owned()),
             repo: None,
+            version: None,
         })
         .await
         .unwrap();
@@ -1156,4 +1166,248 @@ async fn jsonrpc_line_parse_error_and_blank_notification() {
             .await
             .is_none()
     );
+}
+
+#[cfg(test)]
+mod red_team_b_engine_regressions {
+    use super::*;
+
+    fn cached_engine() -> (Engine, Arc<Cache>) {
+        let cache = Arc::new(Cache::open_in_memory().unwrap());
+        (standard_engine_with_cache(Arc::clone(&cache)), cache)
+    }
+
+    #[tokio::test]
+    async fn verify_uses_exact_requested_version_depsdev_cache_entry() {
+        let (engine, cache) = cached_engine();
+        let registry = RegistryInfo {
+            ecosystem: "npm".into(),
+            package: "pinnedpkg".into(),
+            exists: true,
+            created_at: Some("2020-01-01T00:00:00Z".into()),
+            downloads_total: Some(2_000_000),
+            license: Some("MIT".into()),
+            fetch_attempted: true,
+            ..Default::default()
+        };
+        cache
+            .put(
+                "registry:npm:pinnedpkg",
+                "registry",
+                &serde_json::to_string(&registry).unwrap(),
+                None,
+                3600,
+            )
+            .unwrap();
+        let deps = DepsDevSignal {
+            package: "pinnedpkg".into(),
+            ecosystem: "npm".into(),
+            vuln_count: 1,
+            advisory_ids: vec!["EXACT-VERSION-ADVISORY".into()],
+            advisories_checked: true,
+            ..Default::default()
+        };
+        cache
+            .put(
+                "depsdev:npm:pinnedpkg@2.0.0:",
+                "depsdev",
+                &serde_json::to_string(&Some(deps)).unwrap(),
+                None,
+                3600,
+            )
+            .unwrap();
+        let report = engine
+            .verify(VerifyParams {
+                target: "pinnedpkg".into(),
+                ecosystem: Some("npm".into()),
+                repo: None,
+                version: Some("2.0.0".into()),
+            })
+            .await
+            .unwrap();
+        let vuln = report
+            .checks
+            .iter()
+            .find(|c| c.name == "known_vulnerabilities")
+            .unwrap();
+        assert!(
+            vuln.detail.contains("EXACT-VERSION-ADVISORY"),
+            "exact-version cache entry was not used: {report:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_passes_locked_version_into_verify_params() {
+        let (engine, cache) = cached_engine();
+        let registry = RegistryInfo {
+            ecosystem: "crates".into(),
+            package: "pinnedcrate".into(),
+            exists: true,
+            created_at: Some("2020-01-01T00:00:00Z".into()),
+            downloads_total: Some(2_000_000),
+            license: Some("MIT".into()),
+            fetch_attempted: true,
+            ..Default::default()
+        };
+        cache
+            .put(
+                "registry:crates:pinnedcrate",
+                "registry",
+                &serde_json::to_string(&registry).unwrap(),
+                None,
+                3600,
+            )
+            .unwrap();
+        let deps = DepsDevSignal {
+            package: "pinnedcrate".into(),
+            ecosystem: "crates".into(),
+            vuln_count: 1,
+            advisory_ids: vec!["LOCKED-VERSION-ADVISORY".into()],
+            advisories_checked: true,
+            ..Default::default()
+        };
+        cache
+            .put(
+                "depsdev:crates:pinnedcrate@1.2.3:",
+                "depsdev",
+                &serde_json::to_string(&Some(deps)).unwrap(),
+                None,
+                3600,
+            )
+            .unwrap();
+        let report = engine
+            .audit(
+                "Cargo.lock".into(),
+                vec![mekiki::audit::AuditTarget {
+                    ecosystem: "crates".into(),
+                    package: "pinnedcrate".into(),
+                    version: Some("1.2.3".into()),
+                }],
+            )
+            .await
+            .unwrap();
+        let vuln = report.results[0]
+            .checks
+            .iter()
+            .find(|c| c.name == "known_vulnerabilities")
+            .unwrap();
+        assert!(
+            vuln.detail.contains("LOCKED-VERSION-ADVISORY"),
+            "audit did not use locked version: {report:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_packagist_slash_package_is_not_misclassified_as_repo() {
+        let (engine, cache) = cached_engine();
+        let registry = RegistryInfo {
+            ecosystem: "packagist".into(),
+            package: "monolog/monolog".into(),
+            exists: true,
+            created_at: Some("2011-01-01T00:00:00Z".into()),
+            license: Some("MIT".into()),
+            fetch_attempted: true,
+            ..Default::default()
+        };
+        cache
+            .put(
+                "registry:packagist:monolog/monolog",
+                "registry",
+                &serde_json::to_string(&registry).unwrap(),
+                None,
+                3600,
+            )
+            .unwrap();
+        let report = engine
+            .verify(VerifyParams {
+                target: "monolog/monolog".into(),
+                ecosystem: Some("packagist".into()),
+                repo: None,
+                version: None,
+            })
+            .await
+            .unwrap();
+        let existence = report
+            .checks
+            .iter()
+            .find(|c| c.name == "existence")
+            .unwrap();
+        assert_eq!(existence.status, VerifyStatus::Pass, "{report:?}");
+        assert_eq!(report.ecosystem, "packagist");
+    }
+
+    #[tokio::test]
+    async fn mcp_audit_accepts_versions_new_manifest_types_and_reports_truncation() {
+        let engine = offline_engine();
+        let resp = handle_request(
+            &engine,
+            json!({
+                "jsonrpc":"2.0","id":91,
+                "method":"tools/call",
+                "params":{"name":"oss_audit","arguments":{
+                    "manifest_type":"requirements.txt",
+                    "manifest_content":"requests==2.31.0\nrich==13.7.0\nnumpy==2.0.0\n",
+                    "limit":2
+                }}
+            }),
+        )
+        .await
+        .unwrap();
+        let result = &resp["result"];
+        assert_eq!(result["isError"], false, "{result}");
+        assert_eq!(result["structuredContent"]["truncated_count"], 1);
+
+        let schema = handle_request(
+            &engine,
+            json!({"jsonrpc":"2.0","id":92,"method":"tools/list"}),
+        )
+        .await
+        .unwrap();
+        let tools = schema["result"]["tools"].as_array().unwrap();
+        let audit = tools.iter().find(|t| t["name"] == "oss_audit").unwrap();
+        let manifest_types = audit["inputSchema"]["properties"]["manifest_type"]["enum"]
+            .as_array()
+            .unwrap();
+        for manifest in [
+            "pnpm-lock.yaml",
+            "yarn.lock",
+            "uv.lock",
+            "poetry.lock",
+            "composer.json",
+            "composer.lock",
+            "Gemfile.lock",
+        ] {
+            assert!(
+                manifest_types.iter().any(|v| v == manifest),
+                "missing manifest type {manifest}"
+            );
+        }
+        let package_schema = &audit["inputSchema"]["properties"]["packages"]["items"]["properties"];
+        assert!(package_schema.get("version").is_some());
+        let verify = tools.iter().find(|t| t["name"] == "oss_verify").unwrap();
+        assert!(
+            verify["inputSchema"]["properties"].get("version").is_some(),
+            "oss_verify schema lacks version"
+        );
+    }
+}
+
+#[test]
+fn cli_parses_update_check_and_yes_flags() {
+    let cli = Cli::try_parse_from(["mekiki", "update", "--yes"]).unwrap();
+    match cli.command {
+        Command::Update { check, yes } => {
+            assert!(!check);
+            assert!(yes);
+        }
+        _ => panic!("unexpected command"),
+    }
+    let cli = Cli::try_parse_from(["mekiki", "update", "--check"]).unwrap();
+    match cli.command {
+        Command::Update { check, yes } => {
+            assert!(check);
+            assert!(!yes);
+        }
+        _ => panic!("unexpected command"),
+    }
 }

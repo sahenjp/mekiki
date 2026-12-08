@@ -1,27 +1,103 @@
 use super::handle_jsonrpc_line;
 use crate::engine::Engine;
-use std::io::Write;
+use std::io::{BufRead, Write};
 use std::thread;
 use tokio::sync::mpsc;
 
+/// Maximum accepted JSON-RPC line length: 1 MiB.
+const MAX_LINE_BYTES: usize = 1_048_576;
+
+/// JSON-RPC error returned for lines above the cap. Rejected up front
+/// without buffering or parsing the oversized payload.
+const OVERSIZED_LINE_ERROR: &str = concat!(
+    r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"#,
+    r#""message":"invalid request: line exceeds 1 MiB limit"}}"#
+);
+
+enum Incoming {
+    Line(String),
+    Oversized,
+}
+
+enum BoundedLine {
+    Eof,
+    Line(String),
+    Oversized,
+}
+
+/// Read one newline-terminated line, never buffering more than `max`
+/// bytes. An over-long line is consumed through its terminating newline and
+/// reported as `Oversized` instead of exhausting memory.
+fn read_bounded_line<R: BufRead + ?Sized>(
+    reader: &mut R,
+    max: usize,
+) -> std::io::Result<BoundedLine> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut overflow = false;
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(available) => available,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if available.is_empty() {
+            return Ok(if overflow {
+                BoundedLine::Oversized
+            } else if buf.is_empty() {
+                BoundedLine::Eof
+            } else {
+                BoundedLine::Line(String::from_utf8_lossy(&buf).trim_end().to_owned())
+            });
+        }
+        match available.iter().position(|&b| b == b'\n') {
+            Some(pos) => {
+                if !overflow && buf.len() + pos > max {
+                    overflow = true;
+                }
+                if !overflow {
+                    buf.extend_from_slice(&available[..pos]);
+                }
+                reader.consume(pos + 1);
+                return Ok(if overflow {
+                    BoundedLine::Oversized
+                } else {
+                    BoundedLine::Line(String::from_utf8_lossy(&buf).trim_end().to_owned())
+                });
+            }
+            None => {
+                let n = available.len();
+                if !overflow && buf.len() + n > max {
+                    overflow = true;
+                }
+                if !overflow {
+                    buf.extend_from_slice(available);
+                }
+                reader.consume(n);
+            }
+        }
+    }
+}
+
 /// MCP stdio transport. JSON-RPC messages are exchanged one JSON object per
-/// line on stdin/stdout. stdout carries protocol traffic only; all
-/// diagnostics must go to stderr.
+/// line on stdin/stdout, with each line capped at [`MAX_LINE_BYTES`].
+/// stdout carries protocol traffic only; all diagnostics must go to stderr.
 pub async fn run_stdio(engine: Engine) {
-    let (line_tx, mut line_rx) = mpsc::unbounded_channel::<String>();
+    let (line_tx, mut line_rx) = mpsc::unbounded_channel::<Incoming>();
     let (resp_tx, mut resp_rx) = mpsc::unbounded_channel::<String>();
 
     thread::spawn(move || {
         let stdin = std::io::stdin();
         let mut lock = stdin.lock();
-        let mut buf = String::new();
         loop {
-            buf.clear();
-            match std::io::BufRead::read_line(&mut lock, &mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    let line = buf.trim_end().to_owned();
-                    if !line.is_empty() && line_tx.send(line).is_err() {
+            match read_bounded_line(&mut lock, MAX_LINE_BYTES) {
+                Ok(BoundedLine::Eof) | Err(_) => break,
+                Ok(BoundedLine::Line(line)) => {
+                    if !line.is_empty() && line_tx.send(Incoming::Line(line)).is_err() {
+                        break;
+                    }
+                }
+                Ok(BoundedLine::Oversized) => {
+                    if line_tx.send(Incoming::Oversized).is_err() {
                         break;
                     }
                 }
@@ -41,7 +117,14 @@ pub async fn run_stdio(engine: Engine) {
         }
     });
 
-    while let Some(line) = line_rx.recv().await {
+    while let Some(incoming) = line_rx.recv().await {
+        let line = match incoming {
+            Incoming::Line(line) => line,
+            Incoming::Oversized => {
+                let _ = resp_tx.send(OVERSIZED_LINE_ERROR.to_owned());
+                continue;
+            }
+        };
         if let Some(resp) = handle_jsonrpc_line(&engine, &line).await
             && let Ok(text) = serde_json::to_string(&resp)
         {
