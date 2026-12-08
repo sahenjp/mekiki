@@ -2,7 +2,7 @@ use crate::clients::{
     ClientError, IssueItem, RepoInspect, TreeEntry, clean, client, online, url_encode,
 };
 use crate::config::RuntimeConfig;
-use crate::security::{validate_repo_file_path, validate_repo_slug};
+use crate::security::{SafeHttpClient, validate_repo_file_path, validate_repo_slug};
 use serde_json::Value;
 
 use super::rest::{COMPARE_MANIFESTS, npm_install_hooks, release_notes_from_rest};
@@ -55,6 +55,21 @@ fn parse_issue_items(
     out
 }
 
+async fn fetch_repo_file(
+    c: SafeHttpClient,
+    owner: String,
+    repo: String,
+    path: String,
+) -> Option<(String, String)> {
+    c.get_text(
+        &format!("https://raw.githubusercontent.com/{owner}/{repo}/HEAD/{path}"),
+        None,
+    )
+    .await
+    .ok()
+    .map(|text| (path, text))
+}
+
 pub async fn inspect_repo(
     cfg: &RuntimeConfig,
     slug: &str,
@@ -73,12 +88,31 @@ pub async fn inspect_repo(
     let c = client(cfg)?;
     let token = github_token();
     let auth = token.as_deref().map(|t| format!("Bearer {t}"));
-    if let Ok(tree) = c
-        .get_json::<Value>(
-            &format!("https://api.github.com/repos/{owner}/{repo}/git/trees/HEAD"),
-            auth.as_deref(),
-        )
-        .await
+
+    let tree_url = format!("https://api.github.com/repos/{owner}/{repo}/git/trees/HEAD");
+    let releases_url = format!("https://api.github.com/repos/{owner}/{repo}/releases?per_page=3");
+    let topic_search = async {
+        match topic_keyword {
+            Some(topic) => c
+                .get_json::<Value>(
+                    &format!(
+                        "https://api.github.com/search/issues?q={}+repo:{owner}/{repo}&per_page=10",
+                        url_encode(topic)
+                    ),
+                    auth.as_deref(),
+                )
+                .await
+                .ok(),
+            None => None,
+        }
+    };
+    let (tree, releases, topic_search) = tokio::join!(
+        c.get_json::<Value>(&tree_url, auth.as_deref()),
+        c.get_json::<Value>(&releases_url, auth.as_deref()),
+        topic_search,
+    );
+
+    if let Ok(tree) = tree
         && let Some(entries) = tree.get("tree").and_then(Value::as_array)
     {
         let mut tree_injection = false;
@@ -116,13 +150,7 @@ pub async fn inspect_repo(
             .collect();
         out.prompt_injection_suspected |= tree_injection;
     }
-    if let Ok(rel) = c
-        .get_json::<Value>(
-            &format!("https://api.github.com/repos/{owner}/{repo}/releases?per_page=3"),
-            auth.as_deref(),
-        )
-        .await
-    {
+    if let Ok(rel) = releases {
         out.releases = release_notes_from_rest(&rel);
         out.prompt_injection_suspected |= sanitize_release_notes(&mut out.releases);
     }
@@ -150,32 +178,74 @@ pub async fn inspect_repo(
             wanted.push(path);
         }
     }
-    let mut package_json_raw: Option<String> = None;
-    for path in &wanted {
-        let Ok(p) = validate_repo_file_path(path) else {
-            continue;
-        };
-        if let Ok(text) = c
-            .get_text(
-                &format!("https://raw.githubusercontent.com/{owner}/{repo}/HEAD/{p}"),
-                None,
-            )
-            .await
-        {
-            let max_bytes = if files.is_empty()
-                && matches!(p.as_str(), "CHANGELOG.md" | "changelog.md" | "CHANGELOG")
-            {
-                4096
-            } else {
-                8192
+
+    let file_fetches = async {
+        let mut set = tokio::task::JoinSet::new();
+        let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+        for path in &wanted {
+            let Ok(p) = validate_repo_file_path(path) else {
+                continue;
             };
-            let (cleaned, inj) = clean(&text, max_bytes);
-            out.prompt_injection_suspected |= inj;
-            if p == "package.json" {
-                package_json_raw = Some(text);
-            }
-            out.files.insert(p, cleaned);
+            let permits = std::sync::Arc::clone(&permits);
+            let client = c.clone();
+            let owner = owner.to_owned();
+            let repo = repo.to_owned();
+            set.spawn(async move {
+                let _permit = permits.acquire_owned().await.ok()?;
+                fetch_repo_file(client, owner, repo, p).await
+            });
         }
+        let mut fetched = Vec::new();
+        while let Some(joined) = set.join_next().await {
+            if let Ok(Some(file)) = joined {
+                fetched.push(file);
+            }
+        }
+        fetched
+    };
+    let issue_items = async {
+        let mut injection = false;
+        let mut items = Vec::new();
+        if let Some(search) = topic_search
+            && let Some(arr) = search.get("items").and_then(Value::as_array)
+        {
+            items = parse_issue_items(arr, None, &mut injection);
+        }
+        if (topic_keyword.is_none() || items.is_empty())
+            && let Ok(issues) = c
+                .get_json::<Value>(
+                    &format!(
+                        "https://api.github.com/repos/{owner}/{repo}/issues?state=all&per_page=20"
+                    ),
+                    auth.as_deref(),
+                )
+                .await
+            && let Some(arr) = issues.as_array()
+        {
+            let needle = topic_keyword.map(|k| k.to_ascii_lowercase());
+            items = parse_issue_items(arr, needle.as_deref(), &mut injection);
+        }
+        (items, injection)
+    };
+    let (fetched_files, (issue_items, issue_injection)) = tokio::join!(file_fetches, issue_items);
+    out.prompt_injection_suspected |= issue_injection;
+    out.issues = issue_items;
+
+    let mut package_json_raw: Option<String> = None;
+    for (p, text) in fetched_files {
+        let max_bytes = if files.is_empty()
+            && matches!(p.as_str(), "CHANGELOG.md" | "changelog.md" | "CHANGELOG")
+        {
+            4096
+        } else {
+            8192
+        };
+        let (cleaned, inj) = clean(&text, max_bytes);
+        out.prompt_injection_suspected |= inj;
+        if p == "package.json" {
+            package_json_raw = Some(text);
+        }
+        out.files.insert(p, cleaned);
     }
     let build_rs_present = out
         .tree
@@ -186,36 +256,5 @@ pub async fn inspect_repo(
         .map(npm_install_hooks)
         .unwrap_or_default();
     out.install_hook_present = build_rs_present || !npm_hooks.is_empty();
-    let mut issue_items = Vec::new();
-    if let Some(topic) = topic_keyword
-        && let Ok(search) = c
-            .get_json::<Value>(
-                &format!(
-                    "https://api.github.com/search/issues?q={}+repo:{owner}/{repo}&per_page=10",
-                    url_encode(topic)
-                ),
-                auth.as_deref(),
-            )
-            .await
-        && let Some(arr) = search.get("items").and_then(Value::as_array)
-    {
-        issue_items = parse_issue_items(arr, None, &mut out.prompt_injection_suspected);
-    }
-    if (topic_keyword.is_none() || issue_items.is_empty())
-        && let Ok(issues) = c
-            .get_json::<Value>(
-                &format!(
-                    "https://api.github.com/repos/{owner}/{repo}/issues?state=all&per_page=20"
-                ),
-                auth.as_deref(),
-            )
-            .await
-        && let Some(arr) = issues.as_array()
-    {
-        let needle = topic_keyword.map(|k| k.to_ascii_lowercase());
-        issue_items =
-            parse_issue_items(arr, needle.as_deref(), &mut out.prompt_injection_suspected);
-    }
-    out.issues = issue_items;
     Ok(out)
 }

@@ -73,61 +73,88 @@ fn parse_transitive_deps(body: &Value) -> Option<usize> {
     )
 }
 
+type ScorecardParts = (Option<f64>, Vec<(String, f64)>);
+
+#[derive(Debug, Default)]
+struct VersionSignalParts {
+    transitive_deps: Option<usize>,
+    vuln_count: usize,
+    advisory_ids: Vec<String>,
+    advisories_checked: bool,
+}
+
 async fn version_signal(
     c: &SafeHttpClient,
     system: &str,
     package: &str,
     version: &str,
-    signal: &mut DepsDevSignal,
-) {
+) -> VersionSignalParts {
     let base = format!(
         "https://api.deps.dev/v3alpha/systems/{system}/packages/{}/versions/{}",
         url_encode(package),
         url_encode(version)
     );
-    if let Ok(v) = c.get_json::<Value>(&base, None).await {
-        signal.advisories_checked = true;
+    let dependencies_url = format!("{base}:dependencies");
+    let (advisories, dependencies) = tokio::join!(
+        c.get_json::<Value>(&base, None),
+        c.get_json::<Value>(&dependencies_url, None),
+    );
+    let mut out = VersionSignalParts::default();
+    if let Ok(v) = advisories {
+        out.advisories_checked = true;
         if let Some(keys) = v.get("advisoryKeys").and_then(Value::as_array) {
-            signal.advisory_ids = keys
+            out.advisory_ids = keys
                 .iter()
                 .filter_map(|k| k.get("id").and_then(Value::as_str).map(str::to_owned))
                 .collect();
-            signal.vuln_count = signal.advisory_ids.len();
+            out.vuln_count = out.advisory_ids.len();
         }
     }
-    if let Ok(v) = c
-        .get_json::<Value>(&format!("{base}:dependencies"), None)
-        .await
-    {
-        signal.transitive_deps = parse_transitive_deps(&v);
+    if let Ok(v) = dependencies {
+        out.transitive_deps = parse_transitive_deps(&v);
     }
+    out
 }
 
-async fn project_scorecard(c: &SafeHttpClient, slug: &str, signal: &mut DepsDevSignal) -> bool {
-    let Ok((owner, repo)) = validate_repo_slug(slug) else {
-        return false;
-    };
+fn apply_version_parts(signal: &mut DepsDevSignal, parts: VersionSignalParts) {
+    signal.transitive_deps = parts.transitive_deps;
+    signal.vuln_count = parts.vuln_count;
+    signal.advisory_ids = parts.advisory_ids;
+    signal.advisories_checked = parts.advisories_checked;
+}
+
+async fn project_scorecard(c: &SafeHttpClient, slug: &str) -> Option<ScorecardParts> {
+    let (owner, repo) = validate_repo_slug(slug).ok()?;
     let id = url_encode(&format!("github.com/{owner}/{repo}"));
-    let Ok(v) = c
+    let v = c
         .get_json::<Value>(&format!("https://api.deps.dev/v3alpha/projects/{id}"), None)
         .await
-    else {
+        .ok()?;
+    let card = v.get("scorecard")?;
+    let score = card.get("overallScore").and_then(Value::as_f64);
+    let checks = card
+        .get("checks")
+        .and_then(Value::as_array)
+        .map(|checks| {
+            checks
+                .iter()
+                .filter_map(|ch| {
+                    let name = ch.get("name").and_then(Value::as_str)?.to_owned();
+                    let score = ch.get("score").and_then(Value::as_f64).unwrap_or(-1.0);
+                    Some((name, score))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some((score, checks))
+}
+
+fn apply_scorecard(signal: &mut DepsDevSignal, scorecard: Option<ScorecardParts>) -> bool {
+    let Some((score, checks)) = scorecard else {
         return false;
     };
-    let Some(card) = v.get("scorecard") else {
-        return false;
-    };
-    signal.osc_score = card.get("overallScore").and_then(Value::as_f64);
-    if let Some(checks) = card.get("checks").and_then(Value::as_array) {
-        signal.osc_checks = checks
-            .iter()
-            .filter_map(|ch| {
-                let name = ch.get("name").and_then(Value::as_str)?.to_owned();
-                let score = ch.get("score").and_then(Value::as_f64).unwrap_or(-1.0);
-                Some((name, score))
-            })
-            .collect();
-    }
+    signal.osc_score = score;
+    signal.osc_checks = checks;
     true
 }
 
@@ -170,24 +197,46 @@ pub async fn signal_for_version(
         ..Default::default()
     };
     let mut found = false;
-    if let Some(system) = system_name(&eco) {
+    let system = system_name(&eco);
+    if let (Some(system), Some(explicit_version), Some(slug)) = (system, version, repo_slug) {
         let url = format!(
             "https://api.deps.dev/v3alpha/systems/{system}/packages/{}",
             url_encode(package)
         );
-        if let Ok(body) = c.get_json::<Value>(&url, None).await {
+        let (package_body, parts, scorecard) = tokio::join!(
+            c.get_json::<Value>(&url, None),
+            version_signal(&c, system, package, explicit_version),
+            project_scorecard(&c, slug),
+        );
+        if let Ok(body) = package_body {
             found = true;
             out.earliest_published_at = earliest_published_at(&body);
-            let selected = version
-                .map(str::to_owned)
-                .or_else(|| default_version(&body));
-            if let Some(version) = selected {
-                version_signal(&c, system, package, &version, &mut out).await;
+        }
+        found |= parts.advisories_checked || parts.transitive_deps.is_some();
+        apply_version_parts(&mut out, parts);
+        found |= apply_scorecard(&mut out, scorecard);
+    } else {
+        if let Some(system) = system {
+            let url = format!(
+                "https://api.deps.dev/v3alpha/systems/{system}/packages/{}",
+                url_encode(package)
+            );
+            if let Ok(body) = c.get_json::<Value>(&url, None).await {
+                found = true;
+                out.earliest_published_at = earliest_published_at(&body);
+                let selected = version
+                    .map(str::to_owned)
+                    .or_else(|| default_version(&body));
+                if let Some(version) = selected {
+                    let parts = version_signal(&c, system, package, &version).await;
+                    apply_version_parts(&mut out, parts);
+                }
             }
         }
-    }
-    if let Some(slug) = repo_slug {
-        found |= project_scorecard(&c, slug, &mut out).await;
+        if let Some(slug) = repo_slug {
+            let scorecard = project_scorecard(&c, slug).await;
+            found |= apply_scorecard(&mut out, scorecard);
+        }
     }
     let result = found.then_some(out);
     cache_json(cache, &key, "depsdev", &result, 86400, None)?;

@@ -7,6 +7,7 @@ use crate::security::{
     validate_safe_arg,
 };
 use crate::verify::{self, VerificationInput, VerifyReport, VerifyStatus};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::{
@@ -94,16 +95,72 @@ impl Engine {
         }
 
         let mut repo_lookup_failed = false;
-        let mut details = match &resolved_repo {
-            Some(slug) => match clients::github::lookup_repo(&self.cfg, &self.cache, slug).await {
+        let upfront_package_name = match &kind {
+            TargetKind::Package(p) => p.clone(),
+            TargetKind::Repo(s) => s.rsplit('/').next().unwrap_or(s.as_str()).to_owned(),
+        };
+        let upfront_parallel =
+            !matches!(explicit, VerifyEcosystem::Auto) && resolved_repo.is_some();
+        let mut prefetched_registry: Option<RegistryInfo> = None;
+        let mut prefetched_deps: Option<clients::depsdev::DepsDevSignal> = None;
+        let mut prefetched_package_name: Option<String> = None;
+        let mut details = if upfront_parallel {
+            let package_for_prefetch =
+                validate_safe_arg(&upfront_package_name, &self.cfg.policy.dlp)?;
+            let slug = resolved_repo
+                .as_deref()
+                .expect("upfront parallel verify requires a repository slug")
+                .to_owned();
+            let deps_eco = verify_deps_ecosystem(explicit, None);
+            let github_lookup = clients::github::lookup_repo(&self.cfg, &self.cache, &slug);
+            let registry_lookup = async {
+                match registry_eco_for_explicit(explicit) {
+                    Some(e) => clients::registries::lookup(
+                        &self.cfg,
+                        &self.cache,
+                        e,
+                        &package_for_prefetch,
+                    )
+                    .await
+                    .ok(),
+                    None => None,
+                }
+            };
+            let deps_lookup = clients::depsdev::signal_for_version(
+                &self.cfg,
+                &self.cache,
+                deps_eco,
+                &package_for_prefetch,
+                requested_version,
+                resolved_repo.as_deref(),
+            );
+            let (repo_result, registry, dep) =
+                tokio::join!(github_lookup, registry_lookup, deps_lookup);
+            prefetched_registry = registry;
+            prefetched_deps = dep.ok().flatten();
+            prefetched_package_name = Some(package_for_prefetch);
+            match repo_result {
                 Ok(v) => v,
                 Err(e) => {
                     tracing::warn!(error = %scrub_secrets(&e.to_string()), slug = %slug, "github repository lookup failed");
                     repo_lookup_failed = true;
                     None
                 }
-            },
-            None => None,
+            }
+        } else {
+            match &resolved_repo {
+                Some(slug) => {
+                    match clients::github::lookup_repo(&self.cfg, &self.cache, slug).await {
+                        Ok(v) => v,
+                        Err(e) => {
+                            tracing::warn!(error = %scrub_secrets(&e.to_string()), slug = %slug, "github repository lookup failed");
+                            repo_lookup_failed = true;
+                            None
+                        }
+                    }
+                }
+                None => None,
+            }
         };
 
         let inferred = details
@@ -126,15 +183,8 @@ impl Engine {
         let package_name = validate_safe_arg(&package_name, &self.cfg.policy.dlp)?;
 
         let registry_eco: Option<&'static str> = match explicit {
-            VerifyEcosystem::Github => None,
-            VerifyEcosystem::Crates => Some("crates"),
-            VerifyEcosystem::Npm => Some("npm"),
-            VerifyEcosystem::Pypi => Some("pypi"),
-            VerifyEcosystem::Rubygems => Some("rubygems"),
-            VerifyEcosystem::Go => Some("go"),
-            VerifyEcosystem::Packagist => Some("packagist"),
-            VerifyEcosystem::Nuget => Some("nuget"),
             VerifyEcosystem::Auto => inferred.filter(|e| *e != "maven"),
+            _ => registry_eco_for_explicit(explicit),
         };
         let needs_probe = matches!(explicit, VerifyEcosystem::Auto)
             && matches!(kind, TargetKind::Package(_))
@@ -176,17 +226,7 @@ impl Engine {
             };
             (reg, label, dep)
         } else {
-            let deps_eco: &str = match explicit {
-                VerifyEcosystem::Github => "github",
-                VerifyEcosystem::Crates => "crates",
-                VerifyEcosystem::Npm => "npm",
-                VerifyEcosystem::Pypi => "pypi",
-                VerifyEcosystem::Rubygems => "rubygems",
-                VerifyEcosystem::Go => "go",
-                VerifyEcosystem::Packagist => "packagist",
-                VerifyEcosystem::Nuget => "nuget",
-                VerifyEcosystem::Auto => inferred.unwrap_or("auto"),
-            };
+            let deps_eco: &str = verify_deps_ecosystem(explicit, inferred);
             let registry_fut = async {
                 match registry_eco {
                     Some(e) => {
@@ -214,7 +254,11 @@ impl Engine {
                     .flatten()
                 }
             };
-            let (reg, dep) = tokio::join!(registry_fut, deps_fut);
+            let (reg, dep) = if prefetched_package_name.as_deref() == Some(package_name.as_str()) {
+                (prefetched_registry.take(), prefetched_deps.take())
+            } else {
+                tokio::join!(registry_fut, deps_fut)
+            };
             let label = match explicit {
                 VerifyEcosystem::Github => "github".to_owned(),
                 VerifyEcosystem::Crates => "crates".to_owned(),
@@ -316,8 +360,61 @@ impl Engine {
             });
         }
 
+        const AUDIT_CONCURRENCY: usize = 12;
+
+        if self.cfg.privacy != PrivacyProfile::Offline {
+            let registry_semaphore = Arc::new(tokio::sync::Semaphore::new(AUDIT_CONCURRENCY));
+            let mut registry_set = tokio::task::JoinSet::new();
+            for target in &validated {
+                let cfg = self.cfg.clone();
+                let cache = Arc::clone(&self.cache);
+                let ecosystem = target.ecosystem.clone();
+                let package = target.package.clone();
+                let registry_semaphore = Arc::clone(&registry_semaphore);
+                registry_set.spawn(async move {
+                    let _permit = registry_semaphore
+                        .acquire_owned()
+                        .await
+                        .expect("audit registry semaphore closed");
+                    clients::registries::lookup(&cfg, &cache, &ecosystem, &package)
+                        .await
+                        .ok()
+                        .and_then(|info| {
+                            info.repo_url.as_deref().and_then(clients::github_repo_slug)
+                        })
+                });
+            }
+            let mut slugs = Vec::new();
+            let mut seen_slugs = HashSet::new();
+            while let Some(joined) = registry_set.join_next().await {
+                if let Ok(Some(slug)) = joined
+                    && seen_slugs.insert(slug.to_lowercase())
+                {
+                    slugs.push(slug);
+                }
+            }
+            let uncached_slugs: Vec<String> = slugs
+                .into_iter()
+                .filter(|slug| {
+                    self.cache
+                        .get_fresh(&format!("repo:{slug}"))
+                        .ok()
+                        .flatten()
+                        .is_none()
+                })
+                .collect();
+            if !uncached_slugs.is_empty()
+                && clients::github::github_token().is_some()
+                && let Err(e) =
+                    clients::github::batch_compare_repos(&self.cfg, &self.cache, &uncached_slugs)
+                        .await
+            {
+                tracing::warn!(error = %scrub_secrets(&e.to_string()), "github audit prefetch failed");
+            }
+        }
+
         let mut slots: Vec<Option<VerifyReport>> = (0..validated.len()).map(|_| None).collect();
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(8));
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(AUDIT_CONCURRENCY));
         let mut set = tokio::task::JoinSet::new();
         for (idx, target) in validated.into_iter().enumerate() {
             let engine = Engine::with_cache(self.cfg.clone(), Arc::clone(&self.cache));
@@ -406,6 +503,37 @@ impl Engine {
             search_url_configured,
             search_url_ready,
         }
+    }
+}
+
+fn registry_eco_for_explicit(explicit: VerifyEcosystem) -> Option<&'static str> {
+    match explicit {
+        VerifyEcosystem::Github => None,
+        VerifyEcosystem::Crates => Some("crates"),
+        VerifyEcosystem::Npm => Some("npm"),
+        VerifyEcosystem::Pypi => Some("pypi"),
+        VerifyEcosystem::Rubygems => Some("rubygems"),
+        VerifyEcosystem::Go => Some("go"),
+        VerifyEcosystem::Packagist => Some("packagist"),
+        VerifyEcosystem::Nuget => Some("nuget"),
+        VerifyEcosystem::Auto => None,
+    }
+}
+
+fn verify_deps_ecosystem(
+    explicit: VerifyEcosystem,
+    inferred: Option<&'static str>,
+) -> &'static str {
+    match explicit {
+        VerifyEcosystem::Github => "github",
+        VerifyEcosystem::Crates => "crates",
+        VerifyEcosystem::Npm => "npm",
+        VerifyEcosystem::Pypi => "pypi",
+        VerifyEcosystem::Rubygems => "rubygems",
+        VerifyEcosystem::Go => "go",
+        VerifyEcosystem::Packagist => "packagist",
+        VerifyEcosystem::Nuget => "nuget",
+        VerifyEcosystem::Auto => inferred.unwrap_or("auto"),
     }
 }
 

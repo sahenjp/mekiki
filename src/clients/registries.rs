@@ -510,7 +510,11 @@ fn parse_npm_latest(
 async fn npm_lookup(c: &SafeHttpClient, package: &str) -> Result<RegistryInfo, ClientError> {
     let encoded = url_encode(package);
     let url = format!("https://registry.npmjs.org/{encoded}");
-    let packument = c.get_json::<Value>(&url, None).await;
+    let downloads_url = format!("https://api.npmjs.org/downloads/point/last-month/{encoded}");
+    let (packument, downloads) = tokio::join!(
+        c.get_json::<Value>(&url, None),
+        c.get_json::<Value>(&downloads_url, None),
+    );
     let (v, is_latest_fallback) = match packument {
         Ok(val) => (val, false),
         Err(crate::security::net::NetError::Decode(_)) => {
@@ -519,10 +523,7 @@ async fn npm_lookup(c: &SafeHttpClient, package: &str) -> Result<RegistryInfo, C
         }
         Err(err) => return Err(err.into()),
     };
-    let downloads_url = format!("https://api.npmjs.org/downloads/point/last-month/{encoded}");
-    let downloads_recent = c
-        .get_json::<Value>(&downloads_url, None)
-        .await
+    let downloads_recent = downloads
         .ok()
         .and_then(|stats| stats.get("downloads").and_then(Value::as_u64));
     Ok(if is_latest_fallback {
@@ -708,10 +709,16 @@ fn parse_rubygems_response(package: &str, v: &Value, versions: Option<&Value>) -
 async fn rubygems_lookup(c: &SafeHttpClient, package: &str) -> Result<RegistryInfo, ClientError> {
     let encoded = url_encode(package);
     let url = format!("https://rubygems.org/api/v1/gems/{encoded}.json");
-    let v = c.get_json::<Value>(&url, None).await?;
     let versions_url = format!("https://rubygems.org/api/v1/versions/{encoded}.json");
-    let versions = c.get_json::<Value>(&versions_url, None).await.ok();
-    Ok(parse_rubygems_response(package, &v, versions.as_ref()))
+    let (gem, versions) = tokio::join!(
+        c.get_json::<Value>(&url, None),
+        c.get_json::<Value>(&versions_url, None),
+    );
+    Ok(parse_rubygems_response(
+        package,
+        &gem?,
+        versions.ok().as_ref(),
+    ))
 }
 
 fn registry_search_kind(language_hint: Option<&str>, query: &str) -> Option<&'static str> {

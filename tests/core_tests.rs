@@ -1373,6 +1373,32 @@ fn cache_get_stale_and_touch_preserve_expired_etag_entries() {
 }
 
 #[test]
+fn cache_l1_read_through_scrubs_expires_and_clears() {
+    let c = Cache::open_in_memory().unwrap();
+    let secret = synthetic("gh", "p_abcdefghijklmnopqrstuvwxyz1234567890");
+    let payload = format!(r#"{{"token":"{secret}","ok":true}}"#);
+    c.put("l1:test-secret", "test", &payload, None, 60).unwrap();
+    let cached = c.get_fresh("l1:test-secret").unwrap().unwrap();
+    assert!(!cached.contains(&secret));
+    assert!(cached.contains("[REDACTED]"));
+
+    c.clear().unwrap();
+    assert!(c.get_fresh("l1:test-secret").unwrap().is_none());
+
+    c.put("l1:expired", "test", "expired", None, -1).unwrap();
+    assert!(c.get_fresh("l1:expired").unwrap().is_none());
+    assert_eq!(
+        c.get_stale("l1:expired").unwrap().as_deref(),
+        Some("expired")
+    );
+    assert!(c.touch("l1:expired", 60).unwrap());
+    assert_eq!(
+        c.get_fresh("l1:expired").unwrap().as_deref(),
+        Some("expired")
+    );
+}
+
+#[test]
 fn cache_creates_expires_at_index_and_prunes_expired_rows() {
     use rusqlite::OptionalExtension;
 

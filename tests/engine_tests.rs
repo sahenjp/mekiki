@@ -238,6 +238,97 @@ async fn engine_audit_preserves_input_order_across_sliding_window() {
 }
 
 #[tokio::test]
+async fn engine_audit_uses_cached_registry_and_repo_entries_in_order_beyond_window() {
+    let cache = Arc::new(Cache::open_in_memory().unwrap());
+    let targets: Vec<mekiki::audit::AuditTarget> = (0..18)
+        .map(|idx| mekiki::audit::AuditTarget {
+            ecosystem: "crates".into(),
+            package: format!("cachedpkg{idx:02}"),
+            version: None,
+        })
+        .collect();
+    for target in &targets {
+        let slug = format!("acme/{}", target.package);
+        let registry = RegistryInfo {
+            ecosystem: "crates".into(),
+            package: target.package.clone(),
+            exists: true,
+            latest_version: Some("1.0.0".into()),
+            created_at: Some("2020-01-01T00:00:00Z".into()),
+            downloads_total: Some(2_000_000),
+            repo_url: Some(format!("https://github.com/{slug}")),
+            license: Some("MIT".into()),
+            fetch_attempted: true,
+            ..Default::default()
+        };
+        cache
+            .put(
+                &format!("registry:crates:{}", target.package),
+                "registry",
+                &serde_json::to_string(&registry).unwrap(),
+                None,
+                3600,
+            )
+            .unwrap();
+        let details = RepoDetails {
+            summary: RepoSummary {
+                slug: slug.clone(),
+                name: target.package.clone(),
+                url: format!("https://github.com/{slug}"),
+                language: Some("Rust".into()),
+                license_spdx: Some("MIT".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        cache
+            .put(
+                &format!("repo:{slug}"),
+                "repo",
+                &serde_json::to_string(&details).unwrap(),
+                None,
+                3600,
+            )
+            .unwrap();
+        cache
+            .put(
+                &format!("depsdev:crates:{}:{slug}", target.package),
+                "depsdev",
+                "null",
+                None,
+                3600,
+            )
+            .unwrap();
+    }
+    let expected: Vec<String> = targets
+        .iter()
+        .map(|target| target.package.clone())
+        .collect();
+
+    let engine = standard_engine_with_cache(cache);
+    let report = engine
+        .audit("cached-lockfile".into(), targets)
+        .await
+        .unwrap();
+    let actual: Vec<String> = report
+        .results
+        .iter()
+        .map(|result| result.target.clone())
+        .collect();
+    assert_eq!(actual, expected);
+    assert_eq!(report.results.len(), 18);
+    assert!(
+        report
+            .results
+            .iter()
+            .enumerate()
+            .all(|(idx, result)| result.resolved_repo.as_deref()
+                == Some(format!("acme/cachedpkg{idx:02}").as_str())),
+        "{report:?}"
+    );
+}
+
+#[tokio::test]
 async fn engine_verify_package_auto_resolves_registry_github_repo_from_cache() {
     let cache = Arc::new(Cache::open_in_memory().unwrap());
     let registry = RegistryInfo {
