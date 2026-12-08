@@ -22,7 +22,7 @@
   <br>あなたのコードや秘密情報を外に送らせません。</br></p>
 
 <p align="center">
-  <a href="#aiエージェントにそのまま導入してもらうコピペ用">インストール</a> ·
+  <a href="#aiエージェントにそのまま導入してもらう">インストール</a> ·
   <a href="docs/USAGE.md">使い方</a> ·
   <a href="SECURITY.md">セキュリティ</a> ·
   <a href="https://github.com/sahenjp/mekiki/issues">不具合の報告</a>
@@ -30,7 +30,7 @@
 
 <p align="center"><img src="docs/images/demo.svg" alt="mekikiがタイポスクワット (lodahs) のインストールをブロックする様子" width="680"></p>
 
-## AIエージェントにそのまま導入してもらう（コピペ用）
+## AIエージェントにそのまま導入してもらう
 
 Claude Code / Codex / Cursor に、下のプロンプトを丸ごとコピーして貼り付けるだけで導入完了！
 
