@@ -1,8 +1,5 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.png">
-    <img alt="mekiki" src="assets/logo-light.png" width="640">
-  </picture>
+  <img alt="mekiki" src="assets/logo-light.png" width="640">
 </p>
 
 # mekiki
