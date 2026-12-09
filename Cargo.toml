@@ -1,6 +1,6 @@
 [package]
 name = "mekiki"
-version = "2026.12.4"
+version = "2026.12.5"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
@@ -16,7 +16,7 @@ redundant_homepage = "allow"
 
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "net", "signal", "sync", "time"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "http2", "gzip", "brotli"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "rustls-tls-native-roots", "json", "http2", "gzip", "brotli"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }

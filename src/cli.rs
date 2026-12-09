@@ -33,6 +33,13 @@ pub struct Cli {
     pub policy: Option<String>,
     #[arg(long = "search-url", global = true)]
     pub search_url: Option<String>,
+    #[arg(
+        long = "ca-bundle",
+        global = true,
+        env = "MEKIKI_CA_BUNDLE",
+        value_name = "PATH"
+    )]
+    pub ca_bundle: Option<std::ffi::OsString>,
     #[arg(long, global = true)]
     pub json: bool,
     #[command(subcommand)]
@@ -639,7 +646,7 @@ pub async fn run() -> ExitCode {
                 Ok(release) => {
                     let should_apply = yes && !check && release.update_available;
                     if should_apply {
-                        match crate::update::apply_update(&release).await {
+                        match crate::update::apply_update(&engine.cfg, &release).await {
                             Ok(path) => {
                                 if json {
                                     let mut payload =
@@ -836,6 +843,13 @@ fn build_config(cli: &Cli) -> Result<RuntimeConfig, crate::config::ConfigError> 
     }
     if let Some(u) = &cli.search_url {
         cfg.search_url = Some(u.clone());
+    }
+    // an empty or whitespace-only --ca-bundle / MEKIKI_CA_BUNDLE is treated
+    // as unset, matching RuntimeConfig::from_env
+    if let Some(path) = &cli.ca_bundle
+        && !path.to_string_lossy().trim().is_empty()
+    {
+        cfg.ca_bundle = Some(PathBuf::from(path));
     }
     Ok(cfg)
 }

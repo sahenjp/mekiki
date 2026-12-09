@@ -77,12 +77,6 @@ fn private_ip_pattern() -> &'static Regex {
     R.get_or_init(|| {
         Regex::new(
             [
-                // IPv4 loopback/private/link-local
-                r"\b(?:127\.|10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|169\.254\.)\d{1,3}(?:\.\d{1,3}){0,2}\b",
-                // CGNAT 100.64.0.0/10
-                r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b",
-                // benchmarking 198.18.0.0/15
-                r"\b198\.1[89]\.\d{1,3}\.\d{1,3}\b",
                 // IPv6 ULA fc00::/7
                 r"\bf[cd][0-9a-f]{2}::[0-9a-f:]*",
                 // IPv6 link-local fe80::/10
@@ -95,6 +89,33 @@ fn private_ip_pattern() -> &'static Regex {
         )
         .unwrap()
     })
+}
+/// True for IPv4 addresses in private, loopback, unspecified, link-local,
+/// CGNAT, or benchmarking ranges.
+fn is_private_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    ip.is_private()
+        || ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_link_local()
+        || (octets[0] == 100 && (64..=127).contains(&octets[1]))
+        || (octets[0] == 198 && (18..=19).contains(&octets[1]))
+}
+/// Scan maximal runs of ASCII digits and dots for private IPv4 addresses.
+/// Runs are split on every character that is not a digit or a dot, so
+/// dotted version strings such as `0.10.2` (three parts) or `1.10.0.0.1`
+/// (five parts) stay a single run and fail `Ipv4Addr` parsing, while real
+/// addresses like `10.0.0.1` inside `http://10.0.0.1:8080` or
+/// `192.168.1.5/24` parse and are flagged.
+fn contains_private_ipv4(value: &str) -> bool {
+    value
+        .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .filter(|run| !run.is_empty())
+        .any(|run| {
+            run.trim_matches('.')
+                .parse::<std::net::Ipv4Addr>()
+                .is_ok_and(is_private_ipv4)
+        })
 }
 fn repo_slug_pattern() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
@@ -203,7 +224,9 @@ pub fn validate_safe_arg(value: &str, cfg: &DlpPolicy) -> Result<String, DlpErro
     if cfg.block_emails && email_pattern().is_match(value) {
         return Err(DlpError::Email);
     }
-    if cfg.block_private_ips && private_ip_pattern().is_match(value) {
+    if cfg.block_private_ips
+        && (private_ip_pattern().is_match(value) || contains_private_ipv4(value))
+    {
         return Err(DlpError::PrivateIp);
     }
     if cfg.block_high_entropy {

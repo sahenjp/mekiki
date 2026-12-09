@@ -58,6 +58,7 @@ fn cfg(privacy: PrivacyProfile) -> RuntimeConfig {
         privacy,
         policy: Policy::default().unwrap(),
         search_url: None,
+        ca_bundle: None,
         cache_path: PathBuf::from(":memory:"),
         allow_unauth_github: true,
     }

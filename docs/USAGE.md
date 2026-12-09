@@ -57,6 +57,10 @@ $ mekiki compare tokio-rs/tokio BurntSushi/rust-csv
 
 `MEKIKI_SEARCH_URL` に SearXNG 互換の検索インスタンスのURLを設定すると、探索結果をさらに補強できます。設定しなくても、`discover` は GitHub と公式レジストリ (crates.io / npm / RubyGems) と Hacker News を並行して検索するため、追加セットアップなしでフル性能で動きます。
 
+## カスタムTLSルート (任意)
+
+mekiki のHTTPS通信は、組み込みのWebPKIルートとOSの証明書ストアの両方を信頼し、Unixでは `SSL_CERT_FILE` も尊重します。TLS検知プロキシ配下やエンタープライズ環境では、`--ca-bundle <パス>` (または環境変数 `MEKIKI_CA_BUNDLE`、フラグ指定が優先) に1つ以上のCA証明書を含むPEMファイルを指定してください。バンドルは2 MiBまでで、空のファイルや不正なファイルはエラーで拒否されます。この設定は `mekiki update` を含むすべての外向き接続に適用されます。ローカル設定専用であり、MCPツールの引数としては公開されません。
+
 ## 関連ドキュメント
 
 - [SECURITY.md](../SECURITY.md) - 脅威モデルと限界

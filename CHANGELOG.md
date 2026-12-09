@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+## 2026.12.5
+
+### Fixed
+
+- DLP private-IP detection no longer misfires on package versions: `mekiki audit Cargo.lock` failed on versions such as `chacha20 0.10.2` because the old regex matched 2- or 3-octet substrings like `10.2`. IPv4 detection now scans maximal digit-and-dot runs and only flags complete four-octet addresses in private, loopback, link-local, CGNAT, or benchmarking ranges; real private addresses inside URLs, CIDR notation, and IPv4-mapped IPv6 forms are still blocked (issue #17).
+
+### Added
+
+- Custom CA bundle and native certificate roots: `--ca-bundle <path>` / `MEKIKI_CA_BUNDLE` loads a PEM bundle (capped at 2 MiB, invalid or empty files rejected) into every outbound client, including `mekiki update` downloads, and TLS roots now also load the operating system certificate store and respect `SSL_CERT_FILE` via `rustls-tls-native-roots`. The setting is a local configuration knob and is never exposed as an MCP tool argument (issue #16).
+
+### Changed
+
+- CodeQL Rust analysis uses `build-mode: none`; GitHub CodeQL does not support `autobuild` for Rust.
+
 ## 2026.12.4
 
 ### Changed

@@ -121,7 +121,8 @@ pub async fn check_latest_release(cfg: &RuntimeConfig) -> Result<ReleaseCheck, S
                 .to_owned(),
         );
     }
-    let client = SafeHttpClient::new(cfg.search_url.as_deref()).map_err(|e| {
+    let client = SafeHttpClient::new_with_ca(cfg.search_url.as_deref(), cfg.ca_bundle.as_deref())
+        .map_err(|e| {
         format!(
             "update client setup failed: {}",
             scrub_secrets(&e.to_string())
@@ -162,8 +163,8 @@ pub async fn check_latest_release(cfg: &RuntimeConfig) -> Result<ReleaseCheck, S
     })
 }
 
-fn update_download_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+fn update_download_client(cfg: &RuntimeConfig) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
         .https_only(true)
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             let host = attempt
@@ -179,7 +180,19 @@ fn update_download_client() -> Result<reqwest::Client, String> {
         }))
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(60))
-        .user_agent(concat!("mekiki/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("mekiki/", env!("CARGO_PKG_VERSION")));
+    if let Some(path) = &cfg.ca_bundle {
+        let certs = crate::security::net::load_ca_bundle(path).map_err(|e| {
+            format!(
+                "update CA bundle setup failed: {}",
+                scrub_secrets(&e.to_string())
+            )
+        })?;
+        for cert in certs {
+            builder = builder.add_root_certificate(cert);
+        }
+    }
+    builder
         .build()
         .map_err(|e| format!("update download client setup failed: {e}"))
 }
@@ -438,7 +451,7 @@ fn replace_current_exe(_new_binary: &Path) -> Result<PathBuf, String> {
     ))
 }
 
-pub async fn apply_update(release: &ReleaseCheck) -> Result<PathBuf, String> {
+pub async fn apply_update(cfg: &RuntimeConfig, release: &ReleaseCheck) -> Result<PathBuf, String> {
     let Some((target, archive_ext)) = current_release_target() else {
         return Err(format!(
             "self-update is unsupported for this OS/architecture. {}",
@@ -455,7 +468,7 @@ pub async fn apply_update(release: &ReleaseCheck) -> Result<PathBuf, String> {
     let base = format!("{RELEASE_DOWNLOAD_BASE}/{tag}");
     let archive_url = format!("{base}/{filename}");
     let sums_url = format!("{base}/SHA256SUMS.txt");
-    let client = update_download_client()?;
+    let client = update_download_client(cfg)?;
     let (archive, sums) = tokio::join!(
         download_capped(&client, &archive_url, &filename),
         download_capped(&client, &sums_url, "SHA256SUMS.txt")

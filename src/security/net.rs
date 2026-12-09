@@ -5,6 +5,7 @@ use reqwest::{
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use std::io::Read as _;
 use std::time::Duration;
 use thiserror::Error;
 
@@ -34,6 +35,34 @@ pub enum NetError {
     Decode(String),
 }
 const MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
+pub const MAX_CA_BUNDLE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Read a PEM CA bundle from `path` (capped at 2 MiB) and parse it into
+/// root certificates. Shared by `SafeHttpClient::new_with_ca` and the
+/// `mekiki update` download client so the trust logic is not duplicated.
+pub fn load_ca_bundle(path: &std::path::Path) -> Result<Vec<reqwest::Certificate>, NetError> {
+    let file = std::fs::File::open(path)
+        .map_err(|e| NetError::Request(scrub_secrets(&format!("failed to read CA bundle: {e}"))))?;
+    let mut bytes = Vec::new();
+    let mut limited = file.take((MAX_CA_BUNDLE_BYTES + 1) as u64);
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|e| NetError::Request(scrub_secrets(&format!("failed to read CA bundle: {e}"))))?;
+    if bytes.is_empty() {
+        return Err(NetError::Request("CA bundle file is empty".into()));
+    }
+    if bytes.len() > MAX_CA_BUNDLE_BYTES {
+        return Err(NetError::Request("CA bundle exceeds 2 MiB limit".into()));
+    }
+    let certs = reqwest::Certificate::from_pem_bundle(&bytes)
+        .map_err(|e| NetError::Request(scrub_secrets(&format!("invalid CA bundle: {e}"))))?;
+    if certs.is_empty() {
+        return Err(NetError::Request(
+            "CA bundle contains no certificates".into(),
+        ));
+    }
+    Ok(certs)
+}
 
 async fn capped_body(mut response: reqwest::Response) -> Result<Vec<u8>, NetError> {
     if response
@@ -72,6 +101,12 @@ pub enum ConditionalText {
 }
 impl SafeHttpClient {
     pub fn new(search_url: Option<&str>) -> Result<Self, NetError> {
+        Self::new_with_ca(search_url, None)
+    }
+    pub fn new_with_ca(
+        search_url: Option<&str>,
+        ca_bundle: Option<&std::path::Path>,
+    ) -> Result<Self, NetError> {
         let extra_origin = search_url
             .map(|s| {
                 let u = Url::parse(s).map_err(|e| NetError::Url(e.to_string()))?;
@@ -83,11 +118,17 @@ impl SafeHttpClient {
                 ))
             })
             .transpose()?;
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(15))
-            .user_agent(concat!("mekiki/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("mekiki/", env!("CARGO_PKG_VERSION")));
+        if let Some(path) = ca_bundle {
+            for cert in load_ca_bundle(path)? {
+                builder = builder.add_root_certificate(cert);
+            }
+        }
+        let client = builder
             .build()
             .map_err(|e| NetError::Request(e.to_string()))?;
         Ok(Self {

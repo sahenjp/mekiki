@@ -57,6 +57,10 @@ Token file paths:
 
 Point `MEKIKI_SEARCH_URL` at a SearXNG-compatible instance to reinforce discovery even further. Without it, `discover` still runs at full strength: it searches GitHub, the official registries (crates.io, npm, and RubyGems), and Hacker News in parallel, with no extra setup required.
 
+## Custom TLS roots (optional)
+
+mekiki builds its HTTPS trust from both the built-in WebPKI root set and the operating system's native certificate store, and respects `SSL_CERT_FILE` on Unix. Behind a TLS-intercepting proxy or in an enterprise environment, point `--ca-bundle <path>` (or the `MEKIKI_CA_BUNDLE` environment variable, which the flag overrides) at a PEM file with one or more CA certificates. The bundle is capped at 2 MiB, invalid or empty files are rejected with an error, and the setting applies to every outbound connection including `mekiki update`. It is a local configuration knob only and is never exposed as an MCP tool argument.
+
 ## Related documentation
 
 - [SECURITY.md](../SECURITY.md) - threat model and residual limits

@@ -2,7 +2,7 @@ use mekiki::{
     cache::Cache,
     clients::clean,
     config::Policy,
-    security::{dlp::*, net::SafeHttpClient, sanitize::*},
+    security::{dlp::*, net::MAX_CA_BUNDLE_BYTES, net::SafeHttpClient, sanitize::*},
 };
 /// Join two fragments at runtime so no source line contains a contiguous
 /// provider secret prefix plus token body. These are synthetic test values.
@@ -387,6 +387,137 @@ fn dlp_blocks_extended_private_ip_ranges() {
     ] {
         assert!(validate_query(q, &p).is_ok(), "{q}");
     }
+}
+
+#[test]
+fn dlp_private_ip_detection_allows_package_versions() {
+    let p = Policy::default().unwrap().dlp;
+    // dotted version strings must not trip the private-IP detector
+    // (issue #17: `chacha20 0.10.2` was rejected by `mekiki audit Cargo.lock`)
+    for q in [
+        "0.10.2",
+        "0.0.0",
+        "1.10.0",
+        "10.2.3",
+        "0.127.1",
+        "172.16.1",
+        "192.168.1",
+        "chacha20 0.10.2",
+        "0.10.2-alpha.1",
+    ] {
+        assert!(validate_query(q, &p).is_ok(), "{q}");
+        assert!(validate_safe_arg(q, &p).is_ok(), "{q}");
+    }
+    // complete four-octet private addresses are still rejected, including
+    // inside URLs, CIDR notation, and mapped IPv6 forms
+    for q in [
+        "10.0.0.1",
+        "127.0.0.1",
+        "0.0.0.0",
+        "192.168.1.5",
+        "172.16.0.1",
+        "169.254.169.254",
+        "100.64.0.1",
+        "198.18.0.1",
+        "http://10.0.0.1:8080/api",
+        "192.168.1.5/24",
+        "fc00::1",
+        "fe80::1",
+        "::ffff:10.0.0.1",
+    ] {
+        assert_eq!(validate_query(q, &p), Err(DlpError::PrivateIp), "{q}");
+        assert_eq!(validate_safe_arg(q, &p), Err(DlpError::PrivateIp), "{q}");
+    }
+}
+
+/// A throwaway self-signed certificate used only as a PEM-parsing fixture.
+const TEST_CA_PEM: &str = "-----BEGIN CERTIFICATE-----
+MIIC8jCCAdqgAwIBAgIUUbVido0VeWhmkKOC8Zp9eKjzyL4wDQYJKoZIhvcNAQEL
+BQAwGTEXMBUGA1UEAwwObWVraWtpLXRlc3QtY2EwHhcNMjYxMjA5MDk0MjUzWhcN
+MzYxMjA2MDk0MjUzWjAZMRcwFQYDVQQDDA5tZWtpa2ktdGVzdC1jYTCCASIwDQYJ
+KoZIhvcNAQEBBQADggEPADCCAQoCggEBAMt5p6z9zTwxrlxn2PkYkFB7CHZSyqfl
+aWAVoMXAKDsnpiRMytYjFtkCT1NohTsfrfQlXB7RsyoYj1leP/7FWW0jpyU0dGFf
+mE4u7DqU7v6WOnE9K7iv/H1IdCTjIGfUVVH1iCSXyTIaikKLY6AZF3W5zQkbpxjq
+l3wMEWyrYjuW3Lj/7ePyYR8k1LRftyTKXydqmrVqeBP0mbTifnpVWPkR0Ip0JUFT
+ftHEMTjobpSnTfkbNJvzg7PTHEYaRjJDYPyHIJ4PLX1heHnhdJupSNskm+PzitQf
++PlRDc+8nDQfbAgd9Mj/q1e9tN6R4NYwSk3C8r3z/BEVZo921ymMA8UCAwEAAaMy
+MDAwHQYDVR0OBBYEFNI8QacLPZ/zUEe680WG/3Qex1V6MA8GA1UdEwEB/wQFMAMB
+Af8wDQYJKoZIhvcNAQELBQADggEBAC7fr5wlu/4rPqT9bx6pKu92Ol9r5z3OhYrn
+XpOOCSI41H1fFPW2m4zlDLnzVPWxqCfwBFttzWIVjtwKCSO/l+9cvc0Cs7Tsreb2
+oHcEFtRIw8EeLtzbYvPhgXvQpBReVOP6WejR6gA8dvGBUitr2/4NzVZasnOmzu1j
+wfsvEtfVSX0fZRhdHHtNQCgzTJbpOVVNNWcgfqjS2IYCbEyVOmxse7660eDvAnoz
+ErBsl3LqDCdObm6ppouioeCGxsNMm9/8DWaTcdyj+Vxdnva/kLNg42eLXP0hn5Kc
+N3v80ZkEUlW/pd1XswfbsqhRfrtXhJz7RbZSd1hfLtgQFlKXCV0=
+-----END CERTIFICATE-----
+";
+
+#[test]
+fn safe_http_client_ca_bundle_validation() {
+    // nonexistent path fails
+    let missing = std::env::temp_dir().join("mekiki-no-such-ca-bundle.pem");
+    assert!(SafeHttpClient::new_with_ca(None, Some(&missing)).is_err());
+
+    // invalid PEM content fails
+    let mut invalid = tempfile::NamedTempFile::new().unwrap();
+    use std::io::Write as _;
+    invalid.write_all(b"this is not a PEM bundle").unwrap();
+    assert!(
+        SafeHttpClient::new_with_ca(None, Some(invalid.path())).is_err(),
+        "invalid PEM must be rejected"
+    );
+
+    // empty file fails
+    let empty = tempfile::NamedTempFile::new().unwrap();
+    assert!(SafeHttpClient::new_with_ca(None, Some(empty.path())).is_err());
+
+    // a valid PEM bundle builds a client
+    let mut valid = tempfile::NamedTempFile::new().unwrap();
+    valid.write_all(TEST_CA_PEM.as_bytes()).unwrap();
+    assert!(SafeHttpClient::new_with_ca(None, Some(valid.path())).is_ok());
+
+    // no CA bundle keeps working (backward compatibility)
+    assert!(SafeHttpClient::new_with_ca(None, None).is_ok());
+}
+
+#[test]
+fn safe_http_client_rejects_oversized_ca_bundle() {
+    use std::io::Write as _;
+
+    // one byte over the 2 MiB cap is rejected without reading the rest
+    let mut oversized = tempfile::NamedTempFile::new().unwrap();
+    oversized
+        .write_all(&vec![b'a'; MAX_CA_BUNDLE_BYTES + 1])
+        .unwrap();
+    let err = SafeHttpClient::new_with_ca(None, Some(oversized.path()))
+        .err()
+        .expect("oversized CA bundle must be rejected");
+    assert!(
+        err.to_string().contains("exceeds 2 MiB limit"),
+        "expected size-limit error, got: {err}"
+    );
+}
+
+#[test]
+fn empty_ca_bundle_env_is_treated_as_unset() {
+    use std::process::Command;
+
+    let dir = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_mekiki"))
+        .arg("--privacy")
+        .arg("offline")
+        .arg("doctor")
+        .env("MEKIKI_CA_BUNDLE", "")
+        .env("MEKIKI_CACHE", dir.path().join("cache.db"))
+        .env_remove("MEKIKI_SEARCH_URL")
+        .env_remove("RUSTXNG_URL")
+        .env_remove("SEARXNG_URL")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "empty MEKIKI_CA_BUNDLE must not fail the CLI: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]
