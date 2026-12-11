@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## 2026.12.6
+
+### Fixed
+
+- `mekiki hook` now strips shell redirections such as `2>&1`, `2>/dev/null`, `> file`, `&>`, `>|`, and `|&` cleanly instead of treating redirection operators or target filenames as package names (issue #19).
+
 ## 2026.12.5
 
 ### Fixed
