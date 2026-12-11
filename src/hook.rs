@@ -249,6 +249,17 @@ fn extract_shell_indirections(command: &str) -> Vec<String> {
     out
 }
 
+fn is_escaped_char(chars: &[char], index: usize) -> bool {
+    let mut backslashes = 0usize;
+    while index
+        .checked_sub(backslashes + 1)
+        .is_some_and(|p| chars[p] == '\\')
+    {
+        backslashes += 1;
+    }
+    backslashes % 2 == 1
+}
+
 fn split_shell_segments(command: &str) -> Vec<String> {
     let chars: Vec<char> = command.chars().collect();
     let mut out = Vec::new();
@@ -297,16 +308,44 @@ fn split_shell_segments(command: &str) -> Vec<String> {
                         current.push(c);
                     }
                 } else if matches!(c, '\n' | ';' | '|' | '&') {
-                    // consume both chars for && or ||, only the current char
-                    // for single &, |, ;, and newline
-                    if matches!(c, '&' | '|') && chars.get(i + 1) == Some(&c) {
-                        i += 1;
+                    let prev = i.checked_sub(1).and_then(|p| chars.get(p)).copied();
+                    let next = chars.get(i + 1).copied();
+                    let prev_unescaped = i
+                        .checked_sub(1)
+                        .is_some_and(|p| !is_escaped_char(&chars, p));
+                    let doubled_redirection_operator = |operator: char| {
+                        i >= 2
+                            && chars.get(i - 2) == Some(&operator)
+                            && !is_escaped_char(&chars, i - 2)
+                    };
+                    let preceded_by_redirection = match prev {
+                        Some('>') => prev_unescaped && !doubled_redirection_operator('>'),
+                        Some('<') => prev_unescaped && !doubled_redirection_operator('<'),
+                        _ => false,
+                    };
+                    let followed_by_output_redirection = next == Some('>');
+                    let redirection_ampersand =
+                        c == '&' && (preceded_by_redirection || followed_by_output_redirection);
+                    let noclobber_pipe = c == '|'
+                        && prev == Some('>')
+                        && prev_unescaped
+                        && !doubled_redirection_operator('>');
+                    if redirection_ampersand || noclobber_pipe {
+                        current.push(c);
+                    } else {
+                        // consume both chars for &&, ||, and |&, only the current
+                        // char for single &, |, ;, and newline
+                        if (matches!(c, '&' | '|') && next == Some(c))
+                            || (c == '|' && next == Some('&'))
+                        {
+                            i += 1;
+                        }
+                        let segment = current.trim();
+                        if !segment.is_empty() {
+                            out.push(segment.to_owned());
+                        }
+                        current.clear();
                     }
-                    let segment = current.trim();
-                    if !segment.is_empty() {
-                        out.push(segment.to_owned());
-                    }
-                    current.clear();
                 } else {
                     current.push(c);
                 }
@@ -321,56 +360,190 @@ fn split_shell_segments(command: &str) -> Vec<String> {
     out
 }
 
-fn shell_words(input: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut current = String::new();
-    let mut quote = None;
-    let mut active = false;
-    let mut chars = input.chars().peekable();
-    while let Some(c) = chars.next() {
-        match quote {
-            Some('\'') => {
-                if c == '\'' {
-                    quote = None;
-                } else {
-                    current.push(c);
-                }
+fn redirection_operator_len(chars: &[char], index: usize) -> Option<usize> {
+    match chars.get(index) {
+        Some('<' | '>') if chars.get(index + 1) == Some(&'(') => None,
+        Some('>') => Some(match chars.get(index + 1) {
+            Some('>') | Some('|') | Some('&') => 2,
+            _ => 1,
+        }),
+        Some('<') => Some(match (chars.get(index + 1), chars.get(index + 2)) {
+            (Some('<'), Some('<')) | (Some('<'), Some('-')) => 3,
+            (Some('<'), _) | (Some('&'), _) | (Some('>'), _) => 2,
+            _ => 1,
+        }),
+        Some('&') if chars.get(index + 1) == Some(&'>') => {
+            Some(if chars.get(index + 2) == Some(&'>') {
+                3
+            } else {
+                2
+            })
+        }
+        _ => None,
+    }
+}
+
+fn is_version_constraint_operator(chars: &[char], index: usize, current: &str) -> bool {
+    matches!(chars.get(index), Some('<' | '>'))
+        && chars.get(index + 1) == Some(&'=')
+        && current.chars().last().is_some_and(|c| !c.is_ascii_digit())
+}
+
+fn consume_quoted(chars: &[char], start: usize, current: &mut String) -> usize {
+    let quote = chars[start];
+    let mut i = start + 1;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == quote {
+            return i + 1;
+        }
+        if quote == '"' && c == '\\' {
+            if let Some(next) = chars.get(i + 1) {
+                current.push(*next);
+                i += 2;
+            } else {
+                i += 1;
             }
-            Some('"') => {
-                if c == '"' {
-                    quote = None;
-                } else if c == '\\' {
-                    if let Some(next) = chars.next() {
-                        current.push(next);
-                    }
-                } else {
-                    current.push(c);
-                }
-            }
-            Some(_) => unreachable!(),
-            None => {
-                if c.is_whitespace() {
-                    if active {
-                        words.push(std::mem::take(&mut current));
-                        active = false;
-                    }
-                } else if c == '\'' || c == '"' {
-                    quote = Some(c);
-                    active = true;
-                } else if c == '\\' {
-                    if let Some(next) = chars.next() {
-                        current.push(next);
-                    }
-                    active = true;
-                } else {
-                    current.push(c);
-                    active = true;
-                }
-            }
+        } else {
+            current.push(c);
+            i += 1;
         }
     }
+    i
+}
+
+fn skip_quoted(chars: &[char], start: usize) -> usize {
+    let quote = chars[start];
+    let mut i = start + 1;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == quote {
+            return i + 1;
+        }
+        if quote == '"' && c == '\\' && i + 1 < chars.len() {
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    i
+}
+
+fn skip_shell_word(chars: &[char], start: usize) -> usize {
+    let mut i = start;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_whitespace() || redirection_operator_len(chars, i).is_some() {
+            break;
+        }
+        if matches!(c, '<' | '>') && chars.get(i + 1) == Some(&'(') {
+            i = matching_paren(chars, i + 1).map_or(i + 2, |end| end + 1);
+        } else if matches!(c, '\'' | '"') {
+            i = skip_quoted(chars, i);
+        } else if c == '`' {
+            i = (i + 1..chars.len())
+                .find(|&j| chars[j] == '`')
+                .map_or(chars.len(), |end| end + 1);
+        } else if c == '$' && chars.get(i + 1) == Some(&'(') {
+            i = matching_paren(chars, i + 1).map_or(i + 2, |end| end + 1);
+        } else if c == '$' && chars.get(i + 1) == Some(&'{') {
+            i = matching_brace(chars, i + 1).map_or(i + 2, |end| end + 1);
+        } else if c == '\\' {
+            i += if i + 1 < chars.len() { 2 } else { 1 };
+        } else {
+            i += 1;
+        }
+    }
+    i
+}
+
+fn push_shell_word(words: &mut Vec<String>, current: &mut String) {
+    words.push(std::mem::take(current));
+}
+
+fn is_redirection_fd_prefix(token: &str) -> bool {
+    if !token.is_empty() && token.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    let Some(name) = token.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+        return false;
+    };
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn shell_words(input: &str) -> Vec<String> {
+    let chars: Vec<char> = input.chars().collect();
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut active = false;
+    let mut quoted_or_escaped = false;
+    let mut skip_next_word = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_whitespace() {
+            if active {
+                push_shell_word(&mut words, &mut current);
+                active = false;
+                quoted_or_escaped = false;
+            }
+            i += 1;
+            continue;
+        }
+        if skip_next_word {
+            skip_next_word = false;
+            i = skip_shell_word(&chars, i);
+            continue;
+        }
+        if matches!(c, '\'' | '"') {
+            active = true;
+            quoted_or_escaped = true;
+            i = consume_quoted(&chars, i, &mut current);
+            continue;
+        }
+        if c == '\\' {
+            active = true;
+            quoted_or_escaped = true;
+            if let Some(next) = chars.get(i + 1) {
+                current.push(*next);
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(operator_len) = redirection_operator_len(&chars, i) {
+            if is_version_constraint_operator(&chars, i, &current) {
+                current.push(c);
+                active = true;
+                i += 1;
+                continue;
+            }
+            if active && (quoted_or_escaped || !is_redirection_fd_prefix(&current)) {
+                push_shell_word(&mut words, &mut current);
+            } else {
+                current.clear();
+            }
+            active = false;
+            quoted_or_escaped = false;
+            i += operator_len;
+            if i < chars.len() && !chars[i].is_whitespace() {
+                if redirection_operator_len(&chars, i).is_none() {
+                    i = skip_shell_word(&chars, i);
+                }
+            } else {
+                skip_next_word = true;
+            }
+            continue;
+        }
+        current.push(c);
+        active = true;
+        i += 1;
+    }
     if active {
-        words.push(current);
+        push_shell_word(&mut words, &mut current);
     }
     words
 }
@@ -538,7 +711,12 @@ fn push_unique(
     }
 }
 
+fn strip_redirection_suffix(token: &str) -> &str {
+    token.split(['<', '>']).next().unwrap_or(token)
+}
+
 fn strip_npm_version(token: &str) -> &str {
+    let token = strip_redirection_suffix(token);
     if let Some(scope_end) = token.strip_prefix('@').and_then(|_| token.find('/')) {
         if let Some(version_at) = token[scope_end..].rfind('@') {
             let idx = scope_end + version_at;
@@ -556,6 +734,7 @@ fn strip_npm_version(token: &str) -> &str {
 }
 
 fn strip_cargo_version(token: &str) -> &str {
+    let token = strip_redirection_suffix(token);
     token.rsplit_once('@').map_or(token, |(name, _)| name)
 }
 
@@ -568,10 +747,12 @@ fn strip_python_requirement(token: &str) -> &str {
 }
 
 fn strip_go_version(token: &str) -> &str {
+    let token = strip_redirection_suffix(token);
     token.split_once('@').map_or(token, |(name, _)| name)
 }
 
 fn strip_composer_version(token: &str) -> &str {
+    let token = strip_redirection_suffix(token);
     token.split_once(':').map_or(token, |(name, _)| name)
 }
 
@@ -1127,7 +1308,7 @@ fn parse_go(out: &mut Vec<HookPackage>, seen: &mut BTreeSet<(String, String)>, a
 
 fn parse_ruby(out: &mut Vec<HookPackage>, seen: &mut BTreeSet<(String, String)>, args: &[String]) {
     for token in positional_args(args, RUBY_VALUE_OPTIONS) {
-        push_unique(out, seen, "rubygems", &token);
+        push_unique(out, seen, "rubygems", strip_redirection_suffix(&token));
     }
 }
 
@@ -1541,7 +1722,12 @@ fn parse_segment(segment: &str, depth: usize, inherited_env: &[String], plan: &m
                 && let Some(package) = args.get(pos + 1)
                 && !package.starts_with('-')
             {
-                push_unique(&mut plan.targets, &mut plan.seen, "nuget", package);
+                push_unique(
+                    &mut plan.targets,
+                    &mut plan.seen,
+                    "nuget",
+                    strip_redirection_suffix(package),
+                );
             }
         }
         _ => {}
