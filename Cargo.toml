@@ -18,7 +18,7 @@ redundant_homepage = "allow"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "net", "signal", "sync", "time"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "rustls-tls-native-roots", "json", "http2", "gzip", "brotli"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
-rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
+rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1.2"
