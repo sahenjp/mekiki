@@ -22,7 +22,7 @@ jobs:
     # for fork PRs.
     steps:
       - name: Post or update sticky checklist
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           script: |
             const marker = '<!-- mekiki-pr-review -->';
