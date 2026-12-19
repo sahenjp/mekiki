@@ -78,6 +78,9 @@ jobs:
 
           root = pathlib.Path('.github')
           files = sorted(root.rglob('*.yml')) + sorted(root.rglob('*.yaml'))
+          mergify = pathlib.Path('.mergify.yml')
+          if mergify.exists():
+              files.append(mergify)
           if not files:
               sys.exit('No YAML files found under .github/')
           errors = []

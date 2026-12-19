@@ -2,15 +2,19 @@ name: Dependabot Auto-Merge
 
 on:
   # workflow_run avoids pull_request_target (blocked on public repos) while
-  # still holding write permission to enable auto-merge without checking out
-  # untrusted PR code.
+  # still holding write permission without checking out untrusted PR code.
   workflow_run:
-    workflows: [CI]
+    workflows: [CI, CodeQL]
     types: [completed]
 
 permissions:
+  checks: read
   contents: write
   pull-requests: write
+
+concurrency:
+  group: dependabot-auto-merge-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
 
 jobs:
   auto-merge:
@@ -20,7 +24,7 @@ jobs:
       github.event.workflow_run.event == 'pull_request'
     runs-on: ubuntu-latest
     steps:
-      - name: Queue eligible Dependabot PRs
+      - name: Merge or queue eligible Dependabot PRs
         uses: actions/github-script@v9
         with:
           script: |
@@ -41,10 +45,10 @@ jobs:
             }
 
             function isBreakingBump(title, isCargo) {
-              const m = title.match(/\bfrom\s+v?(\d+)\.(\d+)(?:\.(\d+))?\s+to\s+v?(\d+)\.(\d+)(?:\.(\d+))?/i);
+              // Accept optional suffixes such as Docker image variants (1.89-bookworm).
+              const m = title.match(/\bfrom\s+v?(\d+)\.(\d+)(?:\.(\d+))?(?:[-+][^\s]+)?\s+to\s+v?(\d+)\.(\d+)(?:\.(\d+))?(?:[-+][^\s]+)?(?:\s|$)/i);
               if (!m) {
-                // Grouped updates like "bump the cargo-minor-patch group" are already
-                // constrained by dependabot.yml; unknown non-group titles stay manual.
+                // Grouped updates are already constrained by dependabot.yml.
                 return !/\bgroup\b/i.test(title);
               }
               const [fromMaj, fromMin] = [Number(m[1]), Number(m[2])];
@@ -54,6 +58,8 @@ jobs:
               if (isCargo && fromMaj === 0 && fromMin !== toMin) return true;
               return false;
             }
+
+            const okConclusions = new Set(['success', 'neutral', 'skipped']);
 
             for (const ref of prs) {
               const { data: pr } = await github.rest.pulls.get({
@@ -78,17 +84,58 @@ jobs:
                 core.info(`PR #${pr.number}: skipped breaking/unclassified bump (${pr.title})`);
                 continue;
               }
-              if (pr.auto_merge) {
-                core.info(`PR #${pr.number}: auto-merge already enabled`);
+
+              const { data: checks } = await github.rest.checks.listForRef({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                ref: pr.head.sha,
+                per_page: 100,
+              });
+              const relevant = checks.check_runs.filter(
+                (c) => c.name !== 'Enable auto-merge for safe Dependabot PRs',
+              );
+              const failed = relevant.filter(
+                (c) => c.status === 'completed' && !okConclusions.has(c.conclusion),
+              );
+              if (failed.length > 0) {
+                core.info(`PR #${pr.number}: skipped due to failed checks (${failed.map((c) => c.name).join(', ')})`);
                 continue;
               }
-              await github.graphql(
-                `mutation($id: ID!) {
-                  enablePullRequestAutoMerge(input: { pullRequestId: $id, mergeMethod: SQUASH }) {
-                    pullRequest { number }
+              const pending = relevant.filter((c) => c.status !== 'completed');
+              if (pending.length > 0) {
+                if (pr.auto_merge) {
+                  core.info(`PR #${pr.number}: auto-merge already enabled, waiting on ${pending.map((c) => c.name).join(', ')}`);
+                  continue;
+                }
+                try {
+                  await github.graphql(
+                    `mutation($id: ID!) {
+                      enablePullRequestAutoMerge(input: { pullRequestId: $id, mergeMethod: SQUASH }) {
+                        pullRequest { number }
+                      }
+                    }`,
+                    { id: pr.node_id },
+                  );
+                  core.info(`PR #${pr.number}: enabled squash auto-merge (${pr.title})`);
+                } catch (err) {
+                  // When only non-required checks remain, GitHub rejects enablePullRequestAutoMerge;
+                  // the subsequent workflow_run for CodeQL merges once everything is green.
+                  const msg = String(err.message || err);
+                  if (/clean status|unstable status/i.test(msg)) {
+                    core.info(`PR #${pr.number}: deferring merge until pending checks finish (${pending.map((c) => c.name).join(', ')})`);
+                  } else {
+                    throw err;
                   }
-                }`,
-                { id: pr.node_id },
-              );
-              core.info(`PR #${pr.number}: enabled squash auto-merge (${pr.title})`);
+                }
+                continue;
+              }
+
+              await github.rest.pulls.merge({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                pull_number: pr.number,
+                sha: pr.head.sha,
+                merge_method: 'squash',
+              });
+              core.info(`PR #${pr.number}: squash-merged after all checks passed (${pr.title})`);
             }
