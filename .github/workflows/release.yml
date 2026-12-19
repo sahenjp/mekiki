@@ -67,6 +67,7 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           pattern: release-*
@@ -81,14 +82,35 @@ jobs:
           name: release-checksums
           path: dist/SHA256SUMS.txt
           if-no-files-found: error
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/extract_changelog.py CHANGELOG.md "$GITHUB_REF_NAME" \
+            --output release-notes.md --allow-missing
+          if [ -s release-notes.md ]; then
+            echo "has_notes=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_notes=false" >> "$GITHUB_OUTPUT"
+          fi
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             dist/mekiki-*
             dist/SHA256SUMS.txt
-      - uses: softprops/action-gh-release@v3
+      - name: Publish release with CHANGELOG notes
+        if: steps.notes.outputs.has_notes == 'true'
+        uses: softprops/action-gh-release@v3
         with:
+          body_path: release-notes.md
+          files: dist/*
+      - name: Publish release with generated notes
+        if: steps.notes.outputs.has_notes != 'true'
+        uses: softprops/action-gh-release@v3
+        with:
+          generate_release_notes: true
           files: dist/*
 
   homebrew:

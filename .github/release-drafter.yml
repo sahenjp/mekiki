@@ -10,24 +10,29 @@ name-template: 'v$RESOLVED_VERSION'
 tag-template: 'v$RESOLVED_VERSION'
 categories:
   - title: Features
-    labels:
-      - feat
-      - enhancement
+    when:
+      labels:
+        - feat
+        - enhancement
   - title: Fixes
-    labels:
-      - fix
-      - bug
+    when:
+      labels:
+        - fix
+        - bug
   - title: Security
-    labels:
-      - security
+    when:
+      labels:
+        - security
   - title: Documentation
-    labels:
-      - docs
+    when:
+      labels:
+        - docs
   - title: Maintenance
-    labels:
-      - ci
-      - dependencies
-      - chore
+    when:
+      labels:
+        - ci
+        - dependencies
+        - chore
 change-template: '- $TITLE @$AUTHOR (#$NUMBER)'
 change-title-escapes: '\<*_&'
 autolabeler:

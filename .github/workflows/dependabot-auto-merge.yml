@@ -1,0 +1,94 @@
+name: Dependabot Auto-Merge
+
+on:
+  # workflow_run avoids pull_request_target (blocked on public repos) while
+  # still holding write permission to enable auto-merge without checking out
+  # untrusted PR code.
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  auto-merge:
+    name: Enable auto-merge for safe Dependabot PRs
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Queue eligible Dependabot PRs
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const run = context.payload.workflow_run;
+            let prs = run.pull_requests || [];
+            if (prs.length === 0) {
+              const { data: openPrs } = await github.rest.pulls.list({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                state: 'open',
+                head: `${context.repo.owner}:${run.head_branch}`,
+              });
+              prs = openPrs.filter((p) => p.head.sha === run.head_sha);
+            }
+            if (prs.length === 0) {
+              core.info('No matching open pull requests for this workflow run.');
+              return;
+            }
+
+            function isBreakingBump(title, isCargo) {
+              const m = title.match(/\bfrom\s+v?(\d+)\.(\d+)(?:\.(\d+))?\s+to\s+v?(\d+)\.(\d+)(?:\.(\d+))?/i);
+              if (!m) {
+                // Grouped updates like "bump the cargo-minor-patch group" are already
+                // constrained by dependabot.yml; unknown non-group titles stay manual.
+                return !/\bgroup\b/i.test(title);
+              }
+              const [fromMaj, fromMin] = [Number(m[1]), Number(m[2])];
+              const [toMaj, toMin] = [Number(m[4]), Number(m[5])];
+              if (fromMaj !== toMaj) return true;
+              // Cargo treats 0.x -> 0.y as a breaking SemVer bump.
+              if (isCargo && fromMaj === 0 && fromMin !== toMin) return true;
+              return false;
+            }
+
+            for (const ref of prs) {
+              const { data: pr } = await github.rest.pulls.get({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                pull_number: ref.number,
+              });
+              if (pr.state !== 'open' || pr.draft || pr.base.ref !== 'main') {
+                core.info(`PR #${pr.number}: skipped (state=${pr.state}, draft=${pr.draft}, base=${pr.base.ref})`);
+                continue;
+              }
+              if (!pr.user || pr.user.login !== 'dependabot[bot]') {
+                core.info(`PR #${pr.number}: skipped (author=${pr.user?.login})`);
+                continue;
+              }
+              if (pr.head.sha !== run.head_sha) {
+                core.info(`PR #${pr.number}: skipped (head sha moved)`);
+                continue;
+              }
+              const isCargo = pr.head.ref.startsWith('dependabot/cargo/') || pr.labels.some((l) => l.name === 'rust');
+              if (isBreakingBump(pr.title, isCargo)) {
+                core.info(`PR #${pr.number}: skipped breaking/unclassified bump (${pr.title})`);
+                continue;
+              }
+              if (pr.auto_merge) {
+                core.info(`PR #${pr.number}: auto-merge already enabled`);
+                continue;
+              }
+              await github.graphql(
+                `mutation($id: ID!) {
+                  enablePullRequestAutoMerge(input: { pullRequestId: $id, mergeMethod: SQUASH }) {
+                    pullRequest { number }
+                  }
+                }`,
+                { id: pr.node_id },
+              );
+              core.info(`PR #${pr.number}: enabled squash auto-merge (${pr.title})`);
+            }
