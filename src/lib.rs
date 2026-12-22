@@ -9,6 +9,7 @@ pub mod mcp;
 pub mod report;
 pub mod scoring;
 pub mod security;
+pub mod skill_scan;
 pub mod typosquat;
 pub mod update;
 pub mod verify;

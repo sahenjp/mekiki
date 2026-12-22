@@ -70,6 +70,31 @@ async fn fetch_repo_file(
     .map(|text| (path, text))
 }
 
+const AGENT_INSTRUCTION_BASENAMES: &[&str] = &[
+    "skill.md",
+    "agents.md",
+    "claude.md",
+    "gemini.md",
+    ".cursorrules",
+    ".windsurfrules",
+    ".mcp.json",
+    "mcp.json",
+    "copilot-instructions.md",
+];
+const MAX_AUTO_SKILL_FILES: usize = 5;
+
+fn is_agent_instruction_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let basename = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    if lower == ".github/copilot-instructions.md" || lower == ".claude-plugin/plugin.json" {
+        return true;
+    }
+    if AGENT_INSTRUCTION_BASENAMES.contains(&basename) {
+        return lower.split('/').count() <= 4;
+    }
+    false
+}
+
 pub async fn inspect_repo(
     cfg: &RuntimeConfig,
     slug: &str,
@@ -89,7 +114,8 @@ pub async fn inspect_repo(
     let token = github_token();
     let auth = token.as_deref().map(|t| format!("Bearer {t}"));
 
-    let tree_url = format!("https://api.github.com/repos/{owner}/{repo}/git/trees/HEAD");
+    let tree_url =
+        format!("https://api.github.com/repos/{owner}/{repo}/git/trees/HEAD?recursive=1");
     let releases_url = format!("https://api.github.com/repos/{owner}/{repo}/releases?per_page=3");
     let topic_search = async {
         match topic_keyword {
@@ -112,43 +138,48 @@ pub async fn inspect_repo(
         topic_search,
     );
 
-    if let Ok(tree) = tree
-        && let Some(entries) = tree.get("tree").and_then(Value::as_array)
-    {
-        let mut tree_injection = false;
-        out.tree = entries
-            .iter()
-            .map(|e| {
-                let mut path = e
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                let mut mode = e
-                    .get("mode")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                let mut kind = e
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                let mut sha = e.get("sha").and_then(Value::as_str).map(str::to_owned);
-                clean_owned(&mut path, 1024, &mut tree_injection);
-                clean_owned(&mut mode, 32, &mut tree_injection);
-                clean_owned(&mut kind, 32, &mut tree_injection);
-                clean_optional(&mut sha, 128, &mut tree_injection);
-                TreeEntry {
-                    path,
-                    mode,
-                    kind,
-                    size: e.get("size").and_then(Value::as_u64),
-                    sha,
-                }
-            })
-            .collect();
-        out.prompt_injection_suspected |= tree_injection;
+    let mut tree_truncated = false;
+    if let Ok(tree) = tree {
+        tree_truncated = tree
+            .get("truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if let Some(entries) = tree.get("tree").and_then(Value::as_array) {
+            let mut tree_injection = false;
+            out.tree = entries
+                .iter()
+                .map(|e| {
+                    let mut path = e
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let mut mode = e
+                        .get("mode")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let mut kind = e
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let mut sha = e.get("sha").and_then(Value::as_str).map(str::to_owned);
+                    clean_owned(&mut path, 1024, &mut tree_injection);
+                    clean_owned(&mut mode, 32, &mut tree_injection);
+                    clean_owned(&mut kind, 32, &mut tree_injection);
+                    clean_optional(&mut sha, 128, &mut tree_injection);
+                    TreeEntry {
+                        path,
+                        mode,
+                        kind,
+                        size: e.get("size").and_then(Value::as_u64),
+                        sha,
+                    }
+                })
+                .collect();
+            out.prompt_injection_suspected |= tree_injection;
+        }
     }
     if let Ok(rel) = releases {
         out.releases = release_notes_from_rest(&rel);
@@ -159,10 +190,31 @@ pub async fn inspect_repo(
             out.manifests.push(name.to_owned());
         }
     }
+    for entry in &out.tree {
+        if entry.kind != "tree"
+            && is_agent_instruction_path(&entry.path)
+            && !out.skill_files.contains(&entry.path)
+        {
+            out.skill_files.push(entry.path.clone());
+        }
+    }
+    out.skill_files
+        .sort_by_key(|p| (p.matches('/').count(), p.to_ascii_lowercase()));
     let mut wanted = files.to_vec();
     for m in &out.manifests {
         if !wanted.contains(m) {
             wanted.push(m.clone());
+        }
+    }
+    let selected_skill_files: Vec<String> = out
+        .skill_files
+        .iter()
+        .take(MAX_AUTO_SKILL_FILES)
+        .cloned()
+        .collect();
+    for skill_path in &selected_skill_files {
+        if !wanted.contains(skill_path) {
+            wanted.push(skill_path.clone());
         }
     }
     if files.is_empty()
@@ -232,7 +284,14 @@ pub async fn inspect_repo(
     out.issues = issue_items;
 
     let mut package_json_raw: Option<String> = None;
+    let mut skill_inputs = Vec::new();
     for (p, text) in fetched_files {
+        if out.skill_files.iter().any(|sp| sp == &p) {
+            skill_inputs.push(crate::skill_scan::SkillFileInput {
+                path: p.clone(),
+                content: text.clone(),
+            });
+        }
         let max_bytes = if files.is_empty()
             && matches!(p.as_str(), "CHANGELOG.md" | "changelog.md" | "CHANGELOG")
         {
@@ -246,6 +305,39 @@ pub async fn inspect_repo(
             package_json_raw = Some(text);
         }
         out.files.insert(p, cleaned);
+    }
+    if !skill_inputs.is_empty() || tree_truncated || out.skill_files.len() > MAX_AUTO_SKILL_FILES {
+        let mut report = crate::skill_scan::scan_skill_files(slug, &skill_inputs);
+        let fetched_skill_paths: std::collections::HashSet<&str> =
+            skill_inputs.iter().map(|s| s.path.as_str()).collect();
+        let failed_fetches = selected_skill_files
+            .iter()
+            .filter(|p| !fetched_skill_paths.contains(p.as_str()))
+            .count();
+        if tree_truncated {
+            report.frontmatter_warnings.push(
+                "repository tree was truncated; additional instruction files may be unscanned"
+                    .to_owned(),
+            );
+            out.prompt_injection_suspected = true;
+        }
+        if out.skill_files.len() > MAX_AUTO_SKILL_FILES {
+            report.frontmatter_warnings.push(format!(
+                "only first {MAX_AUTO_SKILL_FILES} of {} instruction files were auto-scanned",
+                out.skill_files.len()
+            ));
+            out.prompt_injection_suspected = true;
+        }
+        if failed_fetches > 0 {
+            report.frontmatter_warnings.push(format!(
+                "{failed_fetches} detected instruction file(s) failed to fetch"
+            ));
+            out.prompt_injection_suspected = true;
+        }
+        if report.verdict != crate::skill_scan::SkillVerdict::Pass {
+            out.prompt_injection_suspected |= !report.findings.is_empty();
+        }
+        out.skill_scan = Some(report);
     }
     let build_rs_present = out
         .tree

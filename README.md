@@ -48,6 +48,7 @@ mekiki (https://github.com/sahenjp/mekiki) をこの環境に導入してくだ�
 
 ```console
 $ echo 'npm install lodahs' | mekiki hook          # 偽パッケージをブロック
+$ mekiki scan-skill ./skills/example                # スキルの不正プロンプトを静的検査
 $ mekiki compare tokio-rs/tokio BurntSushi/rust-csv # 候補を実データで比較
 $ mekiki audit Cargo.lock                           # 依存を一括監査
 ```

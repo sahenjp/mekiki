@@ -58,6 +58,22 @@ const SHELL_TOOL_NAMES: &[&str] = &[
     "cmd",
 ];
 
+fn quote_arg_for_shell(arg: &str) -> String {
+    if arg.is_empty()
+        || arg.chars().any(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '\'' | '"' | ';' | '|' | '&' | '$' | '`' | '(' | ')' | '<' | '>' | '\\'
+                )
+        })
+    {
+        format!("'{}'", arg.replace('\'', "'\\''"))
+    } else {
+        arg.to_owned()
+    }
+}
+
 /// Extract the shell command from a hook payload field: either a plain
 /// string or an array of command words joined with shell-safe spacing.
 fn command_from_value(value: &Value) -> Option<String> {
@@ -72,6 +88,7 @@ fn command_from_value(value: &Value) -> Option<String> {
                 .filter_map(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
+                .map(quote_arg_for_shell)
                 .collect::<Vec<_>>()
                 .join(" ");
             let trimmed = joined.trim();
@@ -683,23 +700,39 @@ fn positional_args(args: &[String], value_options: &[&str]) -> Vec<String> {
     out
 }
 
+fn is_scp_git_remote(token: &str) -> bool {
+    let Some((user, rest)) = token.split_once('@') else {
+        return false;
+    };
+    if user.is_empty() || user.contains('/') || user.contains(':') {
+        return false;
+    }
+    let lower_rest = rest.to_ascii_lowercase();
+    !lower_rest.starts_with("npm:") && rest.contains(':') && !rest.contains(char::is_whitespace)
+}
+
 fn is_local_or_remote_spec(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
     token == "."
         || token == ".."
         || token.starts_with("./")
         || token.starts_with("../")
         || token.starts_with('/')
-        || token.starts_with("file:")
-        || token.starts_with("git+")
-        || token.starts_with("git://")
-        || token.starts_with("hg+")
-        || token.starts_with("svn+")
-        || token.starts_with("bzr+")
-        || token.starts_with("http://")
-        || token.starts_with("https://")
-        || token.ends_with(".whl")
-        || token.ends_with(".tar.gz")
-        || token.ends_with(".tgz")
+        || lower.starts_with("file:")
+        || lower.starts_with("git+")
+        || lower.starts_with("git://")
+        || lower.starts_with("github:")
+        || lower.starts_with("gitlab:")
+        || lower.starts_with("bitbucket:")
+        || lower.starts_with("hg+")
+        || lower.starts_with("svn+")
+        || lower.starts_with("bzr+")
+        || lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || is_scp_git_remote(token)
+        || lower.ends_with(".whl")
+        || lower.ends_with(".tar.gz")
+        || lower.ends_with(".tgz")
 }
 
 fn push_unique(
@@ -850,7 +883,7 @@ const REGISTRY_OVERRIDE_FLAGS: &[&str] = &[
     "--default-index",
 ];
 
-const PYTHON_REGISTRY_OVERRIDE_FLAGS: &[&str] = &["--find-links", "-f"];
+const PYTHON_REGISTRY_OVERRIDE_FLAGS: &[&str] = &["--find-links", "-f", "-i"];
 
 /// npm/pnpm config files that can silently redirect the registry.
 const NPM_CONFIG_FILE_FLAGS: &[&str] = &["--userconfig", "--globalconfig"];
@@ -866,7 +899,16 @@ const REGISTRY_OVERRIDE_ENV_KEYS: &[&str] = &[
     "PIP_FIND_LINKS",
     "UV_INDEX_URL",
     "UV_DEFAULT_INDEX",
+    "GOPROXY",
+    "GOSUMDB",
+    "GOPRIVATE",
 ];
+
+const UNTRUSTED_EXEC_ENV_KEYS: &[&str] = &["LD_PRELOAD", "BASH_ENV"];
+
+fn is_untrusted_exec_env_key(key: &str) -> bool {
+    UNTRUSTED_EXEC_ENV_KEYS.contains(&key)
+}
 
 fn is_registry_override_env_key(key: &str) -> bool {
     if REGISTRY_OVERRIDE_ENV_KEYS
@@ -881,30 +923,55 @@ fn is_registry_override_env_key(key: &str) -> bool {
 }
 
 fn is_remote_spec(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
     [
-        "http://", "https://", "git+", "git://", "hg+", "svn+", "bzr+",
+        "http://",
+        "https://",
+        "git+",
+        "git://",
+        "github:",
+        "gitlab:",
+        "bitbucket:",
+        "hg+",
+        "svn+",
+        "bzr+",
     ]
     .iter()
-    .any(|prefix| token.starts_with(prefix))
+    .any(|prefix| lower.starts_with(prefix))
+        || is_scp_git_remote(token)
 }
 
 /// Schemes that, when they appear after the `@` in a package spec, make the
 /// install an unverified remote-source install (`pkg@https://...`,
 /// `pkg@git+...`, `pkg@github:...`, `pkg@file:...`, PEP 508 `pkg @ ...`).
 const REMOTE_SOURCE_SCHEMES: &[&str] = &[
-    "https://", "http://", "git+", "git://", "github:", "file:", "hg+", "svn+", "bzr+",
+    "https://",
+    "http://",
+    "git+",
+    "git://",
+    "github:",
+    "gitlab:",
+    "bitbucket:",
+    "file:",
+    "hg+",
+    "svn+",
+    "bzr+",
 ];
 
 /// Detect a remote source smuggled into the version/spec slot of a package
 /// token. Returns the source substring (`https://evil.com/x.tgz`), so the
 /// decoy package name is never verified in its place.
 fn remote_source_in_version(token: &str) -> Option<String> {
+    if is_scp_git_remote(token) {
+        return Some(token.trim().to_owned());
+    }
     let mut rest = token;
     while let Some(at) = rest.find('@') {
         let candidate = rest[at + 1..].trim_start();
+        let lower = candidate.to_ascii_lowercase();
         if REMOTE_SOURCE_SCHEMES
             .iter()
-            .any(|scheme| candidate.starts_with(scheme))
+            .any(|scheme| lower.starts_with(scheme))
         {
             return Some(candidate.trim_end().to_owned());
         }
@@ -1549,6 +1616,124 @@ fn is_python_head(head: &str) -> bool {
             .is_some_and(|rest| rest.chars().all(|c| c.is_ascii_digit() || c == '.'))
 }
 
+/// Matches `-c` or combined short flag clusters containing `c` (e.g. `-lc`, `-ec`),
+/// skipping values taken by common shell options such as `-o pipefail`.
+fn shell_c_script(args: &[String]) -> Option<&str> {
+    let mut i = 0;
+    while i < args.len() {
+        let token = &args[i];
+        if token == "--" {
+            return None;
+        }
+        if matches!(
+            token.as_str(),
+            "-o" | "-O" | "+o" | "+O" | "--rcfile" | "--init-file"
+        ) {
+            i += 2;
+            continue;
+        }
+        if token == "-c"
+            || (token.starts_with('-')
+                && !token.starts_with("--")
+                && token.len() > 1
+                && token[1..].bytes().all(|b| b.is_ascii_alphabetic())
+                && token[1..].contains('c'))
+        {
+            return args.get(i + 1).map(String::as_str);
+        }
+        if !token.starts_with('-') && !token.starts_with('+') {
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_stdin_exec_segment(words: &[String]) -> bool {
+    let trimmed = strip_leading_wrappers(words);
+    let Some(first) = trimmed.first() else {
+        return false;
+    };
+    let head = normalize_command_head(first);
+    if !matches!(
+        head.as_str(),
+        "sh" | "bash"
+            | "zsh"
+            | "dash"
+            | "ksh"
+            | "ash"
+            | "fish"
+            | "python"
+            | "python3"
+            | "node"
+            | "perl"
+            | "ruby"
+            | "powershell"
+            | "pwsh"
+    ) && !is_python_head(&head)
+    {
+        return false;
+    }
+    let args = &trimmed[1..];
+    args.is_empty() || args == ["-"] || args == ["-s"] || args == ["-s", "--"]
+}
+
+fn is_pipe_exec_source_segment(words: &[String]) -> bool {
+    let trimmed = strip_leading_wrappers(words);
+    let Some(first) = trimmed.first() else {
+        return false;
+    };
+    let head = normalize_command_head(first);
+    let args = &trimmed[1..];
+    matches!(head.as_str(), "curl" | "wget")
+        || (head == "base64" && args.iter().any(|a| a == "-d" || a == "--decode"))
+        || (head == "xxd" && args.iter().any(|a| a == "-r"))
+}
+
+fn check_remote_pipe_exec(segments: &[String], plan: &mut PlanCollector) {
+    let parsed: Vec<Vec<String>> = segments.iter().map(|s| shell_words(s)).collect();
+    for pair in parsed.windows(2) {
+        if is_pipe_exec_source_segment(&pair[0]) && is_stdin_exec_segment(&pair[1]) {
+            let preview = format!("{} | {}", pair[0].join(" "), pair[1].join(" "));
+            push_policy_block(
+                &mut plan.policy_blocks,
+                &mut plan.policy_seen,
+                "shell",
+                &preview,
+                "unverified_remote_exec",
+                format!(
+                    "remote script execution `{}` bypasses mekiki verification",
+                    crate::security::scrub_secrets(&preview)
+                ),
+            );
+        }
+    }
+    // Check `eval $(curl ...)` / `eval $(wget ...)` on parsed command heads only.
+    for words in &parsed {
+        let trimmed = strip_leading_wrappers(words);
+        if trimmed.len() >= 2
+            && normalize_command_head(&trimmed[0]) == "eval"
+            && trimmed[1..].iter().any(|w| {
+                let lower = w.to_ascii_lowercase();
+                lower.contains("$(curl") || lower.contains("$(wget")
+            })
+        {
+            let preview = trimmed.join(" ");
+            push_policy_block(
+                &mut plan.policy_blocks,
+                &mut plan.policy_seen,
+                "shell",
+                &preview,
+                "unverified_remote_exec",
+                format!(
+                    "remote script execution `{}` bypasses mekiki verification",
+                    crate::security::scrub_secrets(&preview)
+                ),
+            );
+        }
+    }
+}
+
 /// Scan a command string: parse every shell segment, then recursively scan
 /// the commands hidden behind shell indirection, up to a fixed depth. Env
 /// assignments observed in outer segments stay in scope for inner commands.
@@ -1559,13 +1744,26 @@ fn scan_command(
     plan: &mut PlanCollector,
     policy: &HookPolicy,
 ) {
-    for segment in split_shell_segments(command) {
+    let segments = split_shell_segments(command);
+    check_remote_pipe_exec(&segments, plan);
+    for segment in segments {
         parse_segment(&segment, depth, inherited_env, plan, policy);
     }
+    let inners = extract_shell_indirections(command);
     if depth >= MAX_INDIRECTION_DEPTH {
+        if !inners.is_empty() {
+            push_policy_block(
+                &mut plan.policy_blocks,
+                &mut plan.policy_seen,
+                "shell",
+                "nested_indirection",
+                "indirection_depth_exceeded",
+                "shell indirection nesting exceeded maximum inspection depth".to_owned(),
+            );
+        }
         return;
     }
-    for inner in extract_shell_indirections(command) {
+    for inner in inners {
         scan_command(&inner, depth + 1, inherited_env, plan, policy);
     }
 }
@@ -1578,6 +1776,21 @@ fn parse_segment(
     policy: &HookPolicy,
 ) {
     let raw_words = shell_words(segment);
+    for token in &raw_words {
+        let Some((key, _)) = token.split_once('=') else {
+            break;
+        };
+        if is_untrusted_exec_env_key(key) {
+            push_policy_block(
+                &mut plan.policy_blocks,
+                &mut plan.policy_seen,
+                "shell",
+                key,
+                "untrusted_exec_env",
+                format!("environment override `{key}` can hijack command execution"),
+            );
+        }
+    }
     let mut env_overrides: Vec<String> = inherited_env.to_vec();
     env_overrides.extend(
         raw_words
@@ -1623,9 +1836,22 @@ fn parse_segment(
     }
 
     match head.as_str() {
-        "sh" | "bash" | "zsh" | "dash" if args[0] == "-c" => {
-            if let Some(script) = args.get(1) {
-                scan_command(script, depth + 1, &env_overrides, plan, policy);
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash" | "fish"
+            if shell_c_script(args).is_some() =>
+        {
+            if let Some(script) = shell_c_script(args) {
+                if depth >= MAX_INDIRECTION_DEPTH {
+                    push_policy_block(
+                        &mut plan.policy_blocks,
+                        &mut plan.policy_seen,
+                        "shell",
+                        "nested_indirection",
+                        "indirection_depth_exceeded",
+                        "shell indirection nesting exceeded maximum inspection depth".to_owned(),
+                    );
+                } else {
+                    scan_command(script, depth + 1, &env_overrides, plan, policy);
+                }
             }
         }
         "eval" => {

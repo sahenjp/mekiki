@@ -47,6 +47,7 @@ Install mekiki (https://github.com/sahenjp/mekiki) into this environment.
 
 ```console
 $ echo 'npm install lodahs' | mekiki hook          # block fake packages
+$ mekiki scan-skill ./skills/example                # scan agent skills for prompt injection
 $ mekiki compare tokio-rs/tokio BurntSushi/rust-csv # compare candidates on real data
 $ mekiki audit Cargo.lock                           # audit every dependency
 ```

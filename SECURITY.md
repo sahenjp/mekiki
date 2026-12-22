@@ -11,13 +11,14 @@
 
 Versions follow CalVer (`YYYY.M.PATCH`, for example `2026.12.4`). Security fixes are released for the latest `2026.12.x` release only; older releases receive no backports.
 
-## Five layers
+## Six layers
 
 1. **Outbound DLP** blocks secrets, tokens, local paths, emails, and private IPs. Queries are limited to 200 characters. Repository slugs require strict `owner/repo` validation. Requests use a hardcoded host allowlist, disable redirects, and scope GitHub authentication to `api.github.com`.
-2. **Inbound prompt-injection sanitization** removes HTML comments, `script` and `style` blocks, zero-width characters, bidirectional controls, Unicode Tag Block characters (`U+E0000..U+E007F`), and Markdown image beacons. Override-like text is flagged and quarantined with `prompt_injection_suspected`.
-3. **Strict read-only operation** permits no arbitrary file reads or writes, shell execution, or automatic package installation. Tokens are never written to caches, logs, or reports.
-4. **Localhost daemon hardening** binds to `127.0.0.1`, checks the `Host` header against an allowlist, rejects every browser `Origin`, uses a per-install Bearer token with `0600` permissions, and exits after `--idle-timeout`.
-5. **Privacy profiles** provide `strict`, `self-hosted`, `standard`, and `offline` modes.
+2. **Inbound prompt-injection sanitization** (`src/security/prompt_guard.rs` and `src/security/sanitize.rs`) scans raw untrusted text before stripping obfuscation layers, so hidden directives inside HTML comments, CSS-hidden HTML blocks, ANSI/OSC escapes, Unicode Tag Block smuggling (`U+E0000..U+E007F`), bidi controls, homoglyphs/fullwidth ASCII, and Base64 blobs are detected and reported as structured findings (EN and JP rules). HTML comments, `script`/`style`/`iframe`/`object`/`embed`/`svg`/`template`/`noscript`/`form` blocks, hidden HTML elements, ANSI escapes, invisible Unicode, and Markdown image beacons (plus dangerous `javascript:`/`data:`/`vbscript:` reference links) are stripped, and override-like text is quarantined with `prompt_injection_suspected`.
+3. **Agent skill supply-chain scanning** (`src/skill_scan.rs`) inspects `SKILL.md` frontmatter (with elevated severity for always-loaded descriptions), helper scripts (`.py`, `.sh`, `.js`, `.ts`, `.ps1`, `.rb`, `.pl`), unexpected dotfiles/binaries, offline install-command typosquatting, and deterministic SHA-256 pinning digests without executing code. `mekiki scan-skill <path>` refuses symlinks and enforces file count, depth, and byte caps; the MCP tool `oss_scan_skill` accepts inline content only and makes zero network or filesystem calls.
+4. **Strict read-only operation** permits no arbitrary file reads or writes, shell execution, or automatic package installation. Tokens are never written to caches, logs, or reports.
+5. **Localhost daemon hardening** binds to `127.0.0.1`, checks the `Host` header against an allowlist, rejects every browser `Origin`, uses a per-install Bearer token with `0600` permissions, and exits after `--idle-timeout`.
+6. **Privacy profiles** provide `strict`, `self-hosted`, `standard`, and `offline` modes.
 
 ## TLS trust roots
 

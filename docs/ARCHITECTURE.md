@@ -69,6 +69,7 @@ Line-delimited JSON-RPC 2.0 on stdin/stdout. A dedicated reader thread feeds an 
 - `oss_verify` - final anti-slopsquatting and fact-verification gate
 - `oss_alternatives` - maintained replacements for a legacy or bloated target
 - `oss_audit` - batch verification of dependencies supplied either as inline manifest text (`manifest_type` plus `manifest_content`) or as an inline `packages` list of `{ecosystem, package}` pairs; the MCP surface never reads filesystem paths
+- `oss_scan_skill` - offline static scan of inline AI agent skill content (`skill_content` or `files`) for prompt injection, smuggling, risky helper scripts, and typosquatted install commands; makes zero network or filesystem calls (`openWorldHint: false`)
 
 The server is AI-friendly by construction: `initialize` returns an `instructions` field describing the intended selection workflow, and every entry in `tools/list` carries an `annotations` block with the read-only hint set, so harnesses can enforce least privilege.
 

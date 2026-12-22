@@ -1,8 +1,8 @@
-# JSON output contract (v1.1.0)
+# JSON output contract (v1.2.0)
 
-This document is the stability contract for machine-readable output produced by `mekiki`: CLI `--json` output and the JSON returned by the MCP tools `oss_discover`, `oss_compare`, `oss_inspect`, `oss_verify`, `oss_alternatives`, and `oss_audit`. Consumers should be able to build against this document without reading the source.
+This document is the stability contract for machine-readable output produced by `mekiki`: CLI `--json` output and the JSON returned by the MCP tools `oss_discover`, `oss_compare`, `oss_inspect`, `oss_verify`, `oss_alternatives`, `oss_audit`, and `oss_scan_skill`. Consumers should be able to build against this document without reading the source.
 
-The contract has its own version, independent of the crate version. Current contract version: **1.1.0** (the additive `VerifyReport.recommended_action` field over 1.0.0). The compatibility policy is defined in [Compatibility policy](#compatibility-policy).
+The contract has its own version, independent of the crate version. Current contract version: **1.2.0** (additive `oss_scan_skill` / `SkillScanReport` and optional `RepoInspect.skill_files` / `skill_scan` over 1.1.0). The compatibility policy is defined in [Compatibility policy](#compatibility-policy).
 
 The `mekiki` release itself is versioned with CalVer (`YYYY.M.PATCH`, for example `2026.12.4`). That is independent of this contract version: the contract keeps its own SemVer and continues to follow the additive, non-breaking discipline defined in [Compatibility policy](#compatibility-policy).
 
@@ -32,7 +32,7 @@ Tools are called through `tools/call` and return the same documents as the CLI. 
 
 A failed call returns `"isError": true` with a plain-text, secret-scrubbed message and no document. Error text is not part of this contract and may change between versions.
 
-The `initialize` response carries an `instructions` field: a short text describing the intended selection workflow (discover, compare, inspect, verify), so a connecting agent knows how the tools are meant to be combined. Every entry in `tools/list` carries an `annotations` object with `readOnlyHint: true`; all six tools are read-only. Both fields are advisory metadata for the harness, not part of the per-call document contract.
+The `initialize` response carries an `instructions` field: a short text describing the intended selection workflow (discover, compare, inspect, verify, scan skills), so a connecting agent knows how the tools are meant to be combined. Every entry in `tools/list` carries an `annotations` object with `readOnlyHint: true`; all seven tools are read-only. Both fields are advisory metadata for the harness, not part of the per-call document contract.
 
 ## Conventions
 
@@ -199,6 +199,8 @@ Only present when a self-hosted search backend is configured.
 | `commit_count` | number, nullable | |
 | `install_hook_present` | boolean | |
 | `prompt_injection_suspected` | boolean | |
+| `skill_files` | array of string, optional | Detected agent skill/instruction file paths (omitted when empty) |
+| `skill_scan` | SkillScanReport, optional | Offline static scan result over auto-fetched agent instruction files (omitted when none) |
 | `manifest_package` | string, nullable | Package name inferred from the manifest |
 
 ReleaseNote: `tag` (string), `name` (string, nullable), `published_at` (string, nullable), `body` (string, nullable), `prompt_injection_suspected` (boolean).
@@ -245,6 +247,8 @@ With `mekiki report`, add `report_path` (string, optional): the written HTML pat
 | `manifests` | array of string | |
 | `install_hook_present` | boolean | |
 | `prompt_injection_suspected` | boolean | |
+| `skill_files` | array of string, optional | Detected agent skill/instruction file paths (omitted when empty) |
+| `skill_scan` | SkillScanReport, optional | Offline static scan result over auto-fetched agent instruction files (omitted when none) |
 
 TreeEntry: `path` (string), `mode` (string), `type` (string), `size` (number, nullable), `sha` (string, nullable).
 
@@ -303,6 +307,29 @@ The optional `limit` argument accepts 1 to 100. It defaults to 50 for manifest a
 The inline `packages` entries are `AuditTarget` objects: `ecosystem` (string), `package` (string), and an optional `version` (string) that pins the verification to a specific release.
 
 If the manifest cannot be read or parsed, the CLI exits non-zero with a plain-text error and the MCP call returns `isError: true`; no partial document is emitted.
+
+### `scan-skill` / `oss_scan_skill`
+
+Performs an offline static scan of an AI agent skill (`SKILL.md`, `AGENTS.md`, `CLAUDE.md`, helper scripts) for prompt injection, hidden Unicode/HTML/ANSI smuggling, Base64-encoded payloads, exfiltration instructions, remote exec setup steps, risky script constructs, unexpected dotfiles/binaries, and typosquatted install commands.
+
+On the CLI, `mekiki scan-skill <path>` scans a regular file or directory (refusing symlinks, depth <= 5, <= 100 files, <= 512 KiB/file, <= 4 MiB total). Optional flags: `--sarif <path>` (SARIF 2.1.0), `--fail-on <low|medium|high|critical>` (default `high`, exits `2` on threshold hit), and `--verify-sha256 <hex>` (exits `2` on digest mismatch).
+
+Over MCP, `oss_scan_skill` never reads filesystem paths and sets `openWorldHint: false`. Supply either `skill_content` (max 256 KiB) or `files` (max 50 `{ "path": "...", "content": "..." }` entries, max 1 MiB total), plus optional `source`.
+
+| Field | Type | Notes |
+|---|---|---|
+| `source` | string | Source path or inline label |
+| `verdict` | string | `Pass`, `Warn`, or `Fail` |
+| `risk_score` | number | Saturated 0..100 score |
+| `recommended_action` | string | `allow`, `review_warnings`, or `reject` |
+| `sha256` | string | Deterministic SHA-256 digest over sorted `(path, content)` pairs |
+| `files_scanned` | number | Number of scanned files |
+| `obfuscation_indicators` | array of string | Detected smuggling/obfuscation classes |
+| `frontmatter_warnings` | array of string | Missing/oversized `SKILL.md` frontmatter fields |
+| `extracted_commands` | array of string | Extracted install/shell commands (secret-scrubbed, capped at 30) |
+| `typosquat_warnings` | array of object | `{ ecosystem, package, resembles, kind, file }` |
+| `findings` | array of object | `{ rule_id, category, severity, file, line, excerpt, remediation }` |
+| `summary` | string | One-line human summary |
 
 ### `hook` (CLI only)
 

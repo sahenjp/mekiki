@@ -89,6 +89,10 @@ pub struct RepoInspect {
     pub manifests: Vec<String>,
     pub install_hook_present: bool,
     pub prompt_injection_suspected: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skill_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_scan: Option<crate::skill_scan::SkillScanReport>,
 }
 #[derive(Debug, Error)]
 pub enum ClientError {

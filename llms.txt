@@ -20,7 +20,8 @@ mekiki doctor                # verify environment and connectivity
 - `mekiki audit <manifest-or-lockfile>`: verifies every dependency in one pass (`Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`, plus lockfiles). `--sarif <path>` writes SARIF 2.1.0 for CI.
 - `mekiki compare <owner/repo> ...`: side-by-side comparison with stars, license, latest release, downloads, transitive deps, CVEs, and OpenSSF Scorecard.
 - `mekiki discover "<query>"`: scored multi-source search (GitHub, official crates.io / npm / RubyGems registries, Hacker News, and optional self-hosted web search, all in parallel). Works standalone at full strength with no extra setup.
-- `mekiki inspect <owner/repo>`: read-only look at one repository, no cloning.
+- `mekiki inspect <owner/repo>`: read-only look at one repository, no cloning; automatically detects and scans agent instruction files (`SKILL.md`, `AGENTS.md`, `CLAUDE.md`, `.cursorrules`, `.github/copilot-instructions.md`).
+- `mekiki scan-skill <path>`: offline static scan of an AI agent skill file or directory for prompt injection, Unicode/HTML/ANSI smuggling, exfiltration, risky helper scripts, unexpected binaries/dotfiles, and typosquatted installs. Supports `--sarif <path>`, `--fail-on <low|medium|high|critical>`, and `--verify-sha256 <hex>`. Refuses symlinks and never executes code.
 - `mekiki alternatives <target>`: maintained replacements for a stale or bloated library.
 - `mekiki setup --client <claude-code|codex|cursor|claude-desktop|all>`: prints ready-to-paste MCP config snippets. Never edits your config files.
 - `mekiki setup --hook`: prints the ready-to-paste Claude Code PreToolUse hook snippet.
@@ -32,7 +33,7 @@ Every command accepts `--json`. All outputs follow the versioned contract in `do
 
 ## MCP tools
 
-Register with `mekiki setup --client <client>`. Six tools, all read-only (annotated `readOnlyHint` in `tools/list`), all sharing the same engine and security policy as the CLI. The server sends `instructions` on `initialize` describing the workflow below.
+Register with `mekiki setup --client <client>`. Seven tools, all read-only (annotated `readOnlyHint` in `tools/list`), all sharing the same engine and security policy as the CLI. The server sends `instructions` on `initialize` describing the workflow below.
 
 - `oss_discover` (recommended_action: none needed, read-only): scored discovery across GitHub, official registry search (crates.io, npm, RubyGems), Hacker News, and optional self-hosted search.
 - `oss_compare` (read-only): compare 1 to 8 repositories.
@@ -40,6 +41,7 @@ Register with `mekiki setup --client <client>`. Six tools, all read-only (annota
 - `oss_verify` (recommended_action: read `status` and `recommended_action`, block the install on `Fail`): final anti-slopsquatting gate. Reject `Fail`, explain every `Warn`, require `Pass` for production.
 - `oss_alternatives` (read-only): maintained replacements for a legacy or archived target.
 - `oss_audit` (read-only): one-pass verification of every dependency. Takes inline `manifest_type` + `manifest_content` or a `packages` list; never reads filesystem paths.
+- `oss_scan_skill` (read-only, offline): static scan of inline AI agent skill content (`skill_content` or `files`) for prompt injection, hidden Unicode/HTML/ANSI smuggling, risky scripts, and typosquatted install commands, returning a deterministic SHA-256 digest. Never reads filesystem paths or executes code.
 
 ## PreToolUse hook setup
 

@@ -11,7 +11,8 @@ Detailed reference moved over from the README. If you are new here, start with t
 | `audit` | Verifies every dependency in a dependency file at once (`--sarif` for CI code scanning) | `mekiki audit Cargo.lock` |
 | `compare` | Compares several libraries or repositories in a table | `mekiki compare tokio-rs/tokio BurntSushi/rust-csv` |
 | `discover` | Searches for OSS candidates that fit your needs | `mekiki discover "Rust async HTTP client"` |
-| `inspect` | Looks inside a repository without cloning it | `mekiki inspect tokio-rs/tokio` |
+| `inspect` | Looks inside a repository without cloning it (auto-scans agent instruction files) | `mekiki inspect tokio-rs/tokio` |
+| `scan-skill` | Offline static scan of AI agent skills (`SKILL.md`, scripts) for prompt injection, smuggling, risky code, and typosquatted installs (`--sarif`, `--fail-on`, `--verify-sha256`) | `mekiki scan-skill ./skills/example` |
 | `alternatives` | Finds maintained replacements for stale libraries | `mekiki alternatives BurntSushi/rust-csv --language Rust` |
 | `update` | Checks for a newer release and self-updates (SHA-256 verified) | `mekiki update --check` |
 | `doctor` | Runs environment and connectivity diagnostics | `mekiki doctor` |

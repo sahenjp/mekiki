@@ -139,6 +139,17 @@ pub enum Command {
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
+    /// Scan a local AI agent skill file or directory for prompt injection and supply-chain risks
+    ScanSkill {
+        #[arg(value_name = "PATH")]
+        path: PathBuf,
+        #[arg(long, value_name = "PATH")]
+        sarif: Option<PathBuf>,
+        #[arg(long, default_value = "high", value_parser = ["low", "medium", "high", "critical"])]
+        fail_on: String,
+        #[arg(long, value_name = "SHA256")]
+        verify_sha256: Option<String>,
+    },
     /// Pre-install firewall hook for agent shell commands
     Hook {
         #[arg(long)]
@@ -402,6 +413,20 @@ pub async fn run() -> ExitCode {
                         r.manifests.join(", ")
                     }
                 ));
+                if !r.skill_files.is_empty() {
+                    out.push_str(&format!(
+                        "Agent skill files: {}\n",
+                        r.skill_files.join(", ")
+                    ));
+                }
+                if let Some(scan) = &r.skill_scan {
+                    out.push_str(&format!(
+                        "Skill scan: {} (risk {}/100, {} finding(s))\n",
+                        scan.verdict.label(),
+                        scan.risk_score,
+                        scan.findings.len()
+                    ));
+                }
                 if !r.releases.is_empty() {
                     out.push_str("Releases:\n");
                     for rel in r.releases.iter().take(3) {
@@ -585,6 +610,62 @@ pub async fn run() -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(e) => fail(&scrub_secrets(&e.to_string())),
+            }
+        }
+        Command::ScanSkill {
+            path,
+            sarif,
+            fail_on,
+            verify_sha256,
+        } => {
+            let report = match crate::skill_scan::scan_skill_path(&path) {
+                Ok(r) => r,
+                Err(e) => return fail(&scrub_secrets(&e)),
+            };
+            if let Some(sarif_path) = sarif {
+                if let Err(e) = std::fs::write(
+                    &sarif_path,
+                    crate::skill_scan::render_skill_scan_sarif(&report),
+                ) {
+                    return fail(&format!(
+                        "failed to write SARIF report {}: {}",
+                        sarif_path.display(),
+                        scrub_secrets(&e.to_string())
+                    ));
+                }
+                if json {
+                    eprintln!("Wrote SARIF skill scan report to {}", sarif_path.display());
+                }
+            }
+            if json {
+                match serde_json::to_string_pretty(&report) {
+                    Ok(text) => println!("{text}"),
+                    Err(e) => return fail(&e.to_string()),
+                }
+            } else {
+                print!("{}", crate::skill_scan::render_skill_scan_markdown(&report));
+            }
+            let threshold = match fail_on.as_str() {
+                "low" => crate::security::PromptSeverity::Low,
+                "medium" => crate::security::PromptSeverity::Medium,
+                "critical" => crate::security::PromptSeverity::Critical,
+                _ => crate::security::PromptSeverity::High,
+            };
+            let sha_mismatch = verify_sha256
+                .as_deref()
+                .is_some_and(|expected| !expected.trim().eq_ignore_ascii_case(&report.sha256));
+            if sha_mismatch {
+                eprintln!(
+                    "error: sha256 mismatch (expected {}, got {})",
+                    verify_sha256.unwrap_or_default().trim(),
+                    report.sha256
+                );
+                return ExitCode::from(2);
+            }
+            if report.findings.iter().any(|f| f.severity >= threshold) {
+                ExitCode::from(2)
+            } else {
+                ExitCode::SUCCESS
             }
         }
         Command::Setup { client, hook } => match setup_snippets(&client, hook) {
