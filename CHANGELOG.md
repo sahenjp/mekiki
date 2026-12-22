@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## 2026.12.9
+
 ### Added
 
 - AI agent skill scanner (`mekiki scan-skill` / `oss_scan_skill`): added offline static scanning (`src/skill_scan.rs`) for `SKILL.md` frontmatter (with elevated severity for always-loaded descriptions), helper scripts (`.py`, `.sh`, `.js`, `.ts`, `.ps1`, `.rb`, `.pl`), unexpected dotfiles and binary artifacts, offline install-command typosquatting checks, deterministic SHA-256 pinning digests (`--verify-sha256`), `--fail-on` thresholds, and SARIF 2.1.0 output (`--sarif`). The CLI refuses symlinks and enforces file, depth, and byte caps; the MCP tool accepts inline content only with `openWorldHint: false`.

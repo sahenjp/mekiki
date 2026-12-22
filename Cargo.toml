@@ -1,6 +1,6 @@
 [package]
 name = "mekiki"
-version = "2026.12.8"
+version = "2026.12.9"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
