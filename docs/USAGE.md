@@ -11,7 +11,7 @@ README から移動した詳細リファレンスです。はじめての方は�
 | `audit` | 依存ファイルの全パッケージを一括検証 (`--sarif` でCIコードスキャン向け出力) | `mekiki audit Cargo.lock` |
 | `compare` | 複数のライブラリやリポジトリを表で比較 | `mekiki compare tokio-rs/tokio BurntSushi/rust-csv` |
 | `discover` | 目的に合うOSS候補を検索して一覧化 | `mekiki discover "Rust async HTTP client"` |
-| `inspect` | リポジトリをクローンせずに中身を確認 (エージェント向け指示ファイルの自動検査付き) | `mekiki inspect tokio-rs/tokio` |
+| `inspect` | リポジトリをクローンせずに中身を確認 (エージェント向け指示ファイルの自動検査と予期せぬバイナリ混入の警告付き) | `mekiki inspect tokio-rs/tokio` |
 | `scan-skill` | AIエージェントスキル (`SKILL.md` 等) をオフライン静的検査し、不正プロンプト・隠蔽文字・危険スクリプト・タイポスクワットを検出 (`--sarif`, `--fail-on`, `--verify-sha256`) | `mekiki scan-skill ./skills/example` |
 | `alternatives` | 更新が止まったライブラリの代替を探す | `mekiki alternatives BurntSushi/rust-csv --language Rust` |
 | `update` | 新しいリリースを確認して自己更新 (SHA-256検証付き) | `mekiki update --check` |

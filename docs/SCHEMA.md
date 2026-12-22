@@ -1,8 +1,8 @@
-# JSON output contract (v1.2.0)
+# JSON output contract (v1.3.0)
 
 This document is the stability contract for machine-readable output produced by `mekiki`: CLI `--json` output and the JSON returned by the MCP tools `oss_discover`, `oss_compare`, `oss_inspect`, `oss_verify`, `oss_alternatives`, `oss_audit`, and `oss_scan_skill`. Consumers should be able to build against this document without reading the source.
 
-The contract has its own version, independent of the crate version. Current contract version: **1.2.0** (additive `oss_scan_skill` / `SkillScanReport` and optional `RepoInspect.skill_files` / `skill_scan` over 1.1.0). The compatibility policy is defined in [Compatibility policy](#compatibility-policy).
+The contract has its own version, independent of the crate version. Current contract version: **1.3.0** (additive optional `RepoInspect.tree_truncated`, `unexpected_binaries`, and `unexpected_binaries_omitted` over 1.2.0). The compatibility policy is defined in [Compatibility policy](#compatibility-policy).
 
 The `mekiki` release itself is versioned with CalVer (`YYYY.M.PATCH`, for example `2026.12.4`). That is independent of this contract version: the contract keeps its own SemVer and continues to follow the additive, non-breaking discipline defined in [Compatibility policy](#compatibility-policy).
 
@@ -247,6 +247,9 @@ With `mekiki report`, add `report_path` (string, optional): the written HTML pat
 | `manifests` | array of string | |
 | `install_hook_present` | boolean | |
 | `prompt_injection_suspected` | boolean | |
+| `tree_truncated` | boolean, optional | `true` when the GitHub recursive tree response was truncated (omitted when `false`) |
+| `unexpected_binaries` | array of string, optional | Up to 50 sanitized paths of committed executable/native binary artifacts (`.exe`, `.dll`, `.pyd`, `.so`, versioned `.so.*`, `.dylib`, `.msi`, `.jar`, `.scr`, `.vbs`) detected in the tree without downloading files (omitted when empty; advisory review signal, not an automatic fail) |
+| `unexpected_binaries_omitted` | number, optional | Count of additional matching binary paths beyond the 50-item cap (omitted when `0`) |
 | `skill_files` | array of string, optional | Detected agent skill/instruction file paths (omitted when empty) |
 | `skill_scan` | SkillScanReport, optional | Offline static scan result over auto-fetched agent instruction files (omitted when none) |
 

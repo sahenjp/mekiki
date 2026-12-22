@@ -79,6 +79,9 @@ pub struct TreeEntry {
     pub size: Option<u64>,
     pub sha: Option<String>,
 }
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RepoInspect {
     pub slug: String,
@@ -89,6 +92,12 @@ pub struct RepoInspect {
     pub manifests: Vec<String>,
     pub install_hook_present: bool,
     pub prompt_injection_suspected: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tree_truncated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unexpected_binaries: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unexpected_binaries_omitted: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skill_files: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

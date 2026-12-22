@@ -413,6 +413,24 @@ pub async fn run() -> ExitCode {
                         r.manifests.join(", ")
                     }
                 ));
+                if !r.unexpected_binaries.is_empty() {
+                    let mut suffix = String::new();
+                    if r.unexpected_binaries_omitted > 0 {
+                        suffix.push_str(&format!(
+                            ", +{} more omitted",
+                            r.unexpected_binaries_omitted
+                        ));
+                    }
+                    if r.tree_truncated {
+                        suffix.push_str("; tree truncated, additional files may be omitted");
+                    }
+                    out.push_str(&format!(
+                        "[WARN] Unexpected binaries: {}{suffix}\n",
+                        r.unexpected_binaries.join(", ")
+                    ));
+                } else if r.tree_truncated {
+                    out.push_str("[WARN] Tree truncated: additional files may be omitted\n");
+                }
                 if !r.skill_files.is_empty() {
                     out.push_str(&format!(
                         "Agent skill files: {}\n",

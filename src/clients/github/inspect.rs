@@ -82,6 +82,10 @@ const AGENT_INSTRUCTION_BASENAMES: &[&str] = &[
     "copilot-instructions.md",
 ];
 const MAX_AUTO_SKILL_FILES: usize = 5;
+const UNEXPECTED_BINARY_EXTS: &[&str] = &[
+    "exe", "dll", "pyd", "so", "dylib", "msi", "jar", "scr", "vbs",
+];
+pub(crate) const MAX_UNEXPECTED_BINARIES: usize = 50;
 
 fn is_agent_instruction_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
@@ -93,6 +97,47 @@ fn is_agent_instruction_path(path: &str) -> bool {
         return lower.split('/').count() <= 4;
     }
     false
+}
+
+fn is_unexpected_binary_path(path: &str) -> bool {
+    let basename = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    if let Some((_, ext)) = basename.rsplit_once('.')
+        && UNEXPECTED_BINARY_EXTS.contains(&ext)
+    {
+        return true;
+    }
+    // Catch versioned shared objects like libfoo.so.1 or libfoo.so.1.2.3.
+    if let Some((_, rest)) = basename.rsplit_once(".so.") {
+        return !rest.is_empty()
+            && rest
+                .split('.')
+                .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()));
+    }
+    false
+}
+
+pub(crate) fn collect_unexpected_binaries(
+    tree: &[TreeEntry],
+    limit: usize,
+) -> (Vec<String>, usize) {
+    let mut seen = std::collections::HashSet::new();
+    let mut matches: Vec<String> = tree
+        .iter()
+        .filter(|entry| entry.kind != "tree" && entry.kind != "commit")
+        .filter(|entry| is_unexpected_binary_path(&entry.path))
+        .filter(|entry| seen.insert(entry.path.as_str()))
+        .map(|entry| entry.path.clone())
+        .collect();
+    matches.sort_by(|a, b| {
+        a.matches('/')
+            .count()
+            .cmp(&b.matches('/').count())
+            .then_with(|| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()))
+            .then_with(|| a.cmp(b))
+    });
+    let omitted = matches.len().saturating_sub(limit);
+    matches.truncate(limit);
+    (matches, omitted)
 }
 
 pub async fn inspect_repo(
@@ -185,6 +230,11 @@ pub async fn inspect_repo(
         out.releases = release_notes_from_rest(&rel);
         out.prompt_injection_suspected |= sanitize_release_notes(&mut out.releases);
     }
+    out.tree_truncated = tree_truncated;
+    let (unexpected_binaries, unexpected_binaries_omitted) =
+        collect_unexpected_binaries(&out.tree, MAX_UNEXPECTED_BINARIES);
+    out.unexpected_binaries = unexpected_binaries;
+    out.unexpected_binaries_omitted = unexpected_binaries_omitted;
     for name in COMPARE_MANIFESTS {
         if out.tree.iter().any(|t| t.path == name && t.kind != "tree") {
             out.manifests.push(name.to_owned());

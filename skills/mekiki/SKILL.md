@@ -31,7 +31,7 @@ Call the seven focused tools directly when the harness exposes MCP. The server s
 
 - `oss_discover` for parallel discovery across GitHub, the official registry search endpoints (crates.io, npm, RubyGems), and Hacker News. It runs standalone at full strength with no self-hosted search backend configured.
 - `oss_compare` for batched repository and package comparison.
-- `oss_inspect` for deep, non-clone inspection of one repository (including automatic detection and scanning of agent instruction files such as `SKILL.md`, `AGENTS.md`, `CLAUDE.md`, `.cursorrules`, and `.github/copilot-instructions.md`).
+- `oss_inspect` for deep, non-clone inspection of one repository (including automatic detection and scanning of agent instruction files such as `SKILL.md`, `AGENTS.md`, `CLAUDE.md`, `.cursorrules`, and `.github/copilot-instructions.md`, plus advisory warnings for unexpected committed executable/native binary paths).
 - `oss_verify` for the final anti-slopsquatting and fact-verification gate. It checks deprecated or yanked package status alongside slopsquatting, typosquatting (look-alike names), OSV advisories, OpenSSF Scorecard, license, and install-hook signals, and returns a `recommended_action` with the report.
 - `oss_alternatives` for maintained replacements of legacy, archived, or bloated libraries.
 - `oss_audit` for one-pass verification of every dependency in a manifest or lockfile. Pass the manifest text inline; the tool never reads filesystem paths over MCP. On the CLI, `mekiki audit <manifest> --sarif <path>` writes a SARIF 2.1.0 report for CI code scanning.

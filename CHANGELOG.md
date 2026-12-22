@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Non-clone unexpected binary detection in `inspect` / `oss_inspect`: scans the already-fetched recursive repository tree (no extra network requests or binary downloads) for committed executable/native binary paths (`.exe`, `.dll`, `.pyd`, `.so`, versioned `.so.*`, `.dylib`, `.msi`, `.jar`, `.scr`, `.vbs`), exposing additive optional `unexpected_binaries` (capped at 50), `unexpected_binaries_omitted`, and `tree_truncated` fields on `RepoInspect` and warning output in CLI text mode as an advisory review signal (issue #31).
+
 ## 2026.12.9
 
 ### Added

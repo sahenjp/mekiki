@@ -114,6 +114,7 @@ pub(crate) fn sanitize_release_notes(notes: &mut [ReleaseNote]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::graphql::{ensure_graphql_data, graphql_lookup_details, graphql_search_document};
+    use super::inspect::{MAX_UNEXPECTED_BINARIES, collect_unexpected_binaries};
     use super::rest::{dedupe_language_token, is_confirmed_repo_not_found, npm_install_hooks};
     use super::*;
     use crate::clients::ClientError;
@@ -301,5 +302,89 @@ mod tests {
                 .as_deref(),
             Some("poetry-pkg")
         );
+    }
+
+    #[test]
+    fn collect_unexpected_binaries_filters_sorts_dedupes_and_caps() {
+        let entry = |path: &str, kind: &str| TreeEntry {
+            path: path.to_owned(),
+            kind: kind.to_owned(),
+            ..Default::default()
+        };
+        let tree = vec![
+            entry("a/b/helper.DLL", "blob"),
+            entry("bin/tool.exe", "blob"),
+            entry("bin/tool.exe", "blob"),
+            entry("native/ext.pyd", "blob"),
+            entry("lib/libfoo.so", "blob"),
+            entry("lib/libbar.so.1.2", "blob"),
+            entry("lib/libbaz.dylib", "blob"),
+            entry("dist/setup.msi", "blob"),
+            entry("vendor/agent.jar", "blob"),
+            entry("scripts/drop.scr", "blob"),
+            entry("scripts/run.vbs", "blob"),
+            entry("dir.exe", "tree"),
+            entry("submod.jar", "commit"),
+            entry("src/lib.so.rs", "blob"),
+            entry("src/lib.so.", "blob"),
+            entry("src/lib.so.1a", "blob"),
+            entry("README.md", "blob"),
+            entry("root.exe", "blob"),
+        ];
+        let (found, omitted) = collect_unexpected_binaries(&tree, MAX_UNEXPECTED_BINARIES);
+        assert_eq!(omitted, 0);
+        assert_eq!(
+            found,
+            vec![
+                "root.exe",
+                "bin/tool.exe",
+                "dist/setup.msi",
+                "lib/libbar.so.1.2",
+                "lib/libbaz.dylib",
+                "lib/libfoo.so",
+                "native/ext.pyd",
+                "scripts/drop.scr",
+                "scripts/run.vbs",
+                "vendor/agent.jar",
+                "a/b/helper.DLL",
+            ]
+        );
+
+        let many: Vec<TreeEntry> = (0..53)
+            .map(|i| entry(&format!("pkg/bin_{i:02}.exe"), "blob"))
+            .collect();
+        let (capped, omitted) = collect_unexpected_binaries(&many, MAX_UNEXPECTED_BINARIES);
+        assert_eq!(capped.len(), MAX_UNEXPECTED_BINARIES);
+        assert_eq!(omitted, 3);
+        assert_eq!(capped[0], "pkg/bin_00.exe");
+        assert_eq!(capped[49], "pkg/bin_49.exe");
+    }
+
+    #[test]
+    fn repo_inspect_omits_empty_binary_and_truncation_fields() {
+        let empty = RepoInspect::default();
+        let val = serde_json::to_value(&empty).unwrap();
+        assert!(val.get("tree_truncated").is_none());
+        assert!(val.get("unexpected_binaries").is_none());
+        assert!(val.get("unexpected_binaries_omitted").is_none());
+
+        let populated = RepoInspect {
+            tree_truncated: true,
+            unexpected_binaries: vec!["bin/tool.exe".to_owned()],
+            unexpected_binaries_omitted: 2,
+            ..Default::default()
+        };
+        let val = serde_json::to_value(&populated).unwrap();
+        assert_eq!(val["tree_truncated"], true);
+        assert_eq!(
+            val["unexpected_binaries"],
+            serde_json::json!(["bin/tool.exe"])
+        );
+        assert_eq!(val["unexpected_binaries_omitted"], 2);
+
+        let roundtrip: RepoInspect = serde_json::from_value(val).unwrap();
+        assert!(roundtrip.tree_truncated);
+        assert_eq!(roundtrip.unexpected_binaries, vec!["bin/tool.exe"]);
+        assert_eq!(roundtrip.unexpected_binaries_omitted, 2);
     }
 }
