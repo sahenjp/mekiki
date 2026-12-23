@@ -32,14 +32,15 @@
 
 ## AIエージェントにそのまま導入してもらう
 
-Claude Code / Codex / Cursor に、下のプロンプトを丸ごとコピーして貼り付けるだけで導入完了！
+Claude Code / Codex / Cursor / Gemini CLI のいずれかに、下のプロンプトを丸ごとコピーして貼り付けてください。MCPの登録だけではインストールは自動でブロックされないため、フックもあわせて設定します。
 
 ```text
 mekiki (https://github.com/sahenjp/mekiki) をこの環境に導入してください
 1. インストール: cargo binstall mekiki (Fail時は cargo install mekiki)
 2. mekiki doctor を実行、エラーがあれば報告してください
-3. mekiki setup --client claude-code と mekiki setup --hook の表示内容を設定に反映してください
-4. echo 'npm install lodahs' | mekiki hook が exit code 2 でブロックされることを確認して報告してください
+3. 使用中のクライアントを claude-code / codex / cursor / gemini-cli から1つ選んでください。不明なら先に確認してください
+4. mekiki setup --client <クライアント> (MCP登録) と mekiki setup --client <クライアント> --hook (自動ブロック) の表示内容を、既存の設定を残したまま反映してください
+5. echo 'npm install lodahs' | mekiki hook が exit code 2 でブロックされることを確認して報告してください。これはCLI単体の確認です。実際にパッケージをインストールしないでください
 ```
 
 ## できること
