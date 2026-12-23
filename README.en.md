@@ -31,14 +31,15 @@
 
 ## Install with your AI agent (copy & paste)
 
-Using Claude Code, Codex, or Cursor? Copy the prompt below and paste it straight into your agent. It installs mekiki, verifies it, registers the MCP server, and wires up automatic install blocking.
+Using Claude Code, Codex, Cursor, or Gemini CLI? Copy the prompt below and paste it straight into your agent. Registering the MCP server alone does not block installs automatically, so the prompt also sets up the hook.
 
 ```text
 Install mekiki (https://github.com/sahenjp/mekiki) into this environment.
 1. Install: cargo binstall mekiki (or cargo install mekiki if it fails)
 2. Run mekiki doctor and report any errors it finds
-3. Apply the config printed by mekiki setup --client claude-code and mekiki setup --hook
-4. Confirm echo 'npm install lodahs' | mekiki hook is blocked with exit code 2 and report
+3. Pick the client you are running in: claude-code, codex, cursor, or gemini-cli. If unsure, ask first
+4. Apply the config printed by mekiki setup --client <client> (MCP server) and mekiki setup --client <client> --hook (automatic blocking), keeping existing settings
+5. Confirm echo 'npm install lodahs' | mekiki hook is blocked with exit code 2 and report. This checks the CLI only. Do not actually install the package
 ```
 
 ## What it does
