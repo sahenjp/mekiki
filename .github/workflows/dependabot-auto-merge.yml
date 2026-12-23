@@ -45,8 +45,8 @@ jobs:
             }
 
             function isBreakingBump(title, isCargo) {
-              // Accept optional suffixes such as Docker image variants (1.89-bookworm).
-              const m = title.match(/\bfrom\s+v?(\d+)\.(\d+)(?:\.(\d+))?(?:[-+][^\s]+)?\s+to\s+v?(\d+)\.(\d+)(?:\.(\d+))?(?:[-+][^\s]+)?(?:\s|$)/i);
+              // Minor is optional for major-only action tags (7 to 8); suffixes cover Docker variants (1.89-bookworm).
+              const m = title.match(/\bfrom\s+v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:[-+][^\s]+)?\s+to\s+v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:[-+][^\s]+)?(?:\s|$)/i);
               if (!m) {
                 // Grouped updates are already constrained by dependabot.yml.
                 return !/\bgroup\b/i.test(title);

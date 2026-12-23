@@ -23,8 +23,10 @@ updates:
       - dependency-name: "dtolnay/rust-toolchain"
     groups:
       github-actions:
-        patterns:
-          - "*"
+        # Majors stay out of the group: auto-merge treats grouped PRs as non-breaking.
+        update-types:
+          - "minor"
+          - "patch"
   - package-ecosystem: docker
     directory: /
     schedule:
