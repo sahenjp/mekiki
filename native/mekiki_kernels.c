@@ -151,8 +151,22 @@ static void add_term(compensated_sum *s, double x) {
 }
 
 typedef struct {
-    double scale, mean, residual, variance, min, max;
+    double scale, true_mean, mean, residual, variance, min, max;
 } moments;
+
+/* Scaling every term down would flush small ones to zero when large ones cancel. */
+static double mixed_magnitude_mean(const double *xs, size_t len, compensated_sum small,
+                                   double scale) {
+    double n = (double)len;
+    compensated_sum large = {0.0, 0.0};
+    for (size_t i = 0; i < len; ++i) {
+        if (fabs(xs[i]) > ldexp(1.0, 450)) add_term(&large, xs[i] * scale);
+    }
+    if (large.sum + large.correction == 0.0) return (small.sum + small.correction) / n;
+    add_term(&large, small.sum * scale);
+    add_term(&large, small.correction * scale);
+    return (large.sum + large.correction) / n / scale;
+}
 
 /* Power-of-two scaling keeps squared deviations in range without rounding normals. */
 static int scaled_moments(const double *xs, size_t len, moments *m) {
@@ -170,11 +184,13 @@ static int scaled_moments(const double *xs, size_t len, moments *m) {
     m->scale = 1.0;
     if (magnitude > ldexp(1.0, 450)) m->scale = ldexp(1.0, -600);
     if (magnitude > 0.0 && magnitude < ldexp(1.0, -450)) m->scale = ldexp(1.0, 600);
+    const compensated_sum small = sum;
     if (m->scale != 1.0) {
         sum.sum = sum.correction = 0.0;
         for (size_t i = 0; i < len; ++i) add_term(&sum, xs[i] * m->scale);
     }
     if (m->min == m->max) {
+        m->true_mean = m->min;
         m->mean = m->min * m->scale;
         m->variance = m->residual = 0.0;
         return 0;
@@ -189,6 +205,8 @@ static int scaled_moments(const double *xs, size_t len, moments *m) {
         add_term(&squares, d * d);
     }
     m->variance = (squares.sum + squares.correction) / (double)(len - 1);
+    m->true_mean = m->scale < 1.0 ? mixed_magnitude_mean(xs, len, small, m->scale)
+                                  : m->mean / m->scale;
     return 0;
 }
 
@@ -199,7 +217,7 @@ int mekiki_c_vec_moments(const double *xs, size_t len, double *out_mean,
         return -1;
     double variance = m.variance / m.scale / m.scale;
     if (!isfinite(variance)) return -1;
-    *out_mean = m.mean / m.scale;
+    *out_mean = m.true_mean;
     *out_var_sample = variance;
     *out_min = m.min;
     *out_max = m.max;

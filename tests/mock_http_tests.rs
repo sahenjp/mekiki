@@ -66,7 +66,60 @@ async fn http_error_statuses_are_deterministic() {
             matches!(err, NetError::Request(ref message) if message.contains(&format!("HTTP {status}"))),
             "{path}: {err:?}"
         );
+        assert_eq!(err.http_status(), Some(status), "{path}");
+        assert_eq!(err.is_not_found(), status == 404, "{path}");
     }
+
+    let url = format!("{base}/404");
+    let json = client.get_json::<serde_json::Value>(&url, None).await;
+    assert!(json.unwrap_err().is_not_found());
+    let posted = client
+        .post_json::<serde_json::Value, _>(&url, &serde_json::json!({}), None)
+        .await;
+    assert!(posted.unwrap_err().http_status().is_some());
+    let conditional = client.get_text_with_etag(&url, None, None).await;
+    assert!(conditional.unwrap_err().is_not_found());
+}
+
+#[tokio::test]
+async fn localhost_companion_reaches_an_ipv4_listener() {
+    let base = spawn_mock(Router::new().route("/ok", get(|| async { "ok" }))).await;
+    let base = base.replace("127.0.0.1", "localhost");
+    let client = SafeHttpClient::new(Some(&base)).unwrap();
+    let body = client.get_text(&format!("{base}/ok"), None).await.unwrap();
+    assert_eq!(body, "ok");
+}
+
+// Proxy variables are read at client build time, so a child process sets them.
+#[test]
+fn environment_proxy_never_sees_companion_traffic() {
+    const CHILD: &str = "MEKIKI_TEST_PROXY_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let base = spawn_mock(Router::new().route("/ok", get(|| async { "direct" }))).await;
+            let client = SafeHttpClient::new(Some(&base)).unwrap();
+            let body = client.get_text(&format!("{base}/ok"), None).await;
+            assert_eq!(body.unwrap(), "direct");
+        });
+        return;
+    }
+    // Nothing listens on the discard port, so a proxied request cannot succeed.
+    let proxy = "http://127.0.0.1:9";
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "environment_proxy_never_sees_companion_traffic"])
+        .env(CHILD, "1")
+        .env("http_proxy", proxy)
+        .env("HTTP_PROXY", proxy)
+        .env("ALL_PROXY", proxy)
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .env_remove("REQUEST_METHOD")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{stdout}");
+    assert!(stdout.contains("1 passed"), "{stdout}");
 }
 
 #[tokio::test]

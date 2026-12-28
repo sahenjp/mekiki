@@ -225,7 +225,7 @@ x86_kernels!(
     _mm_cmpgt_epi8
 );
 
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct Sum {
     sum: f64,
     correction: f64,
@@ -249,11 +249,30 @@ impl Sum {
 
 struct ScaledMoments {
     scale: f64,
+    // Reported mean in original units, kept apart from the variance scaling.
+    true_mean: f64,
     mean: f64,
     residual: f64,
     variance: f64,
     min: f64,
     max: f64,
+}
+
+// Scaling every term down would flush small ones to zero when large ones cancel.
+fn mixed_magnitude_mean(xs: &[f64], small: Sum, scale: f64) -> f64 {
+    let n = xs.len() as f64;
+    let mut large = Sum::default();
+    for &x in xs {
+        if x.abs() > 2.0_f64.powi(450) {
+            large.add(x * scale);
+        }
+    }
+    if large.total() == 0.0 {
+        return small.total() / n;
+    }
+    large.add(small.sum * scale);
+    large.add(small.correction * scale);
+    large.total() / n / scale
 }
 
 fn scaled_moments(xs: &[f64]) -> Option<ScaledMoments> {
@@ -284,6 +303,7 @@ fn scaled_moments(xs: &[f64]) -> Option<ScaledMoments> {
     } else {
         1.0
     };
+    let small = sum;
     if scale != 1.0 {
         sum = Sum::default();
         for &x in xs {
@@ -293,6 +313,7 @@ fn scaled_moments(xs: &[f64]) -> Option<ScaledMoments> {
     if min == max {
         return Some(ScaledMoments {
             scale,
+            true_mean: min,
             mean: min * scale,
             residual: 0.0,
             variance: 0.0,
@@ -310,8 +331,14 @@ fn scaled_moments(xs: &[f64]) -> Option<ScaledMoments> {
         squares.add(d * d);
     }
     let variance = squares.total() / (xs.len() - 1) as f64;
+    let true_mean = if scale < 1.0 {
+        mixed_magnitude_mean(xs, small, scale)
+    } else {
+        mean / scale
+    };
     Some(ScaledMoments {
         scale,
+        true_mean,
         mean,
         residual,
         variance,
@@ -326,7 +353,7 @@ pub fn vec_moments(xs: &[f64]) -> Option<VecMoments> {
     let sample_variance = m.variance / m.scale / m.scale;
     sample_variance.is_finite().then(|| VecMoments {
         len: xs.len(),
-        mean: m.mean / m.scale,
+        mean: m.true_mean,
         sample_variance,
         std_dev: m.variance.sqrt() / m.scale,
         min: m.min,
@@ -523,6 +550,28 @@ mod tests {
         assert!(vec_moments(&[-f64::MAX, f64::MAX]).is_none());
     }
 
+    fn cancelling_magnitudes() -> [Vec<f64>; 4] {
+        let p = |e: i32| 2.0_f64.powi(e);
+        [
+            vec![p(500), p(-500), -p(500)],
+            vec![p(-500), p(500), -p(500)],
+            vec![p(500), 3.0, -p(500)],
+            vec![p(500), p(460), -p(500), 1.0],
+        ]
+    }
+
+    #[test]
+    fn small_terms_survive_cancelling_large_ones() {
+        let [a, b, c, d] = cancelling_magnitudes();
+        for xs in [a, b] {
+            let m = vec_moments(&xs).unwrap();
+            assert_eq!(m.mean, 1.0183121211665348e-151);
+            assert_eq!(m.std_dev, 2.0_f64.powi(500));
+        }
+        assert_eq!(vec_moments(&c).unwrap().mean, 1.0);
+        assert_eq!(vec_moments(&d).unwrap().mean, 2.0_f64.powi(458));
+    }
+
     #[test]
     fn invalid_numbers() {
         assert!(vec_moments(&[]).is_none());
@@ -697,6 +746,9 @@ mod tests {
                 &[0.0, 1.01, 2.0, 3.0, 4.0],
             ] {
                 check_numbers(xs);
+            }
+            for xs in cancelling_magnitudes() {
+                check_numbers(&xs);
             }
             let ramp: Vec<_> = (0..129).map(|i| 5.5 - 0.5 * i as f64).collect();
             let mixed: Vec<_> = (0..129).map(|i| weight(i, 13) * 91.7).collect();

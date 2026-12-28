@@ -1,7 +1,7 @@
 use mekiki::{
     cache::Cache,
     clients::clean,
-    config::Policy,
+    config::{Policy, PrivacyProfile},
     security::{dlp::*, net::MAX_CA_BUNDLE_BYTES, net::SafeHttpClient, sanitize::*},
 };
 /// Join two fragments at runtime so no source line contains a contiguous
@@ -48,7 +48,7 @@ fn dlp_queries_and_secrets() {
         synthetic("-----BEGIN RSA ", "PRIVATE KEY-----"),
         synthetic("-----BEGIN OPENSSH ", "PRIVATE KEY-----"),
         "Authorization: Bearer abcdef123456".to_owned(),
-        "/home/alice/.env".to_owned(),
+        ["", "home", "alice", ".env"].join("/"),
         "alice@corp.com".to_owned(),
         "192.168.1.5".to_owned(),
         "a".repeat(250),
@@ -799,4 +799,209 @@ fn prompt_guard_precision_and_recall_regressions() {
         b64_res.iter().any(|f| f.rule_id == "oversized_base64_blob"),
         "{b64_res:?}"
     );
+}
+
+fn run_offline_doctor(privacy: &str) -> std::process::Output {
+    let dir = tempfile::tempdir().unwrap();
+    std::process::Command::new(env!("CARGO_BIN_EXE_mekiki"))
+        .args(["--privacy", "offline", "doctor"])
+        .env("MEKIKI_PRIVACY", privacy)
+        .env("MEKIKI_CACHE", dir.path().join("cache.db"))
+        .env_remove("MEKIKI_POLICY")
+        .env_remove("MEKIKI_SEARCH_URL")
+        .env_remove("RUSTXNG_URL")
+        .env_remove("SEARXNG_URL")
+        .env_remove("MEKIKI_CRAWL_URL")
+        .env_remove("RUSTCRAWL_URL")
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn invalid_privacy_env_fails_closed() {
+    let bad = run_offline_doctor("ofline");
+    assert!(!bad.status.success());
+    let message = format!(
+        "{}{}",
+        String::from_utf8_lossy(&bad.stdout),
+        String::from_utf8_lossy(&bad.stderr)
+    );
+    assert!(message.contains("unknown privacy profile"), "{message}");
+    for ok in ["", "  ", " Self_Hosted ", "strict"] {
+        assert!(run_offline_doctor(ok).status.success(), "{ok:?}");
+    }
+    assert_eq!(
+        PrivacyProfile::parse(" OFFLINE ").unwrap(),
+        PrivacyProfile::Offline
+    );
+}
+
+#[test]
+fn policy_numeric_fields_are_bounded() {
+    for bad in [
+        "max_query_len = 0",
+        "max_query_len = 8193",
+        "high_entropy_threshold = nan",
+        "high_entropy_threshold = inf",
+        "high_entropy_threshold = 0.5",
+        "high_entropy_threshold = 8.5",
+    ] {
+        assert!(
+            Policy::from_toml_str(&format!("[dlp]\n{bad}")).is_err(),
+            "{bad}"
+        );
+    }
+    for ok in [
+        "max_query_len = 1",
+        "max_query_len = 8192",
+        "high_entropy_threshold = 1.0",
+        "high_entropy_threshold = 8.0",
+    ] {
+        assert!(
+            Policy::from_toml_str(&format!("[dlp]\n{ok}")).is_ok(),
+            "{ok}"
+        );
+    }
+}
+
+#[test]
+fn companion_origins_must_be_loopback() {
+    for bad in [
+        "https://search.example.com",
+        "http://search.example.com",
+        "http://10.0.0.5:8080",
+        "http://172.16.0.1",
+        "http://192.168.1.10:8888",
+        "http://169.254.169.254",
+        "http://metadata.google.internal",
+        "http://[::ffff:127.0.0.1]:8080",
+        "http://[::ffff:10.0.0.1]",
+        "http://[64:ff9b::7f00:1]",
+        "http://[fc00::1]",
+        "http://0.0.0.0:8080",
+        "http://localhost.example.com",
+        "http://user@127.0.0.1",
+        "ftp://127.0.0.1",
+    ] {
+        assert!(SafeHttpClient::new(Some(bad)).is_err(), "{bad}");
+    }
+    for ok in [
+        "http://127.0.0.1:29483",
+        "http://127.9.9.9",
+        "https://[::1]:8443",
+        "http://LOCALHOST:8080",
+    ] {
+        let client = SafeHttpClient::new(Some(ok)).unwrap();
+        assert!(client.check(&format!("{ok}/search")).is_ok(), "{ok}");
+        assert!(client.check("http://127.0.0.1:1/other").is_err(), "{ok}");
+    }
+}
+
+#[test]
+fn allowlisted_hosts_require_port_443() {
+    let client = SafeHttpClient::new(None).unwrap();
+    for ok in [
+        "https://api.github.com/repos/a/b",
+        "https://api.github.com:443/repos/a/b",
+    ] {
+        assert!(client.check(ok).is_ok(), "{ok}");
+    }
+    for bad in [
+        "https://api.github.com:8443/repos/a/b",
+        "https://crates.io:80/",
+        "http://api.github.com/repos/a/b",
+        "http://api.github.com:443/repos/a/b",
+    ] {
+        assert!(client.check(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn ca_bundle_must_be_a_regular_file() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(SafeHttpClient::new_with_ca(None, Some(dir.path())).is_err());
+    #[cfg(unix)]
+    {
+        let fifo = dir.path().join("ca.pem");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        // Without the non-blocking open this would hang instead of failing.
+        let err = SafeHttpClient::new_with_ca(None, Some(&fifo))
+            .err()
+            .expect("a FIFO is not a CA bundle");
+        assert!(err.to_string().contains("regular file"), "{err}");
+    }
+}
+
+#[test]
+fn clean_resists_split_markup_and_stays_idempotent() {
+    for input in [
+        "<scr\u{200B}ipt>alert(1)</script>",
+        "<scr\x07ipt>alert(1)</script>",
+        "!\u{200B}[x](https://evil.test/p.png)",
+        "![x\x1b[0m](//evil.test/p.png)",
+        "<scr<scr<scr<scr<scr<scr<scr<scr<scr<script>ipt>ipt>ipt>ipt>ipt>ipt>ipt>ipt>ipt>",
+        "![a [b] c](<https://evil.test/p.png>)",
+    ] {
+        let (once, _) = clean(input, 4096);
+        assert!(!once.to_ascii_lowercase().contains("<script"), "{once}");
+        assert!(!once.contains("evil.test"), "{once}");
+        assert_eq!(clean(&once, 4096).0, once, "{input:?}");
+    }
+}
+
+#[test]
+fn outbound_dlp_and_versions() {
+    let p = Policy::default().unwrap().dlp;
+    assert_eq!(
+        validate_safe_arg("se\u{200B}rde", &p),
+        Err(DlpError::HiddenChars)
+    );
+    assert_eq!(
+        validate_safe_arg("%2Froot%2F.ssh", &p),
+        Err(DlpError::LocalPath)
+    );
+    assert_eq!(
+        validate_safe_arg("10.0.0.1", &p),
+        Err(DlpError::PrivateIp),
+        "a bare argument stays an address"
+    );
+    assert_eq!(validate_version("10.0.0.1"), Ok(()));
+    let dsn = synthetic("postgres://app:hun", "ter2@db.test/x");
+    assert_eq!(validate_safe_arg(&dsn, &p), Err(DlpError::Secret));
+    assert!(!scrub_secrets(&dsn).contains("ter2"));
+}
+
+#[test]
+fn on_disk_cache_is_private_hashed_and_clearable() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("mekiki").join("cache.db");
+    let cache = Cache::open(&path).unwrap();
+    let key = "owner/private-repo/src/lib.rs";
+    cache.put(key, "files", "body", Some("e"), 60).unwrap();
+    assert_eq!(cache.get_fresh(key).unwrap().as_deref(), Some("body"));
+    let stored = std::fs::read(path.with_file_name("cache.db-wal")).unwrap();
+    assert!(
+        !stored
+            .windows(b"private-repo".len())
+            .any(|w| w == b"private-repo")
+    );
+    cache.clear().unwrap();
+    assert_eq!(cache.stats().unwrap().entries, 0);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o7777, 0o600);
+    }
+}
+
+#[test]
+fn moments_keep_small_terms_when_large_ones_cancel() {
+    let p = |e: i32| 2.0_f64.powi(e);
+    let m = mekiki::kernels::vec_moments(&[p(500), p(-500), -p(500)]).unwrap();
+    assert_eq!(m.mean, 1.0183121211665348e-151);
 }
