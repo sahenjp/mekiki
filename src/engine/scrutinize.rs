@@ -985,6 +985,8 @@ pub fn scrutinize_artifact_inline(
         )),
         "xlsx_base64" => forensics::scrutinize_xlsx_bytes(source, &decode_base64(content)?)
             .map_err(EngineError::Invalid),
+        "image_base64" => forensics::scrutinize_image_bytes(source, &decode_base64(content)?)
+            .map_err(EngineError::Invalid),
         "pdf_base64" => forensics::scrutinize_pdf_bytes(source, &decode_base64(content)?)
             .map_err(EngineError::Invalid),
         _ => Err(EngineError::Invalid(

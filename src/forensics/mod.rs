@@ -1,5 +1,7 @@
 mod closure;
 pub mod code_llm;
+pub mod corpus;
+pub mod figures;
 pub mod pdf;
 pub mod spreadsheet;
 pub mod stats;
@@ -319,6 +321,59 @@ pub(crate) fn build_report(
         profile: ScrutinyProfile::General,
         suppressed_findings: BTreeMap::new(),
     }
+}
+
+/// Adds findings to a finished report and recomputes its verdict.
+pub(crate) fn with_findings(
+    report: ArtifactScrutinyReport,
+    extra: Vec<ForensicFinding>,
+) -> ArtifactScrutinyReport {
+    if extra.is_empty() {
+        return report;
+    }
+    let mut findings = report.findings;
+    findings.extend(extra);
+    build_report(
+        &report.source,
+        &report.artifact_kind,
+        report.sha256,
+        report.checks_run,
+        findings,
+        report.extracted_refs,
+        report.stats_checked,
+    )
+}
+
+fn image_report(
+    source: &str,
+    bytes: &[u8],
+    mut findings: Vec<ForensicFinding>,
+    limited: bool,
+) -> ArtifactScrutinyReport {
+    if limited {
+        findings.push(figures::limit_finding());
+    }
+    build_report(
+        source,
+        "image",
+        sha256_hex(bytes),
+        vec!["sha256".to_owned(), "figure_reuse".to_owned()],
+        findings,
+        ExtractedRefs::default(),
+        0,
+    )
+}
+
+/// Looks for regions copied within one raster image.
+pub fn scrutinize_image_bytes(
+    source: &str,
+    bytes: &[u8],
+) -> Result<ArtifactScrutinyReport, String> {
+    let figure = figures::Figure::decode(source, bytes)
+        .ok_or("image is undecodable, too large, or smaller than 48 pixels")?;
+    let comparison = figures::compare(&[figure]);
+    let findings = comparison.findings.into_iter().map(|f| f.2).collect();
+    Ok(image_report(source, bytes, findings, comparison.limited))
 }
 
 /// Audit plain scientific text, markdown, or document prose.

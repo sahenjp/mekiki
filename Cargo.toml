@@ -41,6 +41,7 @@ url = "2"
 dirs = "7"
 tar = { version = "0.4", default-features = false }
 flate2 = "1.1"
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
 zip = { version = "9.9", default-features = false, features = ["deflate"] }
 
 [target.'cfg(unix)'.dependencies]

@@ -1,0 +1,285 @@
+//! Scrutinizes a directory of papers, figures, and data files together.
+
+use crate::forensics::figures::{self, Figure};
+use crate::forensics::{
+    ArtifactScrutinyReport, ExtractedRefs, ForensicFinding, ForensicSeverity, ScrutinyProfile,
+    apply_profile, build_report, sha256_hex,
+};
+use crate::verify::VerifyStatus;
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+
+const MAX_FILES: usize = 2000;
+const MAX_DEPTH: usize = 6;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SkippedFile {
+    pub file: String,
+    pub reason: String,
+}
+
+/// Result of examining every supported file below one directory.
+#[derive(Debug, Clone, Serialize)]
+pub struct CorpusReport {
+    pub directory: String,
+    pub verdict: VerifyStatus,
+    pub recommended_action: String,
+    pub files_examined: usize,
+    pub files_skipped: Vec<SkippedFile>,
+    pub figures_compared: usize,
+    pub files: Vec<ArtifactScrutinyReport>,
+    /// Findings that involve more than one file.
+    pub cross_file: ArtifactScrutinyReport,
+    pub summary: String,
+}
+
+impl CorpusReport {
+    /// Merges all findings into one report for SARIF and exit-code decisions.
+    pub fn merged(&self) -> ArtifactScrutinyReport {
+        let mut findings = self.cross_file.findings.clone();
+        let mut checks = self.cross_file.checks_run.clone();
+        let mut suppressed = self.cross_file.suppressed_findings.clone();
+        for file in &self.files {
+            checks.extend(file.checks_run.iter().cloned());
+            for (rule, count) in &file.suppressed_findings {
+                *suppressed.entry(rule.clone()).or_default() += count;
+            }
+            findings.extend(file.findings.iter().cloned().map(|mut finding| {
+                finding.location = format!("{}: {}", file.source, finding.location);
+                finding
+            }));
+        }
+        let mut merged = build_report(
+            &self.directory,
+            "corpus",
+            self.cross_file.sha256.clone(),
+            checks,
+            findings,
+            ExtractedRefs::default(),
+            self.files.iter().map(|f| f.stats_checked).sum(),
+        );
+        merged.verdict = self.verdict;
+        merged.recommended_action = self.recommended_action.clone();
+        merged.profile = self.cross_file.profile;
+        merged.suppressed_findings = suppressed;
+        merged
+    }
+}
+
+fn kind_of(name: &str) -> Option<&'static str> {
+    let name = name.to_ascii_lowercase();
+    Some(match name.rsplit('.').next()? {
+        "pdf" => "pdf",
+        "xlsx" => "xlsx",
+        "csv" | "tsv" => "csv",
+        "png" | "jpg" | "jpeg" | "tif" | "tiff" | "gif" | "bmp" | "webp" => "image",
+        "py" | "r" | "jl" => "code",
+        "txt" | "md" => "text",
+        _ => return None,
+    })
+}
+
+fn collect(dir: &Path, depth: usize, files: &mut Vec<PathBuf>, skipped: &mut Vec<SkippedFile>) {
+    let label = |path: &Path| path.display().to_string();
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            skipped.push(SkippedFile {
+                file: label(dir),
+                reason: format!("unreadable directory: {e}"),
+            });
+            return;
+        }
+    };
+    let mut entries: Vec<_> = entries.flatten().collect();
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+    for entry in entries {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        let reason = if kind.is_symlink() {
+            "symlink"
+        } else if kind.is_dir() {
+            if depth < MAX_DEPTH {
+                collect(&path, depth + 1, files, skipped);
+                continue;
+            }
+            "directory nesting limit"
+        } else if kind_of(&name).is_none() {
+            "unsupported file type"
+        } else if files.len() >= MAX_FILES {
+            "file count limit"
+        } else {
+            files.push(path);
+            continue;
+        };
+        skipped.push(SkippedFile {
+            file: label(&path),
+            reason: reason.to_owned(),
+        });
+    }
+}
+
+struct Examined {
+    report: ArtifactScrutinyReport,
+    figures: Vec<Figure>,
+}
+
+fn examine(label: &str, bytes: &[u8]) -> Result<Examined, String> {
+    let kind = kind_of(label).unwrap_or("text");
+    let text = || std::str::from_utf8(bytes).map_err(|_| "expected UTF-8 text".to_owned());
+    let mut figures = Vec::new();
+    let report = match kind {
+        "pdf" => {
+            let (report, found) = super::pdf::examine_pdf(label, bytes)?;
+            figures = found;
+            report
+        }
+        "image" => {
+            figures.push(Figure::decode(label, bytes).ok_or("undecodable or tiny image")?);
+            super::image_report(label, bytes, Vec::new(), false)
+        }
+        "xlsx" => super::scrutinize_xlsx_bytes(label, bytes)?,
+        "csv" => super::scrutinize_csv(label, text()?),
+        "code" => super::scrutinize_code(label, label, text()?),
+        _ => super::scrutinize_text(label, text()?),
+    };
+    Ok(Examined { report, figures })
+}
+
+/// Examines every supported file and compares figures across all of them.
+pub fn scrutinize_corpus(
+    dir: &Path,
+    profile: ScrutinyProfile,
+    read: impl Fn(&Path) -> Result<Vec<u8>, String> + Sync,
+) -> Result<CorpusReport, String> {
+    let mut paths = Vec::new();
+    let mut skipped = Vec::new();
+    collect(dir, 0, &mut paths, &mut skipped);
+    let relative = |path: &Path| {
+        let path = path.strip_prefix(dir).unwrap_or(path);
+        let name = path.to_string_lossy().replace('\\', "/");
+        crate::clients::clean(&name, 255).0
+    };
+    for file in &mut skipped {
+        file.file = relative(Path::new(&file.file));
+    }
+    let results = figures::parallel(paths.len(), |i| {
+        let label = relative(&paths[i]);
+        let examined = read(&paths[i]).and_then(|bytes| examine(&label, &bytes));
+        (label, examined)
+    });
+    let mut reports = Vec::new();
+    let mut all_figures = Vec::new();
+    let mut owners = Vec::new();
+    for (label, result) in results {
+        match result {
+            Ok(examined) => {
+                owners.extend(std::iter::repeat_n(reports.len(), examined.figures.len()));
+                all_figures.extend(examined.figures);
+                reports.push(examined.report);
+            }
+            Err(reason) => skipped.push(SkippedFile {
+                file: label,
+                reason,
+            }),
+        }
+    }
+    if reports.is_empty() {
+        return Err("No supported files could be examined in this directory".to_owned());
+    }
+    let comparison = figures::compare(&all_figures);
+    let mut cross = Vec::new();
+    let mut within: Vec<Vec<ForensicFinding>> = vec![Vec::new(); reports.len()];
+    for (i, j, finding) in comparison.findings {
+        if owners[i] == owners[j] {
+            within[owners[i]].push(finding);
+        } else {
+            cross.push(finding);
+        }
+    }
+    if comparison.limited {
+        cross.push(figures::limit_finding());
+    }
+    let files: Vec<ArtifactScrutinyReport> = reports
+        .into_iter()
+        .zip(within)
+        .map(|(report, extra)| apply_profile(super::with_findings(report, extra), profile))
+        .collect();
+    let directory = dir.file_name().map_or_else(
+        || ".".to_owned(),
+        |n| crate::clients::clean(&n.to_string_lossy(), 255).0,
+    );
+    let digests: String = files
+        .iter()
+        .map(|f| format!("{}  {}\n", f.sha256, f.source))
+        .collect();
+    let cross_file = apply_profile(
+        build_report(
+            &directory,
+            "corpus",
+            sha256_hex(digests.as_bytes()),
+            vec!["figure_reuse".to_owned()],
+            cross,
+            ExtractedRefs::default(),
+            0,
+        ),
+        profile,
+    );
+    let mut verdict = files.iter().chain([&cross_file]).map(|r| r.verdict).fold(
+        VerifyStatus::Pass,
+        |a, b| match (a, b) {
+            (VerifyStatus::Fail, _) | (_, VerifyStatus::Fail) => VerifyStatus::Fail,
+            (VerifyStatus::Warn, _) | (_, VerifyStatus::Warn) => VerifyStatus::Warn,
+            _ => VerifyStatus::Pass,
+        },
+    );
+    // An unreadable supported file means the directory was not fully examined.
+    if verdict == VerifyStatus::Pass
+        && skipped
+            .iter()
+            .any(|s| kind_of(&s.file).is_some() && s.reason != "undecodable or tiny image")
+    {
+        verdict = VerifyStatus::Warn;
+    }
+    let recommended_action = match verdict {
+        VerifyStatus::Pass => "accept",
+        VerifyStatus::Warn => "review_findings",
+        VerifyStatus::Fail => "reject",
+    };
+    let count = |s: ForensicSeverity| {
+        files
+            .iter()
+            .chain([&cross_file])
+            .flat_map(|r| &r.findings)
+            .filter(|f| f.severity == s)
+            .count()
+    };
+    let summary = format!(
+        "Examined {} file(s) and compared {} figure(s) in `{directory}`: {} critical, {} high, {} medium, {} low; {} cross-file finding(s); {} file(s) skipped; verdict={verdict:?}.",
+        files.len(),
+        comparison.compared,
+        count(ForensicSeverity::Critical),
+        count(ForensicSeverity::High),
+        count(ForensicSeverity::Medium),
+        count(ForensicSeverity::Low),
+        cross_file.findings.len(),
+        skipped.len(),
+    );
+    Ok(CorpusReport {
+        directory,
+        verdict,
+        recommended_action: recommended_action.to_owned(),
+        files_examined: files.len(),
+        files_skipped: skipped,
+        figures_compared: comparison.compared,
+        files,
+        cross_file,
+        summary,
+    })
+}

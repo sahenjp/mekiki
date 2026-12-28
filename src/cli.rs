@@ -171,7 +171,7 @@ pub enum Command {
     /// Checks a local artifact offline or extracts a public page via RustCrawl.
     Scrutinize {
         target: String,
-        #[arg(long,default_value="auto",value_parser=["auto","text","csv","xlsx","pdf","code","url"])]
+        #[arg(long,default_value="auto",value_parser=["auto","text","csv","xlsx","pdf","code","image","url"])]
         kind: String,
         #[arg(long,default_value="general",value_parser=["general","paper","supply-chain"])]
         profile: String,
@@ -2005,6 +2005,7 @@ fn local_artifact(path: &std::path::Path, kind: &str) -> Result<ArtifactScrutiny
         {
             "xlsx" => "xlsx",
             "pdf" => "pdf",
+            "png" | "jpg" | "jpeg" | "tif" | "tiff" | "gif" | "bmp" | "webp" => "image",
             "csv" | "tsv" => "csv",
             "py" | "r" | "jl" => "code",
             _ => "text",
@@ -2014,6 +2015,7 @@ fn local_artifact(path: &std::path::Path, kind: &str) -> Result<ArtifactScrutiny
     };
     match kind {
         "pdf" => forensics::scrutinize_pdf_bytes(&source, &bytes),
+        "image" => forensics::scrutinize_image_bytes(&source, &bytes),
         "xlsx" => forensics::scrutinize_xlsx_bytes(&source, &bytes),
         _ => {
             let text = std::str::from_utf8(&bytes).map_err(|_| "Expected UTF-8 text")?;
@@ -2054,6 +2056,9 @@ async fn scrutinize(
         let path = std::path::Path::new(&target);
         if crate::imozuru::is_imozuru_topic_dir(path) {
             return scrutinize_imozuru(engine, path, profile, sarif, fail_on, json).await;
+        }
+        if path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            return scrutinize_corpus(path, profile, sarif, fail_on, json);
         }
     }
     let url_report;
@@ -2110,6 +2115,42 @@ async fn scrutinize(
         }
         &local_report
     };
+    conclude(report, sarif, fail_on)
+}
+
+fn scrutinize_corpus(
+    dir: &std::path::Path,
+    profile: forensics::ScrutinyProfile,
+    sarif: Option<&std::path::Path>,
+    fail_on: &str,
+    json: bool,
+) -> ExitCode {
+    let report = match forensics::corpus::scrutinize_corpus(dir, profile, read_artifact) {
+        Ok(report) => report,
+        Err(e) => return fail(&e),
+    };
+    let code = finish(Ok(&report), json, |r| {
+        let mut out = format!("{}\n{}", r.summary, render_findings(&r.cross_file));
+        for file in r.files.iter().filter(|f| !f.findings.is_empty()) {
+            out.push_str(&format!("{}\n{}", file.source, render_findings(file)));
+        }
+        for skipped in &r.files_skipped {
+            out.push_str(&format!("skipped: {} ({})\n", skipped.file, skipped.reason));
+        }
+        out
+    });
+    if code != ExitCode::SUCCESS {
+        return code;
+    }
+    conclude(&report.merged(), sarif, fail_on)
+}
+
+/// Writes SARIF when requested and maps findings to the exit code.
+fn conclude(
+    report: &ArtifactScrutinyReport,
+    sarif: Option<&std::path::Path>,
+    fail_on: &str,
+) -> ExitCode {
     if let Some(path) = sarif
         && let Err(e) = std::fs::write(path, forensics::render_forensic_sarif(report).to_string())
     {

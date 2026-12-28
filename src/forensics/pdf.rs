@@ -1,4 +1,5 @@
 use crate::forensics::code_llm::extract_verifiable_refs;
+use crate::forensics::figures::{self, Figure};
 use crate::forensics::{
     ArtifactScrutinyReport, ForensicFinding, ForensicSeverity, build_report, common_text_findings,
     sha256_hex,
@@ -704,6 +705,8 @@ struct VectorTraceRecord {
 }
 
 const MIN_EVIDENCE_IMAGE_BYTES: usize = 4096;
+const MAX_PDF_IMAGES: usize = 200;
+const MAX_PDF_IMAGE_BYTES: usize = 1024 * 1024 * 1024;
 const MAX_TRACE_VERTICES: usize = 4096;
 const MAX_VECTOR_TRACES: usize = 20_000;
 const MAX_SHOWN_TEXT: usize = 5_000;
@@ -1231,23 +1234,23 @@ fn looks_like_content_stream(content: &[u8]) -> bool {
         || (find_subslice(content, b" l\n").is_some() && content.is_ascii())
 }
 
+/// Inflates a stream, keeping the readable prefix when it is damaged.
+fn inflate(stream: &[u8], limit: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let result = flate2::read::ZlibDecoder::new(stream)
+        .take(limit as u64)
+        .read_to_end(&mut out);
+    // Viewers render the readable prefix of a damaged stream, so keep it.
+    (result.is_ok() || !out.is_empty()).then_some(out)
+}
+
 fn decode_content_stream(dict: &[u8], stream: &[u8], budget: &mut usize) -> Option<Vec<u8>> {
     if *budget == 0 {
         return None;
     }
     let flate = dict_has_token(dict, b"/FlateDecode");
     if flate {
-        let mut decoder = flate2::read::ZlibDecoder::new(stream);
-        let mut out = Vec::new();
-        let limit = *budget;
-        let mut limited = (&mut decoder).take(limit as u64 + 1);
-        // Viewers render the readable prefix of a damaged stream, so keep it.
-        if limited.read_to_end(&mut out).is_err() && out.is_empty() {
-            return None;
-        }
-        if out.len() > limit {
-            out.truncate(limit);
-        }
+        let out = inflate(stream, *budget)?;
         *budget = budget.saturating_sub(out.len());
         Some(out)
     } else if dict_has_token(dict, b"/Filter") {
@@ -1257,6 +1260,162 @@ fn decode_content_stream(dict: &[u8], stream: &[u8], budget: &mut usize) -> Opti
         *budget -= take;
         Some(stream[..take].to_vec())
     }
+}
+
+/// Decodes embedded raster images once per distinct payload.
+fn extract_images(
+    source: &str,
+    objects: &[PdfObject],
+    latest: &BTreeMap<u64, usize>,
+    masks: &std::collections::BTreeSet<u64>,
+) -> Vec<Figure> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut work: Vec<&PdfObject> = Vec::new();
+    let mut raw_bytes = 0usize;
+    for object in objects {
+        let Some(stream) = &object.stream else {
+            continue;
+        };
+        if !dict_is_image(&object.dict)
+            || masks.contains(&object.number)
+            || stream.len() < MIN_EVIDENCE_IMAGE_BYTES
+            || !seen.insert(sha256_hex(stream))
+        {
+            continue;
+        }
+        let area = dict_image_dim(&object.dict, b"/Width").unwrap_or(0) as usize
+            * dict_image_dim(&object.dict, b"/Height").unwrap_or(0) as usize;
+        raw_bytes = raw_bytes.saturating_add(area.saturating_mul(3));
+        if work.len() >= MAX_PDF_IMAGES || raw_bytes > MAX_PDF_IMAGE_BYTES {
+            break;
+        }
+        work.push(object);
+    }
+    figures::parallel(work.len(), |i| {
+        decode_image(source, work[i], objects, latest)
+    })
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+fn decode_image(
+    source: &str,
+    object: &PdfObject,
+    objects: &[PdfObject],
+    latest: &BTreeMap<u64, usize>,
+) -> Option<Figure> {
+    let dict = &object.dict;
+    let stream = object.stream.as_deref()?;
+    let label = format!("{source} obj {}", object.number);
+    let width = dict_image_dim(dict, b"/Width")?;
+    let height = dict_image_dim(dict, b"/Height")?;
+    let mut budget = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?
+        .checked_add(height as usize + 1024)?;
+    if budget > MAX_PDF_IMAGE_BYTES {
+        return None;
+    }
+    let flate = dict_has_token(dict, b"/FlateDecode");
+    if dict_has_token(dict, b"/DCTDecode") {
+        let inflated = if flate {
+            Some(inflate(stream, budget)?)
+        } else {
+            None
+        };
+        return Figure::decode(&label, inflated.as_deref().unwrap_or(stream));
+    }
+    if dict_image_dim(dict, b"/BitsPerComponent")? != 8 || dict_has_token(dict, b"/Indexed") {
+        return None;
+    }
+    // An indirect color space may still be a palette, whose indices are not pixels.
+    if let Some(pos) = find_token_pos(dict, b"/ColorSpace")
+        && let Some(number) = leading_reference(&dict[pos + b"/ColorSpace".len()..])
+        && latest
+            .get(&number)
+            .is_none_or(|&i| dict_has_token(&objects[i].dict, b"/Indexed"))
+    {
+        return None;
+    }
+    let data = decode_content_stream(dict, stream, &mut budget)?;
+    let (w, h) = (width as usize, height as usize);
+    let predictor = dict_image_dim(dict, b"/Predictor").unwrap_or(1);
+    let row = data.len() / h.max(1);
+    let (channels, data) = if predictor >= 10 {
+        let channels = row.checked_sub(1)? / w.max(1);
+        (
+            channels,
+            undo_png_prediction(&data, channels, w * channels)?,
+        )
+    } else if predictor == 1 {
+        (row / w.max(1), data)
+    } else {
+        return None;
+    };
+    let image = match channels {
+        1 => image::GrayImage::from_raw(width, height, data)?.into(),
+        3 => image::RgbImage::from_raw(width, height, data)?.into(),
+        4 => {
+            let rgb = data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|&[c, m, y, k]| {
+                    [c, m, y].map(|v| (u16::from(255 - v) * u16::from(255 - k) / 255) as u8)
+                })
+                .collect();
+            image::RgbImage::from_raw(width, height, rgb)?.into()
+        }
+        _ => return None,
+    };
+    Figure::from_image(&label, image)
+}
+
+fn undo_png_prediction(data: &[u8], channels: usize, stride: usize) -> Option<Vec<u8>> {
+    if channels == 0 {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(data.len());
+    let mut previous = vec![0u8; stride];
+    for row in data.chunks_exact(stride + 1) {
+        let mut current = row[1..].to_vec();
+        for i in 0..stride {
+            let left = if i >= channels {
+                current[i - channels]
+            } else {
+                0
+            };
+            let up = previous[i];
+            let corner = if i >= channels {
+                previous[i - channels]
+            } else {
+                0
+            };
+            let guess = match row[0] {
+                0 => 0,
+                1 => left,
+                2 => up,
+                3 => ((u16::from(left) + u16::from(up)) / 2) as u8,
+                4 => {
+                    let estimate = i16::from(left) + i16::from(up) - i16::from(corner);
+                    let distance = |v: u8| (estimate - i16::from(v)).abs();
+                    if distance(left) <= distance(up) && distance(left) <= distance(corner) {
+                        left
+                    } else if distance(up) <= distance(corner) {
+                        up
+                    } else {
+                        corner
+                    }
+                }
+                _ => return None,
+            };
+            current[i] = current[i].wrapping_add(guess);
+        }
+        out.extend_from_slice(&current);
+        previous = current;
+    }
+    Some(out)
 }
 
 fn extract_metadata_string(dict: &[u8], key: &[u8]) -> Option<String> {
@@ -1279,6 +1438,20 @@ fn extract_metadata_string(dict: &[u8], key: &[u8]) -> Option<String> {
 
 /// Audit PDF bytes for duplicate images, white-rectangle occlusion, and threats.
 pub fn scrutinize_pdf_bytes(source: &str, bytes: &[u8]) -> Result<ArtifactScrutinyReport, String> {
+    let (report, images) = examine_pdf(source, bytes)?;
+    let comparison = figures::compare(&images);
+    let mut findings: Vec<_> = comparison.findings.into_iter().map(|f| f.2).collect();
+    if comparison.limited {
+        findings.push(figures::limit_finding());
+    }
+    Ok(super::with_findings(report, findings))
+}
+
+/// Runs every single-file check and returns the figures left to compare.
+pub(crate) fn examine_pdf(
+    source: &str,
+    bytes: &[u8],
+) -> Result<(ArtifactScrutinyReport, Vec<Figure>), String> {
     if bytes.is_empty() {
         return Err("pdf input is empty".to_owned());
     }
@@ -1548,6 +1721,8 @@ pub fn scrutinize_pdf_bytes(source: &str, bytes: &[u8]) -> Result<ArtifactScruti
         });
     }
 
+    let images = extract_images(source, &objects, &latest, &mask_objects);
+
     let eof_offsets: Vec<usize> = {
         let mut offsets = Vec::new();
         let mut start = 0usize;
@@ -1606,6 +1781,7 @@ pub fn scrutinize_pdf_bytes(source: &str, bytes: &[u8]) -> Result<ArtifactScruti
         "pdf_text_extraction".to_owned(),
         "pdf_hidden_text".to_owned(),
         "pdf_vector_traces".to_owned(),
+        "figure_reuse".to_owned(),
         "statcheck".to_owned(),
         "grim".to_owned(),
         "grimmer".to_owned(),
@@ -1616,7 +1792,7 @@ pub fn scrutinize_pdf_bytes(source: &str, bytes: &[u8]) -> Result<ArtifactScruti
         "secret_scrub".to_owned(),
         "reference_extraction".to_owned(),
     ];
-    Ok(build_report(
+    let report = build_report(
         source,
         "pdf",
         sha256_hex(bytes),
@@ -1624,7 +1800,8 @@ pub fn scrutinize_pdf_bytes(source: &str, bytes: &[u8]) -> Result<ArtifactScruti
         findings,
         refs,
         stats_checked,
-    ))
+    );
+    Ok((report, images))
 }
 
 #[cfg(test)]
