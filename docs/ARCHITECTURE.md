@@ -186,8 +186,9 @@ Deterministic, offline analysis. No family makes a network call, and none of the
 | Module | Family | What it does |
 | --- | --- | --- |
 | `stats.rs` | `statistics` | Recomputes reported descriptive statistics from the reported ingredients and compares against the printed values: granularity-based integer consistency (GRIM), its dispersion-aware variant (GRIMMER), and recomputed test statistics (statcheck-style). A mismatch indicates the numbers as printed cannot all be true |
+| `closure.rs` | `statistics` | Checks reported ratios, AUCs, I2, and F1 against the intervals or components printed next to them, treating each value as the range its rounding allows |
 | `spreadsheet.rs` | `spreadsheet` | Parses XLSX workbooks, enumerates sheets and cell ranges, recomputes declared aggregates, and flags hidden sheets, formula and cached-value disagreements, and embedded external references |
-| `pdf.rs` | `pdf` | Structural inspection of PDF bytes: object and stream inventory, page count, incremental-update detection, embedded-file and launch-action detection, and extraction caps that bound decompression so a crafted document cannot exhaust memory |
+| `pdf.rs` | `pdf` | Structural inspection of PDF bytes: object streams, incremental updates, embedded files, and actions, plus a content scan that tracks graphics state to find hidden text, covered text, and reused plot lines and feeds the extracted text to the statistics checks, and extraction caps that bound decompression so a crafted document cannot exhaust memory |
 | `code_llm.rs` | `code`, `llm` | Recovers verifiable identifiers from code and generated text, and applies the prompt guard to LLM output so injected directives are reported as findings rather than followed |
 
 Every family shares `ForensicFinding` and `ForensicSeverity` (`info`, `low`, `medium`, `high`, `critical`) from `src/forensics/mod.rs`, which keeps SARIF rendering and severity-to-verdict mapping in one place.

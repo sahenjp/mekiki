@@ -84,6 +84,7 @@ $ mekiki paper 10.1038/s41586-020-2649-2 --cites
 ```console
 $ mekiki scrutinize ./table1.xlsx
 $ mekiki scrutinize ./results.pdf --sarif scrutiny.sarif
+$ mekiki scrutinize ./paper.pdf --profile paper
 $ mekiki scrutinize https://arxiv.org/abs/1706.03762
 $ mekiki scrutinize ./analysis.py --kind code
 ```
@@ -92,9 +93,12 @@ $ mekiki scrutinize ./analysis.py --kind code
 
 - 報告された平均・標準偏差・検定統計量を、報告された材料から計算し直し、印刷された値と突き合わせる (GRIM / GRIMMER / statcheck 相当)
 - XLSX の非表示シート、数式とキャッシュ値の不一致、外部参照
-- PDF のオブジェクト構成、増分更新、埋め込みファイル、起動アクション
+- OR / HR / RR / AUC と信頼区間・p値、I2 と Q、F1 と適合率・再現率の整合
+- PDF のオブジェクト構成、増分更新、埋め込みファイル、起動アクション、隠しテキスト、覆われた文字、グラフの線の使い回し
 - コードと生成文から回収できる識別子 (DOI、arXiv ID、NCT ID、CVE、GHSA、`owner/repo`)
 - LLM 出力に混ざった指示文 (プロンプトインジェクション) を、従う対象ではなく所見として報告
+
+`--profile paper` は認証情報の所見を除き、`--profile supply-chain` は指示文の混入・秘密情報・実行される内容・隠しテキストの所見だけを残します。除いた所見は必ず件数を報告します。既定の `general` は全て報告します。
 
 所見は `rule_id`、`category`、`severity` (`info` / `low` / `medium` / `high` / `critical`)、`location`、`evidence`、`remediation` を持ちます。`--sarif` を付けると SARIF 2.1.0 としても出力され、`partialFingerprints.artifact` に成果物の SHA-256 が入るため、指摘は検査したバイト列に固定されます。
 

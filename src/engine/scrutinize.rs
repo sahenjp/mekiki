@@ -143,6 +143,8 @@ pub struct UrlScrutinyParams {
     pub url: String,
     #[serde(default)]
     pub max_bytes: Option<usize>,
+    #[serde(default)]
+    pub profile: forensics::ScrutinyProfile,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -167,6 +169,8 @@ pub struct InlineArtifactParams {
     pub source: Option<String>,
     #[serde(default)]
     pub filename: Option<String>,
+    #[serde(default)]
+    pub profile: forensics::ScrutinyProfile,
 }
 
 fn worst(a: VerifyStatus, b: VerifyStatus) -> VerifyStatus {
@@ -845,7 +849,8 @@ impl Engine {
         };
         let forensics = document
             .as_ref()
-            .map(|d| forensics::scrutinize_text(&url, &d.content));
+            .map(|d| forensics::scrutinize_text(&url, &d.content))
+            .map(|r| forensics::apply_profile(r, params.profile));
         let mut verified_papers = Vec::new();
         let mut verified_advisories = Vec::new();
         let mut verified_trials = Vec::new();

@@ -62,6 +62,7 @@ Configuration and verification steps are in [docs/RUSTXNG_RUSTCRAWL.md](docs/RUS
 - A URL is admitted only if it already passes the outbound allowlist and the active privacy profile. The extractor cannot widen either.
 - Decompression is bounded. PDF stream expansion, archive members, and worksheet expansion all carry size and count caps, so a crafted document cannot be used to exhaust memory or CPU. When a cap applies the report records it rather than silently truncating.
 - Every artifact is digested with SHA-256 over the exact bytes examined, and that digest is the SARIF `partialFingerprints.artifact` value, so a finding stays pinned to the bytes that produced it.
+- A scrutiny profile may narrow the findings but never hides that it did: suppressed rules are counted in the report, and a suppressed high-severity finding cannot produce `Pass`.
 - No forensic family makes a network call, consumes wall-clock time, or depends on hash iteration order, so the same bytes always produce the same report.
 - Extracted instructions inside LLM output are reported as findings. They are never followed.
 

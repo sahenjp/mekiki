@@ -173,6 +173,8 @@ pub enum Command {
         target: String,
         #[arg(long,default_value="auto",value_parser=["auto","text","csv","xlsx","pdf","code","url"])]
         kind: String,
+        #[arg(long,default_value="general",value_parser=["general","paper","supply-chain"])]
+        profile: String,
         #[arg(long)]
         sarif: Option<PathBuf>,
         #[arg(long,default_value="high",value_parser=["low","medium","high","critical"])]
@@ -657,9 +659,21 @@ pub async fn run() -> ExitCode {
         Command::Scrutinize {
             target,
             kind,
+            profile,
             sarif,
             fail_on,
-        } => scrutinize(&engine, target, &kind, sarif.as_deref(), &fail_on, json).await,
+        } => {
+            scrutinize(
+                &engine,
+                target,
+                &kind,
+                &profile,
+                sarif.as_deref(),
+                &fail_on,
+                json,
+            )
+            .await
+        }
         Command::Hook {
             command,
             strict,
@@ -2030,14 +2044,16 @@ async fn scrutinize(
     engine: &Engine,
     target: String,
     kind: &str,
+    profile: &str,
     sarif: Option<&std::path::Path>,
     fail_on: &str,
     json: bool,
 ) -> ExitCode {
+    let profile = forensics::ScrutinyProfile::parse(profile).unwrap_or_default();
     {
         let path = std::path::Path::new(&target);
         if crate::imozuru::is_imozuru_topic_dir(path) {
-            return scrutinize_imozuru(engine, path, sarif, fail_on, json).await;
+            return scrutinize_imozuru(engine, path, profile, sarif, fail_on, json).await;
         }
     }
     let url_report;
@@ -2048,6 +2064,7 @@ async fn scrutinize(
             .scrutinize_url(UrlScrutinyParams {
                 url: target,
                 max_bytes: None,
+                profile,
             })
             .await
         {
@@ -2082,7 +2099,7 @@ async fn scrutinize(
         report
     } else {
         local_report = match local_artifact(std::path::Path::new(&target), kind) {
-            Ok(r) => r,
+            Ok(r) => forensics::apply_profile(r, profile),
             Err(e) => return fail(&e),
         };
         let code = finish(Ok(&local_report), json, |r| {
@@ -2114,6 +2131,7 @@ async fn scrutinize(
 async fn scrutinize_imozuru(
     engine: &Engine,
     dir: &std::path::Path,
+    profile: forensics::ScrutinyProfile,
     sarif: Option<&std::path::Path>,
     fail_on: &str,
     json: bool,
@@ -2122,6 +2140,10 @@ async fn scrutinize_imozuru(
         Ok(report) => report,
         Err(e) => return fail(&e),
     };
+    report.source_reports = std::mem::take(&mut report.source_reports)
+        .into_iter()
+        .map(|r| forensics::apply_profile(r, profile))
+        .collect();
     if engine.cfg.privacy != PrivacyProfile::Offline {
         cross_verify_imozuru(engine, &mut report).await;
     }

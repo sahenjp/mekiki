@@ -175,6 +175,7 @@ fn tools_list() -> Value {
                 "inputSchema":input_schema(json!({
                     "kind":{"type":"string","enum":["text","csv","xlsx_base64","pdf_base64","code"]},
                     "content":{"type":"string","maxLength":MAX_INLINE},
+                    "profile":{"type":"string","enum":["general","paper","supply-chain"]},
                     "source":{"type":"string"}, "filename":{"type":"string"}, "privacy":privacy
                 }), &["kind","content"])
             },
@@ -442,7 +443,9 @@ async fn run_scrutiny(engine: &Engine, name: &str, args: Value) -> Result<Value,
         }
         ("oss_verify_model", None | Some("verify")) => (&["id", "kind"], false),
         ("oss_verify_advisory", None) => (&["id"], false),
-        ("oss_scrutinize_artifact", None) => (&["source", "kind", "content", "filename"], false),
+        ("oss_scrutinize_artifact", None) => {
+            (&["source", "kind", "content", "filename", "profile"], false)
+        }
         _ => return Err("invalid tool mode".into()),
     };
     if obj
@@ -471,12 +474,14 @@ async fn run_scrutiny(engine: &Engine, name: &str, args: Value) -> Result<Value,
         "oss_verify_advisory" => report_json(engine.verify_advisory(parse_args(args)?).await),
         "oss_scrutinize_artifact" => {
             let p: InlineArtifactParams = parse_args(args)?;
-            report_json(scrutinize_artifact_inline(
+            let report = scrutinize_artifact_inline(
                 p.source.as_deref().unwrap_or("inline"),
                 &p.kind,
                 &p.content,
                 p.filename.as_deref(),
-            ))
+            )
+            .map(|r| crate::forensics::apply_profile(r, p.profile));
+            report_json(report)
         }
         _ => Err("unknown tool".into()),
     }

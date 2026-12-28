@@ -1,8 +1,8 @@
-# JSON output contract (v1.4.0)
+# JSON output contract (v1.5.0)
 
 This document is the stability contract for machine-readable output produced by `mekiki`: CLI `--json` output and the JSON returned by the MCP tools `oss_discover`, `oss_compare`, `oss_inspect`, `oss_verify`, `oss_alternatives`, `oss_audit`, `oss_scan_skill`, `oss_verify_paper`, `oss_scrutinize_artifact`, `oss_verify_model`, and `oss_verify_advisory`. Consumers should be able to build against this document without reading the source.
 
-The contract has its own version, independent of the crate version. Current contract version: **1.4.0** (additive, non-breaking over 1.3.0). Version 1.4.0 adds four tool documents (`paper` / `oss_verify_paper`, `scrutinize` / `oss_scrutinize_artifact`, `model` / `oss_verify_model`, `advisory` / `oss_verify_advisory`), three additive `DoctorReport` fields, and the widened ecosystem and manifest coverage described below. The compatibility policy is defined in [Compatibility policy](#compatibility-policy).
+The contract has its own version, independent of the crate version. Current contract version: **1.5.0** (additive, non-breaking over 1.4.0). Version 1.5.0 adds the `profile` input and the `profile` and `suppressed_findings` fields of `ArtifactScrutinyReport`. Version 1.4.0 added four tool documents (`paper` / `oss_verify_paper`, `scrutinize` / `oss_scrutinize_artifact`, `model` / `oss_verify_model`, `advisory` / `oss_verify_advisory`), three additive `DoctorReport` fields, and the widened ecosystem and manifest coverage described below. The compatibility policy is defined in [Compatibility policy](#compatibility-policy).
 
 The `mekiki` release itself is versioned with CalVer (`YYYY.M.PATCH`, for example `2026.12.4`). That is independent of this contract version: the contract keeps its own SemVer and continues to follow the additive, non-breaking discipline defined in [Compatibility policy](#compatibility-policy).
 
@@ -516,6 +516,7 @@ Over MCP, `oss_scrutinize_artifact` never reads filesystem paths and sets `openW
 | `content` | string | Inline text/CSV/code or base64-encoded XLSX/PDF bytes |
 | `source` | string, optional | Label used in the report's `source` field |
 | `filename` | string, optional | File name hint used for format detection |
+| `profile` | string, optional | `general` (default), `paper`, or `supply-chain`; any other value is an error |
 
 `UrlScrutinyParams`:
 
@@ -523,6 +524,9 @@ Over MCP, `oss_scrutinize_artifact` never reads filesystem paths and sets `openW
 |---|---|---|
 | `url` | string | A public URL that must pass the allowlist and privacy policy |
 | `max_bytes` | number, optional | Upper bound on extracted bytes, subject to the built-in cap |
+| `profile` | string, optional | Same values as above |
+
+The result is an `ArtifactScrutinyReport`:
 
 | Field | Type | Notes |
 |---|---|---|
@@ -530,13 +534,17 @@ Over MCP, `oss_scrutinize_artifact` never reads filesystem paths and sets `openW
 | `artifact_kind` | string | `text`, `csv`, `xlsx`, `pdf`, or `code` |
 | `sha256` | string | Deterministic digest of the scrutinized bytes |
 | `verdict` | VerifyStatus | `Pass`, `Warn`, or `Fail` |
-| `recommended_action` | string | `accept`, `review_warnings`, or `reject` |
+| `recommended_action` | string | `accept`, `review_findings`, or `reject` |
 | `risk_score` | number | Saturated 0..100 |
 | `checks_run` | array of string | Which forensic families actually executed |
 | `findings` | array of ForensicFinding | One entry per detected issue |
 | `extracted_refs` | ExtractedRefs | Identifiers recovered from the artifact |
 | `stats_checked` | number | Number of recomputed statistics |
 | `summary` | string | One-line human summary |
+| `profile` | string | Profile the findings were narrowed to |
+| `suppressed_findings` | object, optional | Count per `rule_id` that the profile left out; absent when nothing was suppressed |
+
+The verdict covers the findings that remain. If the profile suppressed a high or critical finding, the verdict is at least `Warn`. `--fail-on` looks only at the remaining findings.
 
 `ForensicFinding`:
 
