@@ -385,12 +385,15 @@ fn unescape_names(dict: &mut Vec<u8>) {
 }
 
 /// Expands compressed object streams, which otherwise hide catalogs and actions.
-fn expand_object_streams(objects: &mut Vec<PdfObject>, budget: &mut usize) {
+fn expand_object_streams(objects: &mut Vec<PdfObject>, budget: &mut usize) -> bool {
+    let max_expanded = MAX_OBJECTS.saturating_sub(objects.len());
     let mut expanded = Vec::new();
+    let mut object_limited = false;
     for object in objects.iter() {
         if !dict_has_token(&object.dict, b"/ObjStm") {
             continue;
         }
+        let remaining = max_expanded.saturating_sub(expanded.len());
         let (Some(stream), Some(count), Some(first)) = (
             &object.stream,
             dict_image_dim(&object.dict, b"/N"),
@@ -398,6 +401,13 @@ fn expand_object_streams(objects: &mut Vec<PdfObject>, budget: &mut usize) {
         ) else {
             continue;
         };
+        if remaining == 0 {
+            object_limited = count > 0;
+            if object_limited {
+                break;
+            }
+            continue;
+        }
         let Some(data) = decode_content_stream(&object.dict, stream, budget) else {
             continue;
         };
@@ -408,11 +418,18 @@ fn expand_object_streams(objects: &mut Vec<PdfObject>, budget: &mut usize) {
         let numbers: Vec<usize> = String::from_utf8_lossy(header)
             .split_ascii_whitespace()
             .map_while(|token| token.parse().ok())
-            .take((count as usize).saturating_mul(2))
+            .take(
+                (count as usize)
+                    .min(remaining.saturating_add(1))
+                    .saturating_mul(2),
+            )
             .collect();
         let entries = numbers.as_chunks::<2>().0;
+        if entries.len() > remaining {
+            object_limited = true;
+        }
         let mut consumed = first;
-        for (index, entry) in entries.iter().enumerate() {
+        for (index, entry) in entries.iter().take(remaining).enumerate() {
             let start = first.saturating_add(entry[1]);
             let end = entries
                 .get(index + 1)
@@ -429,8 +446,12 @@ fn expand_object_streams(objects: &mut Vec<PdfObject>, budget: &mut usize) {
                 });
             }
         }
+        if object_limited {
+            break;
+        }
     }
     objects.extend(expanded);
+    object_limited
 }
 
 /// Returns the object number of an indirect reference such as `12 0 R`.
@@ -1265,13 +1286,13 @@ pub fn scrutinize_pdf_bytes(source: &str, bytes: &[u8]) -> Result<ArtifactScruti
     if find_subslice(header_window, b"%PDF-").is_none() {
         return Err("not a PDF: missing %PDF- header".to_owned());
     }
-    let (mut objects, object_limited) = parse_pdf_objects(bytes);
+    let (mut objects, mut object_limited) = parse_pdf_objects(bytes);
     let mut object_budget = MAX_DECODED_CONTENT_BYTES;
     for object in &mut objects {
         unescape_names(&mut object.dict);
     }
     let direct_objects = objects.len();
-    expand_object_streams(&mut objects, &mut object_budget);
+    object_limited |= expand_object_streams(&mut objects, &mut object_budget);
     for object in &mut objects[direct_objects..] {
         unescape_names(&mut object.dict);
     }
@@ -1612,6 +1633,7 @@ mod tests {
     use crate::verify::VerifyStatus;
     use flate2::Compression;
     use flate2::write::ZlibEncoder;
+    use std::fmt::Write as FmtWrite;
     use std::io::Write;
 
     fn build_pdf(objects: &[Vec<u8>], eof_markers: usize) -> Vec<u8> {
@@ -1857,6 +1879,64 @@ mod tests {
         );
         let chained = report("<< /S /GoTo /D [3 0 R /Fit] /Next 4 0 R >>");
         assert_eq!(severity(&chained, rule), Some(ForensicSeverity::Medium));
+    }
+
+    #[test]
+    fn pdf_caps_total_objects_expanded_from_object_streams() {
+        let count = MAX_OBJECTS;
+        let mut header = String::new();
+        let mut bodies = Vec::with_capacity(count * 4);
+        for index in 0..count {
+            write!(&mut header, "{} {} ", index + 2, index * 4).expect("write header");
+            bodies.extend_from_slice(b"<<>>");
+        }
+        let first = header.len();
+        let mut content = header.into_bytes();
+        content.extend_from_slice(&bodies);
+        let compressed = flate(&content);
+        let dict = format!("/Type /ObjStm /N {count} /First {first} /Filter /FlateDecode");
+        let bytes = build_pdf(&[stream_object(&dict, &compressed)], 1);
+        let (mut objects, object_limited) = parse_pdf_objects(&bytes);
+        assert!(!object_limited);
+        assert_eq!(objects.len(), 1);
+
+        let mut budget = MAX_DECODED_CONTENT_BYTES;
+        assert!(expand_object_streams(&mut objects, &mut budget));
+        assert_eq!(objects.len(), MAX_OBJECTS);
+        assert_eq!(objects.last().expect("last object").dict, b"<<>>");
+
+        let report = scrutinize_pdf_bytes("many.pdf", &bytes).expect("valid pdf");
+        assert_eq!(
+            severity(&report, "pdf_decode_limit_reached"),
+            Some(ForensicSeverity::Low)
+        );
+    }
+
+    #[test]
+    fn pdf_shares_object_limit_across_streams_and_direct_objects() {
+        let object = |number| PdfObject {
+            number,
+            dict: Vec::new(),
+            stream: None,
+        };
+        let stream = |number| PdfObject {
+            number,
+            dict: b"<< /Type /ObjStm /N 1 /First 4 >>".to_vec(),
+            stream: Some(b"9 0 <<>>".to_vec()),
+        };
+        let mut objects: Vec<_> = (0..MAX_OBJECTS - 2).map(|n| object(n as u64)).collect();
+        objects.push(stream(1));
+        let mut budget = MAX_DECODED_CONTENT_BYTES;
+        assert!(!expand_object_streams(&mut objects, &mut budget));
+        assert_eq!(objects.len(), MAX_OBJECTS);
+
+        let mut objects: Vec<_> = (0..MAX_OBJECTS - 3).map(|n| object(n as u64)).collect();
+        objects.push(stream(1));
+        objects.push(stream(2));
+        let mut budget = MAX_DECODED_CONTENT_BYTES;
+        assert!(expand_object_streams(&mut objects, &mut budget));
+        assert_eq!(objects.len(), MAX_OBJECTS);
+        assert_eq!(objects.last().expect("expanded object").number, 9);
     }
 
     #[test]
