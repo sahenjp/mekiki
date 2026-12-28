@@ -53,7 +53,34 @@ $ mekiki compare tokio-rs/tokio BurntSushi/rust-csv # compare candidates on real
 $ mekiki audit Cargo.lock                           # audit every dependency
 ```
 
-All other commands (verify / discover / inspect / alternatives / doctor and more) and every option live in [docs/USAGE.en.md](docs/USAGE.en.md). Run `mekiki update --yes` to self-update.
+Beyond packages, the same discipline covers papers, numbers, models, and advisories:
+
+```console
+$ mekiki paper 10.1038/s41586-020-2649-2   # retractions, errata, trial registration
+$ mekiki paper 10.1038/s41586-020-2649-2 --refs  # snowball the citation graph
+$ mekiki scrutinize ./table1.xlsx          # recompute the reported numbers
+$ mekiki scrutinize ./research/topic       # audit a whole imozuru topic directory
+$ mekiki model openai/whisper-large-v3     # pickle risk and linked paper status
+$ mekiki advisory CVE-2021-44228           # verify an advisory ID directly
+```
+
+All other commands (verify / discover / inspect / alternatives / doctor and more) and every option live in [docs/USAGE.en.md](docs/USAGE.en.md). Verification covers 15 ecosystems; auditing covers 25 manifest and lockfile formats. Run `mekiki update --yes` to self-update.
+
+## Recommended companion stack: RustXNG + RustCrawl
+
+mekiki runs standalone with no external services. When you want wider discovery and full-text extraction, pair it with two optional self-hosted Rust services:
+
+- [RustXNG](https://github.com/RustXNG/RustXNG): metasearch across web, community, and academic engines (arxiv / openalex / crossref / pubmed)
+- [RustCrawl](https://github.com/RustXNG/RustCrawl): sanitized Markdown extraction of public URLs, paper pages, and PDFs
+
+```sh
+cargo install rustxng --locked && cargo install rustcrawl --locked
+mekiki setup --stack
+```
+
+Setup, security properties, and an adoption checklist are in [docs/RUSTXNG_RUSTCRAWL.md](docs/RUSTXNG_RUSTCRAWL.md).
+
+The [imozuru bridge](skills/mekiki/SKILL.md#optional-imozuru-handoff) works in both directions. `collect --extended` pulls repositories, papers, clinical trials, advisories, and Hub artifacts out of a research log, `export` writes citation snowballs and verification results back into it, and `mekiki scrutinize <topic_dir>` audits a whole corpus for quotes that are not verbatim and saved pages that carry instructions. Conversion runs offline.
 
 ## Manual install
 
@@ -66,6 +93,7 @@ All other commands (verify / discover / inspect / alternatives / doctor and more
 ## Docs & contributing
 
 - Usage: [docs/USAGE.en.md](docs/USAGE.en.md)
+- Companion stack: [docs/RUSTXNG_RUSTCRAWL.md](docs/RUSTXNG_RUSTCRAWL.md)
 - Security: [SECURITY.md](SECURITY.md)
 - Contributing: [CONTRIBUTING.md](CONTRIBUTING.md) / [AGENTS.md](AGENTS.md)
 - AI-friendly summary: [llms.txt](llms.txt)

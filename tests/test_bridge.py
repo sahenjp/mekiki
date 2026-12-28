@@ -173,8 +173,44 @@ class BridgeTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(json.loads(out.read_text()), ["compare", "--repo", "a/b", "--html", report, "--json"])
 
+    def test_scrutiny_daemon_calls(self):
+        cases = [
+            (["paper", "10.1234/abc", "--url", "https://example.org"], "oss_verify_paper",
+             {"target": "10.1234/abc", "url": "https://example.org"}),
+            (["paper", "signal", "--discover", "--field", "biology", "--limit", "3"], "oss_verify_paper",
+             {"target": "signal", "mode": "discover", "field": "biology", "limit": 3}),
+            (["model", "org/test", "--dataset"], "oss_verify_model", {"id": "org/test", "kind": "dataset"}),
+            (["model", "speech", "--search", "--limit", "4"], "oss_verify_model",
+             {"query": "speech", "mode": "search", "limit": 4}),
+            (["advisory", "CVE-2024-1234", "--privacy", "offline"], "oss_verify_advisory",
+             {"id": "CVE-2024-1234", "privacy": "offline"}),
+            (["verify", "abc", "--pkg-version", "1.2.3"], "oss_verify", {"target": "abc", "version": "1.2.3"}),
+        ]
+        with tempfile.TemporaryDirectory() as td, server() as (_, url):
+            token = pathlib.Path(td) / "token"
+            token.write_text("secret")
+            env = dict(os.environ, MEKIKI_DAEMON_URL=url, MEKIKI_TOKEN_FILE=str(token))
+            for argv, name, args in cases:
+                with self.subTest(argv=argv):
+                    result = subprocess.run([sys.executable, str(BRIDGE), *argv], env=env, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(json.loads(Handler.request_body)["params"], {"name": name, "arguments": args})
+
+    def test_local_scrutiny_never_calls_daemon(self):
+        for argv in (["scrutinize", "data.csv", "--kind", "csv", "--sarif", "out.sarif", "--fail-on", "medium"],
+                     ["paper", "10.1234/abc", "--text-file", "draft.txt", "--privacy", "offline"]):
+            with mock.patch.object(sys, "argv", ["bridge", *argv]), mock.patch.object(bridge, "health") as health, \
+                    mock.patch.object(bridge, "binary", return_value="mekiki"), mock.patch.object(subprocess, "run") as run:
+                run.return_value.returncode = 2
+                self.assertEqual(bridge.main(), 2)
+                health.assert_not_called()
+                run.assert_called_once_with(["mekiki", *argv], check=False)
+
     def test_cli_argument_forwarding(self):
         cases = [
+            (["paper", "topic", "--discover", "--limit", "4"], ["paper", "topic", "--discover", "--limit", "4"]),
+            (["model", "org/item", "--dataset"], ["model", "org/item", "--dataset"]),
+            (["advisory", "GO-2024-1234"], ["advisory", "GO-2024-1234"]),
             (["discover", "--language", "Rust", "q"], ["discover", "--language", "Rust", "q"]),
             (["compare", "--repo", "a/b", "c/d", "--profile", "fast"], ["compare", "--repo", "a/b", "--profile", "fast", "c/d"]),
             (["compare", "--repo", "a/b", "--html", "report.html"], ["compare", "--repo", "a/b", "--html", "report.html"]),

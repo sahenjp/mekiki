@@ -106,3 +106,54 @@ async fn conditional_etag_returns_not_modified_on_304() {
         .unwrap();
     assert_eq!(second, ConditionalText::NotModified);
 }
+
+#[tokio::test]
+async fn rustxng_probes_fallback_and_keeps_engine_caches_separate() {
+    use mekiki::{
+        cache::Cache,
+        clients::{rustcrawl, rustxng},
+        config::{Policy, PrivacyProfile, RuntimeConfig},
+    };
+    async fn search_results(uri: axum::http::Uri) -> &'static str {
+        if uri
+            .query()
+            .unwrap_or_default()
+            .contains("engines=arxiv,openalex")
+        {
+            r#"{"results":[{"title":"paper","url":"https://arxiv.org/abs/1234","engines":["arxiv","openalex"]}]}"#
+        } else {
+            r#"[{"title":"repo","url":"https://github.com/a/b","engine":"github"}]"#
+        }
+    }
+    let search = spawn_mock(
+        Router::new()
+            .route("/readyz", get(|| async { StatusCode::NOT_FOUND }))
+            .route("/healthz", get(|| async { "ok" }))
+            .route("/search", get(search_results)),
+    )
+    .await;
+    let crawl = spawn_mock(Router::new().route("/healthz", get(|| async { "ok" }))).await;
+    let mut config = RuntimeConfig {
+        privacy: PrivacyProfile::SelfHosted,
+        policy: Policy::default().unwrap(),
+        search_url: Some(search),
+        crawl_url: Some(crawl),
+        ca_bundle: None,
+        cache_path: ":memory:".into(),
+        allow_unauth_github: true,
+    };
+    assert_eq!(rustxng::check_ready(&config).await, Some(true));
+    assert_eq!(rustcrawl::check_ready(&config).await, Some(true));
+    let cache = Cache::open_in_memory().unwrap();
+    for mode in [PrivacyProfile::SelfHosted, PrivacyProfile::Offline] {
+        config.privacy = mode;
+        for (engines, expect) in [("arxiv,openalex", "arxiv,openalex"), ("github", "github")] {
+            let hits =
+                rustxng::search_with_engines(&config, &cache, "parser", None, Some(engines), 5)
+                    .await
+                    .unwrap();
+            assert_eq!(hits[0].engine, expect);
+        }
+    }
+    assert_eq!(rustxng::check_ready(&config).await, None);
+}

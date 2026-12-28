@@ -1,4 +1,5 @@
 use crate::verify::{VerifyReport, VerifyStatus};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -123,6 +124,12 @@ fn collect_cargo_dependency_table(
         let (package, version) = match spec {
             toml::Value::String(requirement) => (alias.as_str(), exact_cargo_version(requirement)),
             toml::Value::Table(meta) => {
+                if meta.contains_key("path")
+                    || meta.contains_key("git")
+                    || meta.get("workspace").and_then(toml::Value::as_bool) == Some(true)
+                {
+                    continue;
+                }
                 let package = meta
                     .get("package")
                     .and_then(toml::Value::as_str)
@@ -180,7 +187,10 @@ fn parse_cargo_lock(content: &str, max_packages: usize) -> Result<ParsedManifest
     let mut collector = TargetCollector::new(max_packages);
     if let Some(packages) = doc.get("package").and_then(toml::Value::as_array) {
         for entry in packages {
-            if entry.get("source").and_then(toml::Value::as_str).is_some()
+            if entry
+                .get("source")
+                .and_then(toml::Value::as_str)
+                .is_some_and(|s| s.starts_with("registry+") || s.starts_with("sparse+"))
                 && let Some(package) = entry.get("name").and_then(toml::Value::as_str)
             {
                 let version = entry.get("version").and_then(toml::Value::as_str);
@@ -203,8 +213,21 @@ fn parse_package_json(content: &str, max_packages: usize) -> Result<ParsedManife
     ] {
         if let Some(deps) = doc.get(section).and_then(Value::as_object) {
             for (package, spec) in deps {
-                let version = spec.as_str().and_then(exact_semver);
-                collector.push("npm", package, version.as_deref());
+                let Some(spec) = spec.as_str().map(str::trim) else {
+                    continue;
+                };
+                let (package, spec) = if let Some(alias) = spec.strip_prefix("npm:") {
+                    alias
+                        .rsplit_once('@')
+                        .filter(|(name, _)| !name.is_empty())
+                        .unwrap_or((alias, ""))
+                } else {
+                    if spec.contains([':', '/', '\\']) {
+                        continue;
+                    }
+                    (package.as_str(), spec)
+                };
+                collector.push("npm", package, exact_semver(spec).as_deref());
             }
         }
     }
@@ -306,14 +329,23 @@ fn parse_pyproject(content: &str, max_packages: usize) -> Result<ParsedManifest,
     let doc: toml::Value =
         toml::from_str(content).map_err(|e| format!("invalid pyproject.toml: {e}"))?;
     let mut collector = TargetCollector::new(max_packages);
-    if let Some(deps) = doc
-        .get("project")
-        .and_then(|p| p.get("dependencies"))
-        .and_then(toml::Value::as_array)
+    let project = doc.get("project");
+    let main = project.and_then(|p| p.get("dependencies"));
+    let optional = project.and_then(|p| p.get("optional-dependencies"));
+    let groups = [optional, doc.get("dependency-groups")]
+        .into_iter()
+        .flatten()
+        .filter_map(toml::Value::as_table)
+        .flat_map(|t| t.values());
+    for deps in main
+        .into_iter()
+        .chain(groups)
+        .filter_map(toml::Value::as_array)
     {
         for dep in deps.iter().filter_map(toml::Value::as_str) {
-            let (package, version) = python_requirement_parts(dep);
-            collector.push("pypi", &package, version.as_deref());
+            if let Some((package, version)) = requirements_line_parts(dep) {
+                collector.push("pypi", &package, version.as_deref());
+            }
         }
     }
     if let Some(deps) = doc
@@ -323,7 +355,12 @@ fn parse_pyproject(content: &str, max_packages: usize) -> Result<ParsedManifest,
         .and_then(toml::Value::as_table)
     {
         for (package, spec) in deps {
-            if package.eq_ignore_ascii_case("python") {
+            if package.eq_ignore_ascii_case("python")
+                || ["path", "git", "url", "file"]
+                    .iter()
+                    .any(|key| spec.get(key).is_some())
+                || spec.as_str().is_some_and(|s| s.contains([':', '/']))
+            {
                 continue;
             }
             let version = match spec {
@@ -352,7 +389,7 @@ fn requirements_line_parts(line: &str) -> Option<(String, Option<String>)> {
         || line.starts_with("./")
         || line.starts_with("../")
         || line.starts_with('/')
-        || line.contains(" @ ")
+        || line.contains('@')
     {
         return None;
     }
@@ -548,6 +585,17 @@ fn parse_poetry_lock(content: &str, max_packages: usize) -> Result<ParsedManifes
     Ok(collector.finish())
 }
 
+fn composer_platform(package: &str) -> bool {
+    let lower = package.to_ascii_lowercase();
+    !lower.contains('/')
+        && (matches!(
+            lower.as_str(),
+            "php" | "composer-plugin-api" | "composer-runtime-api" | "composer"
+        ) || lower.starts_with("php-")
+            || lower.starts_with("ext-")
+            || lower.starts_with("lib-"))
+}
+
 fn parse_composer_json(content: &str, max_packages: usize) -> Result<ParsedManifest, String> {
     let doc: Value =
         serde_json::from_str(content).map_err(|e| format!("invalid composer.json: {e}"))?;
@@ -555,8 +603,7 @@ fn parse_composer_json(content: &str, max_packages: usize) -> Result<ParsedManif
     for section in ["require", "require-dev"] {
         if let Some(deps) = doc.get(section).and_then(Value::as_object) {
             for (package, spec) in deps {
-                let lower = package.to_ascii_lowercase();
-                if lower == "php" || lower.starts_with("ext-") || lower.starts_with("lib-") {
+                if composer_platform(package) {
                     continue;
                 }
                 let version = spec.as_str().and_then(exact_semver);
@@ -574,7 +621,9 @@ fn parse_composer_lock(content: &str, max_packages: usize) -> Result<ParsedManif
     for section in ["packages", "packages-dev"] {
         if let Some(packages) = doc.get(section).and_then(Value::as_array) {
             for entry in packages {
-                if let Some(package) = entry.get("name").and_then(Value::as_str) {
+                if let Some(package) = entry.get("name").and_then(Value::as_str)
+                    && !composer_platform(package)
+                {
                     let version = entry.get("version").and_then(Value::as_str);
                     collector.push("packagist", package, version);
                 }
@@ -588,6 +637,32 @@ fn gemfile_spec_parts(line: &str) -> Option<(&str, &str)> {
     let trimmed = line.trim();
     let (name, rest) = trimmed.split_once(' ')?;
     let version = rest.trim().strip_prefix('(')?.strip_suffix(')')?;
+    let version = version
+        .split_once('-')
+        .filter(|(_, suffix)| {
+            [
+                "x86",
+                "x64",
+                "arm",
+                "aarch",
+                "universal",
+                "java",
+                "mingw",
+                "mswin",
+                "powerpc",
+                "ppc",
+                "riscv",
+                "s390",
+                "sparc",
+                "wasm",
+                "linux",
+                "darwin",
+                "ruby",
+            ]
+            .iter()
+            .any(|prefix| suffix.starts_with(prefix))
+        })
+        .map_or(version, |(base, _)| base);
     Some((name, version))
 }
 
@@ -619,6 +694,298 @@ fn parse_gemfile_lock(content: &str, max_packages: usize) -> ParsedManifest {
         }
     }
     collector.finish()
+}
+
+fn literal_version(spec: &str) -> Option<&str> {
+    let spec = spec.trim();
+    (!spec.is_empty()
+        && spec
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
+        && !matches!(spec, "LATEST" | "RELEASE" | "any"))
+    .then_some(spec)
+}
+
+fn parse_cabal(content: &str, freeze: bool, limit: usize) -> ParsedManifest {
+    let mut out = TargetCollector::new(limit);
+    let field = if freeze {
+        "constraints"
+    } else {
+        "build-depends"
+    };
+    let mut indent = None;
+    for raw in content.lines() {
+        let line = raw.split("--").next().unwrap_or_default().trim();
+        if line.is_empty() {
+            continue;
+        }
+        let deps = if let Some((key, rest)) = line.split_once(':')
+            && key.trim().eq_ignore_ascii_case(field)
+        {
+            indent = Some(leading_spaces(raw));
+            rest
+        } else if indent.is_some_and(|n| leading_spaces(raw) > n || line.starts_with(',')) {
+            line
+        } else {
+            indent = None;
+            continue;
+        };
+        for dep in deps.split(',') {
+            let dep = dep.trim();
+            let dep = dep.strip_prefix("any.").unwrap_or(dep);
+            let end = dep
+                .find(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+                .unwrap_or(dep.len());
+            let (package, spec) = dep.split_at(end);
+            let spec = spec.trim();
+            let version = spec.strip_prefix("==").and_then(literal_version);
+            if package.is_empty() || (freeze && version.is_none()) || spec.starts_with('.') {
+                continue;
+            }
+            out.push("hackage", package, version);
+        }
+    }
+    out.finish()
+}
+
+fn parse_pom(content: &str, limit: usize) -> ParsedManifest {
+    let mut out = TargetCollector::new(limit);
+    let comments = Regex::new(r"(?s)<!--.*?-->").unwrap();
+    let xml = comments.replace_all(content, "");
+    let dependencies = Regex::new(r"(?s)<dependency\s*>(.*?)</dependency\s*>").unwrap();
+    let fields =
+        Regex::new(r"<(groupId|artifactId|version)\s*>([^<]*)</(?:groupId|artifactId|version)\s*>")
+            .unwrap();
+    for dep in dependencies.captures_iter(&xml) {
+        let body = dep
+            .get(1)
+            .unwrap()
+            .as_str()
+            .split("<exclusions")
+            .next()
+            .unwrap_or_default();
+        let (mut group, mut artifact, mut version) = (None, None, None);
+        for field in fields.captures_iter(body) {
+            let value = literal_version(field.get(2).unwrap().as_str());
+            match &field[1] {
+                "groupId" => group = value,
+                "artifactId" => artifact = value,
+                "version" => version = value,
+                _ => {}
+            }
+        }
+        if let (Some(g), Some(a)) = (group, artifact) {
+            out.push("maven", &format!("{g}:{a}"), version);
+        }
+    }
+    out.finish()
+}
+
+fn parse_mix(content: &str, lock: bool, limit: usize) -> ParsedManifest {
+    let mut out = TargetCollector::new(limit);
+    let comments = Regex::new(r"(?m)#.*$").unwrap();
+    let content = comments.replace_all(content, "");
+    if lock {
+        let entries = Regex::new(r#"\{\s*:hex\s*,\s*:?"?([\w-]+)"?\s*,\s*"([^"]+)""#).unwrap();
+        for entry in entries.captures_iter(&content) {
+            out.push("hex", &entry[1], Some(&entry[2]));
+        }
+    } else {
+        let entries = Regex::new(r#"\{\s*:([\w-]+)\s*,\s*"([^"]+)"([^{}]*)\}"#).unwrap();
+        let external =
+            Regex::new(r"\b(?:git|github|path|in_umbrella|gitlab|bitbucket)\s*:").unwrap();
+        let alias = Regex::new(r"\bhex\s*:\s*:([\w-]+)").unwrap();
+        for entry in entries.captures_iter(&content) {
+            if external.is_match(&entry[3]) {
+                continue;
+            }
+            let alias = alias.captures(&entry[3]);
+            let package = alias.as_ref().map_or(&entry[1], |a| &a[1]);
+            let spec = entry[2].trim_start_matches("==").trim();
+            out.push("hex", package, exact_semver(spec).as_deref());
+        }
+    }
+    out.finish()
+}
+
+fn parse_pubspec(content: &str, lock: bool, limit: usize) -> ParsedManifest {
+    let mut out = TargetCollector::new(limit);
+    let mut section = false;
+    let mut indent = None;
+    let mut current = None;
+    let mut version = None;
+    let mut external = false;
+    for raw in content.lines().chain(["end:"]) {
+        let line = raw.split('#').next().unwrap_or_default().trim();
+        if line.is_empty() {
+            continue;
+        }
+        let depth = leading_spaces(raw);
+        if depth == 0 || Some(depth) == indent {
+            if let Some(package) = current.take()
+                && !external
+            {
+                out.push("pub", package, version.as_deref());
+            }
+            version = None;
+            external = false;
+        }
+        if depth == 0 {
+            section = if lock {
+                line == "packages:"
+            } else {
+                matches!(line, "dependencies:" | "dev_dependencies:")
+            };
+            indent = None;
+            continue;
+        }
+        if !section {
+            continue;
+        }
+        let Some((key, spec)) = line.split_once(':') else {
+            continue;
+        };
+        let key = unquote(key);
+        let spec = unquote(spec);
+        if depth == *indent.get_or_insert(depth) {
+            current = Some(key);
+            version = exact_semver(spec);
+            external = ["sdk:", "path:", "git:"].iter().any(|p| spec.contains(p));
+        } else {
+            match key {
+                "version" => version = exact_semver(spec),
+                "sdk" | "path" | "git" => external = true,
+                "source" if lock => external = spec != "hosted",
+                _ => {}
+            }
+        }
+    }
+    out.finish()
+}
+
+fn parse_vcpkg(content: &str, limit: usize) -> Result<ParsedManifest, String> {
+    let doc: Value =
+        serde_json::from_str(content).map_err(|e| format!("invalid vcpkg.json: {e}"))?;
+    let mut out = TargetCollector::new(limit);
+    let pins: std::collections::BTreeMap<_, _> = doc
+        .get("overrides")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            let name = row.get("name")?.as_str()?;
+            let version = [
+                "version",
+                "version-semver",
+                "version-string",
+                "version-date",
+            ]
+            .iter()
+            .find_map(|key| row.get(key)?.as_str())?;
+            Some((name, version))
+        })
+        .collect();
+    let features = doc
+        .get("features")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|m| m.values());
+    for section in std::iter::once(&doc).chain(features) {
+        for dep in section
+            .get("dependencies")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(name) = dep.as_str().or_else(|| dep.get("name")?.as_str()) {
+                out.push("vcpkg", name, pins.get(name).copied());
+            }
+        }
+    }
+    Ok(out.finish())
+}
+
+fn parse_conan(content: &str, limit: usize) -> ParsedManifest {
+    let mut out = TargetCollector::new(limit);
+    let mut requires = false;
+    for raw in content.lines() {
+        let line = raw.split(['#', ';']).next().unwrap_or_default().trim();
+        if line.starts_with('[') {
+            requires = matches!(
+                line,
+                "[requires]" | "[tool_requires]" | "[build_requires]" | "[test_requires]"
+            );
+        } else if requires && let Some((name, version)) = line.split_once('/') {
+            let version = version.split('@').next().and_then(literal_version);
+            out.push("conan", name, version);
+        }
+    }
+    out.finish()
+}
+
+fn parse_zig(content: &str, limit: usize) -> ParsedManifest {
+    let mut out = TargetCollector::new(limit);
+    let url = Regex::new(r#"\.url\s*=\s*"([^"]+)""#).unwrap();
+    let comments = Regex::new(r"(?m)^\s*//.*$").unwrap();
+    let content = comments.replace_all(content, "");
+    for entry in url.captures_iter(&content) {
+        let raw = &entry[1];
+        let slug = if let Some(rest) = raw.strip_prefix("https://codeload.github.com/") {
+            crate::clients::github_repo_slug(&format!("https://github.com/{rest}"))
+        } else {
+            crate::clients::github_repo_slug(raw)
+        };
+        if let Some(slug) = slug {
+            out.push("github", &slug, None);
+        }
+    }
+    out.finish()
+}
+
+fn parse_opam(content: &str, limit: usize) -> ParsedManifest {
+    let mut out = TargetCollector::new(limit);
+    let comments = Regex::new(r"(?m)#.*$").unwrap();
+    let text = comments.replace_all(content, "");
+    let depends = Regex::new(r"(?s)\bdepends\s*:\s*\[([^\]]*)\]").unwrap();
+    let packages = Regex::new(r#""([a-zA-Z0-9_+.-]+)"\s*(?:\{([^}]*)\})?"#).unwrap();
+    let pin = Regex::new(r#"^\s*=\s*"([^"]+)"\s*$"#).unwrap();
+    for block in depends.captures_iter(&text) {
+        for entry in packages.captures_iter(&block[1]) {
+            let version = entry.get(2).and_then(|v| pin.captures(v.as_str()));
+            out.push("opam", &entry[1], version.as_ref().map(|v| &v[1]));
+        }
+    }
+    out.finish()
+}
+
+pub fn supported_manifest_types() -> &'static [&'static str] {
+    &[
+        "Cargo.toml",
+        "Cargo.lock",
+        "package.json",
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "pyproject.toml",
+        "requirements.txt",
+        "uv.lock",
+        "poetry.lock",
+        "composer.json",
+        "composer.lock",
+        "Gemfile.lock",
+        "go.mod",
+        "cabal.project.freeze",
+        "*.cabal",
+        "pom.xml",
+        "mix.exs",
+        "mix.lock",
+        "pubspec.yaml",
+        "pubspec.lock",
+        "vcpkg.json",
+        "conanfile.txt",
+        "build.zig.zon",
+        "*.opam",
+    ]
 }
 
 pub fn parse_manifest(filename: &str, content: &str) -> Result<Vec<AuditTarget>, String> {
@@ -658,8 +1025,20 @@ pub fn parse_manifest_counted(
         "composer.lock" => parse_composer_lock(content, max_packages),
         "gemfile.lock" => Ok(parse_gemfile_lock(content, max_packages)),
         "go.mod" => Ok(parse_go_mod(content, max_packages)),
+        "cabal.project.freeze" => Ok(parse_cabal(content, true, max_packages)),
+        _ if name.ends_with(".cabal") => Ok(parse_cabal(content, false, max_packages)),
+        "pom.xml" => Ok(parse_pom(content, max_packages)),
+        "mix.exs" | "mix.lock" => Ok(parse_mix(content, name == "mix.lock", max_packages)),
+        "pubspec.yaml" | "pubspec.lock" => {
+            Ok(parse_pubspec(content, name == "pubspec.lock", max_packages))
+        }
+        "vcpkg.json" => parse_vcpkg(content, max_packages),
+        "conanfile.txt" => Ok(parse_conan(content, max_packages)),
+        "build.zig.zon" => Ok(parse_zig(content, max_packages)),
+        _ if name.ends_with(".opam") => Ok(parse_opam(content, max_packages)),
         _ => Err(format!(
-            "unsupported manifest type: {filename} (expected Cargo.toml, Cargo.lock, package.json, package-lock.json, pnpm-lock.yaml, yarn.lock, pyproject.toml, requirements.txt, uv.lock, poetry.lock, composer.json, composer.lock, Gemfile.lock, or go.mod)"
+            "unsupported manifest type: {filename} (expected {})",
+            supported_manifest_types().join(", ")
         )),
     }
 }
@@ -717,6 +1096,7 @@ fn sarif_level(status: VerifyStatus) -> &'static str {
 }
 
 pub fn render_audit_sarif(report: &AuditReport) -> String {
+    let uri = report.source.replace('\\', "/").replace(' ', "%20");
     let mut rule_ids = BTreeSet::new();
     let results: Vec<Value> = report
         .results
@@ -742,7 +1122,7 @@ pub fn render_audit_sarif(report: &AuditReport) -> String {
                 "message": {"text": format!("{} ({}): {}", r.target, r.ecosystem, detail)},
                 "locations": [{
                     "physicalLocation": {
-                        "artifactLocation": {"uri": report.source},
+                        "artifactLocation": {"uri": uri},
                         "region": {"startLine": 1}
                     }
                 }],

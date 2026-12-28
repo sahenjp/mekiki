@@ -1,0 +1,6 @@
+name = "MekikiProofs"
+version = "0.1.0"
+defaultTargets = ["MekikiProofs"]
+
+[[lean_lib]]
+name = "MekikiProofs"

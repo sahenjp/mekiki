@@ -58,6 +58,7 @@ fn cfg(privacy: PrivacyProfile) -> RuntimeConfig {
         privacy,
         policy: Policy::default().unwrap(),
         search_url: None,
+        crawl_url: None,
         ca_bundle: None,
         cache_path: PathBuf::from(":memory:"),
         allow_unauth_github: true,
@@ -1574,7 +1575,7 @@ fn render_audit_sarif_is_valid_json_and_sarif_210() {
         policy: &policy,
     });
     let report = mekiki::audit::AuditReport {
-        source: "Cargo.toml".into(),
+        source: r"test project\Cargo.toml".into(),
         total: 1,
         passed: 0,
         warned: 0,
@@ -1589,6 +1590,10 @@ fn render_audit_sarif_is_valid_json_and_sarif_210() {
     assert_eq!(sarif["runs"][0]["tool"]["driver"]["name"], "mekiki");
     let results = sarif["runs"][0]["results"].as_array().unwrap();
     assert_eq!(results.len(), 1);
+    assert_eq!(
+        results[0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+        "test%20project/Cargo.toml"
+    );
     assert!(results[0]["ruleId"].as_str().is_some());
     assert!(results[0]["message"]["text"].as_str().is_some());
     assert!(
@@ -2116,4 +2121,265 @@ fn verify_report_serializes_recommended_action_for_each_status() {
         let value = serde_json::to_value(&report).unwrap();
         assert_eq!(value["recommended_action"], action);
     }
+}
+
+#[test]
+fn manifest_filters_non_registry_dependencies() {
+    for (filename, text, expected) in [
+        (
+            "Cargo.toml",
+            r#"[dependencies]
+local = { path = "../lib" }
+source = { git = "https://example.com/pkg" }
+member.workspace = true
+serde = "1"
+"#,
+            "serde",
+        ),
+        (
+            "package.json",
+            r#"{"dependencies":{"a":"file:../x","b":"link:x","c":"workspace:*","d":"git+ssh://host/repo","e":"https://a/b","f":"http://a/b","g":"github:a/b","h":"owner/repo","alias":"npm:real@1.2.3"}}"#,
+            "real",
+        ),
+        (
+            "pyproject.toml",
+            r#"[project]
+dependencies = ["demo @ https://example.com/demo.whl", "wheel@file:./pkg"]
+[tool.poetry.dependencies]
+foo = { path = "../foo" }
+bar = { git = "https://example.com/bar" }
+requests = "2.1.0"
+"#,
+            "requests",
+        ),
+        (
+            "composer.json",
+            r#"{"require":{"php":"8","ext-json":"*","lib-icu":"*","composer-plugin-api":"*","composer-runtime-api":"*","lib-acme/demo":"*"}}"#,
+            "lib-acme/demo",
+        ),
+    ] {
+        let targets = mekiki::audit::parse_manifest(filename, text).unwrap();
+        assert_eq!(
+            targets
+                .iter()
+                .map(|t| t.package.as_str())
+                .collect::<Vec<_>>(),
+            [expected],
+            "{filename}"
+        );
+    }
+}
+
+#[test]
+fn pyproject_groups_skip_includes_and_direct_references() {
+    let targets = mekiki::audit::parse_manifest(
+        "pyproject.toml",
+        r#"
+[project.optional-dependencies]
+web = ["fastapi==1.2.3", "private @ https://example.com/a.whl"]
+[dependency-groups]
+test = ["pytest>=8", {include-group="lint"}]
+"#,
+    )
+    .unwrap();
+    assert_eq!(targets.len(), 2);
+    assert_eq!(targets[0].version.as_deref(), Some("1.2.3"));
+    assert_eq!(targets[1].package, "pytest");
+}
+
+#[test]
+fn additional_manifests_extract_registry_coordinates_and_pins() {
+    for (filename, text, eco, package, version) in [
+        (
+            "Gemfile.lock",
+            "GEM\n  specs:\n    nokogiri (1.16.0-x86_64-linux)\n",
+            "rubygems",
+            "nokogiri",
+            Some("1.16.0"),
+        ),
+        (
+            "cabal.project.freeze",
+            "constraints: any.aeson ==2.1.0.0,\n             aeson +ordered-keymap\nindex-state: 2024-01-01",
+            "hackage",
+            "aeson",
+            Some("2.1.0.0"),
+        ),
+        (
+            "lib.cabal",
+            "library\n  build-depends:\n    text >= 2 && < 3 -- comment\n  default-language: Haskell2010",
+            "hackage",
+            "text",
+            None,
+        ),
+        (
+            "pom.xml",
+            r#"<dependencies><!-- <dependency><groupId>a</groupId><artifactId>x</artifactId></dependency> -->
+<dependency>
+  <groupId>org.example</groupId><artifactId>demo</artifactId>
+  <version>1.2</version>
+</dependency></dependencies>"#,
+            "maven",
+            "org.example:demo",
+            Some("1.2"),
+        ),
+        (
+            "mix.exs",
+            r#"[{:plug, "~> 1.0"}, {:local, "1.2.3", path: "../x"}]"#,
+            "hex",
+            "plug",
+            None,
+        ),
+        (
+            "mix.lock",
+            r#"%{"plug": {:hex, :plug, "1.15.2", "checksum", [:mix], [], "hexpm", "hash"}}"#,
+            "hex",
+            "plug",
+            Some("1.15.2"),
+        ),
+        (
+            "pubspec.yaml",
+            "dependencies:\n  flutter:\n    sdk: flutter\n  foo:\n    path: ../foo\ndev_dependencies:\n  http: ^1.0.0\n",
+            "pub",
+            "http",
+            None,
+        ),
+        (
+            "pubspec.lock",
+            "packages:\n  foo:\n    source: git\n    version: '1.0.0'\n  http:\n    source: hosted\n    version: \"1.2.3\"\nsdks:\n  dart: 3.0.0\n",
+            "pub",
+            "http",
+            Some("1.2.3"),
+        ),
+        (
+            "vcpkg.json",
+            r#"{"dependencies":["fmt",{"name":"fmt","features":["core"]}],"overrides":[{"name":"fmt","version":"10.0.0"}]}"#,
+            "vcpkg",
+            "fmt",
+            Some("10.0.0"),
+        ),
+        (
+            "conanfile.txt",
+            "[requires]\nzlib/1.3.1@acme/stable\n[generators]\nCMakeDeps",
+            "conan",
+            "zlib",
+            Some("1.3.1"),
+        ),
+        (
+            "build.zig.zon",
+            r#".{ .dependencies = .{ .lib = .{ .url = "https://github.com/acme/lib/archive/v1.tar.gz" }, .other = .{ .path = "../other" } } }"#,
+            "github",
+            "acme/lib",
+            None,
+        ),
+        (
+            "pkg.opam",
+            r#"depends: [ "dune" {= "3.14.2"} ] conflicts: ["bad"]"#,
+            "opam",
+            "dune",
+            Some("3.14.2"),
+        ),
+    ] {
+        let parsed = mekiki::audit::parse_manifest(filename, text).unwrap();
+        assert_eq!(parsed.len(), 1, "{filename}: {parsed:?}");
+        let t = &parsed[0];
+        assert_eq!(
+            (
+                t.ecosystem.as_str(),
+                t.package.as_str(),
+                t.version.as_deref()
+            ),
+            (eco, package, version),
+            "{filename}"
+        );
+    }
+}
+
+#[test]
+fn cache_redacts_nested_json_without_consuming_adjacent_values() {
+    let cache = Cache::open_in_memory().unwrap();
+    let payload = r#"{"items":[{"link":"https://example.test/?token=abc","count":4},true,null],"nested":["Authorization: Bearer abcdefghijklmnop","safe"]}"#;
+    cache.put("nested", "tests", payload, None, 60).unwrap();
+    for raw in [cache.get_fresh("nested"), cache.get_stale("nested")] {
+        let value: serde_json::Value = serde_json::from_str(&raw.unwrap().unwrap()).unwrap();
+        assert_eq!(
+            value["items"][0]["link"],
+            "https://example.test/?token=[REDACTED]"
+        );
+        assert_eq!(value["items"][0]["count"], 4);
+        assert_eq!(value["nested"], serde_json::json!(["[REDACTED]", "safe"]));
+    }
+}
+
+#[tokio::test]
+async fn offline_clients_read_warm_entries_without_constructing_http_clients() {
+    use mekiki::clients::{depsdev, hn, registries};
+    let cache = Cache::open_in_memory().unwrap();
+    let mut offline = cfg(PrivacyProfile::Offline);
+    offline.crawl_url = Some("invalid url".into());
+    let reg = RegistryInfo {
+        exists: true,
+        package: "serde".into(),
+        ..Default::default()
+    };
+    let signal = DepsDevSignal {
+        package: "serde".into(),
+        ..Default::default()
+    };
+    let mention = hn::HnMention {
+        title: "serde".into(),
+        ..Default::default()
+    };
+    for (key, value) in [
+        ("registry:crates:serde", serde_json::json!(reg)),
+        (
+            "registry-search:crates:serde:3",
+            serde_json::json!(["serde-rs/serde"]),
+        ),
+        ("depsdev:crates:serde:", serde_json::json!(signal)),
+        ("hn:serde:3", serde_json::json!([mention])),
+    ] {
+        cache
+            .put(key, "test", &value.to_string(), None, 60)
+            .unwrap();
+    }
+    assert!(
+        registries::lookup(&offline, &cache, "cargo", "serde")
+            .await
+            .unwrap()
+            .exists
+    );
+    assert_eq!(
+        registries::search_registry_slugs(&offline, &cache, Some("rust"), "serde", 3)
+            .await
+            .unwrap(),
+        ["serde-rs/serde"]
+    );
+    assert!(
+        depsdev::signal(&offline, &cache, "crates", "serde", None)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        hn::search(&offline, &cache, "serde", 3).await.unwrap()[0].title,
+        "serde"
+    );
+}
+
+#[test]
+fn explicit_origins_are_independent_and_checked_in_full() {
+    let urls = ["http://127.0.0.1:4444", "http://localhost:5555"];
+    let client = SafeHttpClient::new_with_origins(&urls, None).unwrap();
+    for url in urls {
+        assert!(client.check(url).is_ok());
+    }
+    for url in [
+        "http://127.0.0.1:5555",
+        "https://localhost:5555",
+        "http://localhost:4444",
+        "https://example.com",
+    ] {
+        assert!(client.check(url).is_err(), "{url}");
+    }
+    assert!(SafeHttpClient::new_with_origins(&[urls[0], "http://169.254.169.254"], None).is_err());
 }

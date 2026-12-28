@@ -237,6 +237,11 @@ impl Scan {
                 remediation: f.remediation,
             });
         }
+        let ext = if ext.is_empty() {
+            shebang_extension(text)
+        } else {
+            ext
+        };
         self.script(&file, ext, text);
         match ext {
             "sh" | "bash" | "zsh" => self.commands(&file, text, false),
@@ -303,7 +308,10 @@ impl Scan {
                 r"^(?:sudo\s+)?(?:curl|wget|install|npx|",
                 r"(?:(?:python[23]?\s+-m\s+|uv\s+)?pip[23]?|pipx|npm|pnpm|yarn|bun|",
                 r"uv|cargo|go|gem|bundle|composer|brew|apt(?:-get)?|deno|dotnet)",
-                r"\s+(?:install|i|add|ci|get|require|tool\s+install))\b"
+                r"\s+(?:install|i|add|ci|get|require|tool\s+install)|",
+                r"(?:cabal\s+(?:v2-)?install|(?:stack|conan|vcpkg|opam)\s+install|",
+                r"mix\s+(?:deps\.get|archive\.install|escript\.install)|",
+                r"(?:dart|flutter)\s+pub\s+add|mvn\s+dependency:get))\b"
             ))
             .unwrap()
         });
@@ -673,12 +681,41 @@ fn frontmatter(file: &str, text: &str, warnings: &mut Vec<String>) -> usize {
     end
 }
 
+fn shebang_extension(text: &str) -> &'static str {
+    let Some(line) = text.lines().next().and_then(|line| line.strip_prefix("#!")) else {
+        return "";
+    };
+    let mut words = line.split_whitespace();
+    let Some(mut interpreter) = words.next().and_then(|word| word.rsplit('/').next()) else {
+        return "";
+    };
+    if interpreter == "env" {
+        let Some(word) = words.find(|word| !word.starts_with('-') && !word.contains('=')) else {
+            return "";
+        };
+        interpreter = word.rsplit('/').next().unwrap_or(word);
+    }
+    let name = interpreter.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    match name {
+        "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh" | "fish" => "sh",
+        "python" | "pypy" => "py",
+        "node" | "deno" | "bun" => "js",
+        "ruby" => "rb",
+        "perl" => "pl",
+        "pwsh" => "ps1",
+        _ => "",
+    }
+}
+
 fn is_pe_executable(bytes: &[u8]) -> bool {
     if !bytes.starts_with(b"MZ") || bytes.len() < 0x40 {
         return false;
     }
-    let offset = u32::from_le_bytes([bytes[0x3c], bytes[0x3d], bytes[0x3e], bytes[0x3f]]) as usize;
-    bytes.get(offset..offset + 4) == Some(b"PE\0\0")
+    let offset = u32::from_le_bytes([bytes[0x3c], bytes[0x3d], bytes[0x3e], bytes[0x3f]]);
+    usize::try_from(offset)
+        .ok()
+        .and_then(|offset| bytes.get(offset..))
+        .is_some_and(|header| header.starts_with(b"PE\0\0"))
 }
 
 fn is_binary(ext: &str, bytes: &[u8]) -> bool {
@@ -741,7 +778,7 @@ impl SkillTree {
                 && let Some(dir_name) = relative.rsplit('/').next()
                 && SKIP_DIRS.contains(&dir_name)
             {
-                if !matches!(dir_name, ".git" | "__pycache__") {
+                if dir_name != "__pycache__" {
                     self.skipped_dirs.push(relative.to_owned());
                 }
                 return Ok(());
@@ -818,6 +855,11 @@ pub fn scan_skill_path(path: &Path) -> Result<SkillScanReport, String> {
         .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
         .collect();
     let mut report = scan_bytes(&path.to_string_lossy(), files, false);
+    if tree.skipped_dirs.is_empty() {
+        return Ok(report);
+    }
+    let skipped_count = tree.skipped_dirs.len();
+    tree.skipped_dirs.sort_unstable();
     for dir in tree.skipped_dirs {
         let safe_dir = redacted(&dir);
         report.findings.push(SkillFinding {
@@ -827,22 +869,27 @@ pub fn scan_skill_path(path: &Path) -> Result<SkillScanReport, String> {
             file: safe_dir.clone(),
             line: 1,
             excerpt: format!("directory `{safe_dir}` skipped from scan and sha256"),
-            remediation: "Inspect skipped dependency or build directories separately.".into(),
+            remediation: if dir.rsplit('/').next() == Some(".git") {
+                "Inspect Git hooks and other metadata separately before trusting this digest."
+            } else {
+                "Inspect skipped dependency or build directories separately."
+            }
+            .into(),
         });
     }
-    if report.verdict == SkillVerdict::Pass && !report.findings.is_empty() {
+    if report.verdict == SkillVerdict::Pass {
         report.verdict = SkillVerdict::Warn;
         report.recommended_action = "review_warnings".into();
-        report.risk_score = (report.risk_score + 10 * report.findings.len() as u32).min(100);
-        report.summary = format!(
-            "{} | {} files, {} findings, {} frontmatter warnings, risk {}/100",
-            report.verdict.label(),
-            report.files_scanned,
-            report.findings.len(),
-            report.frontmatter_warnings.len(),
-            report.risk_score
-        );
+        report.risk_score = (10 * skipped_count.min(10)) as u32;
     }
+    report.summary = format!(
+        "{} | {} files, {} findings, {} frontmatter warnings, risk {}/100",
+        report.verdict.label(),
+        report.files_scanned,
+        report.findings.len(),
+        report.frontmatter_warnings.len(),
+        report.risk_score
+    );
     Ok(report)
 }
 
@@ -956,4 +1003,68 @@ pub fn render_skill_scan_sarif(report: &SkillScanReport) -> String {
         }]
     }))
     .expect("SARIF contains only JSON values")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extensionless_shebang_selects_helper_script_checks() {
+        let files = [
+            SkillFileInput {
+                path: "setup".into(),
+                content: "#!/usr/bin/env -S python3 -u\nos.system(command)\n".into(),
+            },
+            SkillFileInput {
+                path: "install".into(),
+                content: "#!/bin/sh\npip install reqeusts\n".into(),
+            },
+        ];
+        let report = scan_skill_files("test", &files);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.file == "setup" && f.rule_id == "python_os_shell")
+        );
+        assert!(
+            report
+                .typosquat_warnings
+                .iter()
+                .any(|w| w.file == "install" && w.resembles == "requests")
+        );
+    }
+
+    #[test]
+    fn git_directory_is_reported_as_outside_the_digest() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("note.txt"), "example").unwrap();
+        let before = scan_skill_path(root.path()).unwrap();
+        let hooks = root.path().join(".git/hooks");
+        fs::create_dir_all(&hooks).unwrap();
+        fs::write(hooks.join("pre-commit"), "#!/bin/sh\ntrue").unwrap();
+        let after = scan_skill_path(root.path()).unwrap();
+        assert_eq!(before.sha256, after.sha256);
+        assert_eq!(before.files_scanned, after.files_scanned);
+        assert_eq!(after.verdict, SkillVerdict::Warn);
+        assert!(after.findings.iter().any(|f| f.file == ".git"
+            && f.rule_id == "skipped_directory"
+            && f.remediation.contains("Git hooks")));
+        fs::write(root.path().join(".unexpected"), "example").unwrap();
+        let with_other_warning = scan_skill_path(root.path()).unwrap();
+        assert!(with_other_warning.summary.contains("2 findings"));
+    }
+
+    #[test]
+    fn pe_offsets_are_bounds_checked() {
+        let mut file = [0u8; 68];
+        file[..2].copy_from_slice(b"MZ");
+        file[60..64].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(!is_pe_executable(&file));
+        file[60..64].copy_from_slice(&64u32.to_le_bytes());
+        file[64..].copy_from_slice(b"PE\0\0");
+        assert!(is_pe_executable(&file));
+        assert!(!is_pe_executable(&file[..67]));
+    }
 }

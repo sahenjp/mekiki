@@ -139,6 +139,33 @@ def make_parser() -> argparse.ArgumentParser:
     inspect.add_argument("--repo"); inspect.add_argument("--topic"); inspect.add_argument("--file", action="append", default=[]); inspect.add_argument("values", nargs="*")
     verify = sub.add_parser("verify"); _add_common(verify)
     verify.add_argument("--repo"); verify.add_argument("--ecosystem"); verify.add_argument("--package"); verify.add_argument("values", nargs="*")
+    verify.add_argument("--pkg-version")
+    verify.add_argument("--genre", choices=["oss", "paper", "model", "dataset", "advisory", "auto"])
+    paper = sub.add_parser("paper")
+    _add_common(paper)
+    paper.add_argument("target")
+    paper.add_argument("--discover", action="store_true")
+    paper.add_argument("--refs", action="store_true")
+    paper.add_argument("--cites", action="store_true")
+    paper.add_argument("--field")
+    paper.add_argument("--limit", type=int)
+    paper.add_argument("--text-file")
+    paper.add_argument("--url")
+    model = sub.add_parser("model")
+    _add_common(model)
+    model.add_argument("target")
+    model.add_argument("--dataset", action="store_true")
+    model.add_argument("--search", action="store_true")
+    model.add_argument("--limit", type=int)
+    advisory = sub.add_parser("advisory")
+    _add_common(advisory)
+    advisory.add_argument("target")
+    scrutinize = sub.add_parser("scrutinize")
+    _add_common(scrutinize)
+    scrutinize.add_argument("target")
+    scrutinize.add_argument("--kind", choices=["auto", "text", "code", "csv", "pdf", "xlsx", "url"])
+    scrutinize.add_argument("--sarif")
+    scrutinize.add_argument("--fail-on", choices=["low", "medium", "high", "critical"])
     audit = sub.add_parser("audit"); _add_common(audit)
     audit.add_argument("path", nargs="?"); audit.add_argument("--sarif"); audit.add_argument("--limit", type=int)
     health_parser = sub.add_parser("health")
@@ -162,7 +189,30 @@ def _arguments(args: argparse.Namespace) -> dict:
             if getattr(args, key, None) is not None: result[key] = getattr(args, key)
         return result
     result = {}
-    if args.command == "inspect":
+    if args.command == "paper":
+        result["target"] = args.target
+        if args.discover:
+            result["mode"] = "discover"
+            if args.field is not None: result["field"] = args.field
+            if args.limit is not None: result["limit"] = args.limit
+        elif args.refs:
+            result["mode"] = "refs"
+            if args.limit is not None: result["limit"] = args.limit
+        elif args.cites:
+            result["mode"] = "cites"
+            if args.limit is not None: result["limit"] = args.limit
+        elif args.url is not None:
+            result["url"] = args.url
+    elif args.command == "model":
+        if args.search:
+            result.update(mode="search", query=args.target)
+            if args.limit is not None: result["limit"] = args.limit
+        else:
+            result["id"] = args.target
+        if args.dataset: result["kind"] = "dataset"
+    elif args.command == "advisory":
+        result["id"] = args.target
+    elif args.command == "inspect":
         repo = args.repo or (args.values[0] if args.values else None)
         if repo is not None: result["repo"] = repo
         if args.topic is not None: result["topic"] = args.topic
@@ -178,6 +228,7 @@ def _arguments(args: argparse.Namespace) -> dict:
             elif args.package is None:
                 result["target"] = args.values[0]
         if args.ecosystem is not None: result["ecosystem"] = args.ecosystem
+        if args.pkg_version is not None: result["version"] = args.pkg_version
     if args.privacy is not None: result["privacy"] = args.privacy
     return result
 
@@ -200,6 +251,13 @@ def _cli_command(exe: str, args: argparse.Namespace) -> list[str]:
             if value is not None: command += ["--" + key, str(value)]
         if args.target is not None: command += ["--target", args.target]
         command += args.values
+    elif args.command in {"paper", "model", "advisory", "scrutinize"}:
+        command.append(args.target)
+        for key in ("discover", "refs", "cites", "dataset", "search"):
+            if getattr(args, key, False): command.append("--" + key)
+        for key in ("field", "limit", "text_file", "url", "kind", "sarif", "fail_on", "privacy"):
+            value = getattr(args, key, None)
+            if value is not None: command += ["--" + key.replace("_", "-"), str(value)]
     elif args.command == "audit":
         if args.sarif is not None: command += ["--sarif", args.sarif]
         if args.limit is not None: command += ["--limit", str(args.limit)]
@@ -207,9 +265,9 @@ def _cli_command(exe: str, args: argparse.Namespace) -> list[str]:
         if args.path is not None: command.append(args.path)
     else:
         if args.repo is not None: command += ["--repo", args.repo]
-        for key in ("topic", "ecosystem", "package"):
+        for key in ("topic", "ecosystem", "package", "pkg_version", "genre"):
             value = getattr(args, key, None)
-            if value is not None: command += ["--" + key, value]
+            if value is not None: command += ["--" + key.replace("_", "-"), value]
         for value in getattr(args, "file", []): command += ["--file", value]
         if args.privacy is not None: command += ["--privacy", args.privacy]
         command += args.values
@@ -222,12 +280,18 @@ def main() -> int:
         data = health(url)
         if data is None: die("daemon unavailable")
         print(json.dumps(data, ensure_ascii=False)); return 0
-    status = health(url)
     html_report = args.command == "compare" and getattr(args, "html", None) is not None
-    cli_only = html_report or args.command == "audit"
+    cli_only = (
+        html_report or args.command in {"audit", "scrutinize"}
+        or (args.command == "paper" and (args.text_file or (args.discover and args.url)))
+        or (args.command == "verify" and args.genre is not None)
+    )
+    status = None if cli_only else health(url)
     if status is not None and not cli_only:
         if status.get("api_version") != 1: print("warning: daemon api_version is not 1; trying CLI fallback", file=sys.stderr)
-        else: return call_daemon(url, args.command, _arguments(args))
+        else:
+            method = {"paper": "verify_paper", "model": "verify_model", "advisory": "verify_advisory"}.get(args.command, args.command)
+            return call_daemon(url, method, _arguments(args))
     exe = binary()
     if not exe: die("daemon unavailable and mekiki binary was not found")
     try: return subprocess.run(_cli_command(exe, args), check=False).returncode

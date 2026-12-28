@@ -3,6 +3,7 @@ use crate::clients::{
 };
 use crate::config::Policy;
 use crate::scoring::{days_old, license_is_copyleft};
+use crate::security::validate_repo_slug;
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize};
 
@@ -125,15 +126,16 @@ fn typosquatting_candidate<'a>(input: &'a VerificationInput<'a>) -> &'a str {
     }
 }
 
+fn has_established_downloads(registry: &RegistryInfo) -> bool {
+    registry.exists
+        && (registry.downloads_total.is_some_and(|d| d >= 1_000_000)
+            || registry.downloads_recent.is_some_and(|d| d >= 50_000))
+}
+
 fn established_historical_package(input: &VerificationInput<'_>) -> bool {
-    let Some(registry) = input.registry.filter(|r| r.exists) else {
+    let Some(registry) = input.registry.filter(|r| has_established_downloads(r)) else {
         return false;
     };
-    let enough_downloads = registry.downloads_total.is_some_and(|d| d >= 1_000_000)
-        || registry.downloads_recent.is_some_and(|d| d >= 50_000);
-    if !enough_downloads {
-        return false;
-    }
     registry
         .created_at
         .as_deref()
@@ -193,11 +195,20 @@ pub fn evaluate_verification(input: VerificationInput<'_>) -> VerifyReport {
         .registry
         .is_some_and(|r| !r.exists && r.fetch_attempted);
     let repo_missing = !input.repo_lookup_failed
-        && !upstream_unavailable
+        && !input.offline
         && input.resolved_repo.is_some()
         && summary.is_none();
-    let has_positive = input.registry.is_some_and(|r| r.exists) || summary.is_some();
-    if registry_missing || repo_missing {
+    let registry_exists = input.registry.is_some_and(|r| r.exists);
+    let target = input.target.trim();
+    let repo_is_target = validate_repo_slug(target).is_ok()
+        && !input.registry.is_some_and(|registry| {
+            matches!(input.ecosystem, "npm" | "go" | "packagist")
+                && registry.package.eq_ignore_ascii_case(target)
+        });
+    let has_positive = registry_exists || summary.is_some();
+    let target_missing = (registry_missing && !(summary.is_some() && repo_is_target))
+        || (repo_missing && !registry_exists);
+    if target_missing {
         checks.push(check(
             "existence",
             VerifyStatus::Fail,
@@ -296,6 +307,22 @@ pub fn evaluate_verification(input: VerificationInput<'_>) -> VerifyReport {
         .and_then(|r| r.repo_url.as_deref())
         .and_then(github_repo_slug);
     match (pkg_slug, input.resolved_repo) {
+        (_, Some(b)) if registry_missing && summary.is_some() => {
+            checks.push(check(
+                "repository_backlink",
+                VerifyStatus::Warn,
+                format!("repository {b} exists but its registry package was not found"),
+            ));
+            flags.push("repo_link_mismatch".to_owned());
+        }
+        (_, Some(b)) if repo_missing && registry_exists => {
+            checks.push(check(
+                "repository_backlink",
+                VerifyStatus::Warn,
+                format!("registry package exists but repository {b} was not found"),
+            ));
+            flags.push("repo_link_mismatch".to_owned());
+        }
         (Some(a), Some(b)) if a.eq_ignore_ascii_case(b) => {
             checks.push(check(
                 "repository_backlink",
@@ -348,6 +375,16 @@ pub fn evaluate_verification(input: VerificationInput<'_>) -> VerifyReport {
         .and_then(|r| r.downloads_total.or(r.downloads_recent));
     let risk = &input.policy.risk;
     match (age_days, downloads) {
+        _ if input
+            .registry
+            .is_some_and(|r| r.created_at.is_none() && has_established_downloads(r)) =>
+        {
+            checks.push(check(
+                "slopsquatting",
+                VerifyStatus::Pass,
+                "established download volume; registry creation date unavailable",
+            ));
+        }
         (Some(age), Some(dl))
             if age <= risk.slopsquat_max_age_days && dl < risk.slopsquat_min_downloads =>
         {
@@ -481,13 +518,13 @@ pub fn evaluate_verification(input: VerificationInput<'_>) -> VerifyReport {
     if input.detail.is_some_and(|d| d.install_hook_present) {
         hooks.push("repository_install_hook".to_owned());
     }
-    if registry_missing || repo_missing || !has_positive {
+    if target_missing || !has_positive {
         checks.push(check(
             "install_hooks",
             VerifyStatus::Warn,
             "skipped: target does not exist or data unavailable",
         ));
-    } else if input.registry.is_none() && input.detail.is_none() {
+    } else if !registry_exists && input.detail.is_none() {
         checks.push(check(
             "install_hooks",
             VerifyStatus::Warn,
@@ -552,5 +589,143 @@ pub fn evaluate_verification(input: VerificationInput<'_>) -> VerifyReport {
         checks,
         risk_flags: flags,
         summary: summary_text,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status(report: &VerifyReport, check_name: &str) -> VerifyStatus {
+        report
+            .checks
+            .iter()
+            .find(|c| c.name == check_name)
+            .unwrap()
+            .status
+    }
+
+    #[test]
+    fn confirmed_repository_survives_missing_registry_package() {
+        let policy = Policy::default().unwrap();
+        let detail = RepoDetails {
+            summary: RepoSummary {
+                slug: "acme/project".into(),
+                ..RepoSummary::default()
+            },
+            install_hook_present: true,
+            ..RepoDetails::default()
+        };
+        for (target, package, expected) in [
+            ("acme/project", "project", VerifyStatus::Pass),
+            ("acme/old-name", "project", VerifyStatus::Pass),
+            ("project", "project", VerifyStatus::Fail),
+            ("acme/project", "acme/project", VerifyStatus::Fail),
+        ] {
+            let registry = RegistryInfo {
+                package: package.into(),
+                fetch_attempted: true,
+                ..RegistryInfo::default()
+            };
+            let report = evaluate_verification(VerificationInput {
+                target,
+                ecosystem: "npm",
+                resolved_repo: Some("acme/project"),
+                repo: None,
+                detail: Some(&detail),
+                registry: Some(&registry),
+                deps: None,
+                offline: false,
+                repo_lookup_failed: false,
+                policy: &policy,
+            });
+            assert_eq!(status(&report, "existence"), expected);
+            assert_eq!(status(&report, "repository_backlink"), VerifyStatus::Warn);
+            let has_flag = |name| report.risk_flags.iter().any(|flag| flag == name);
+            assert!(has_flag("repo_link_mismatch"));
+            if expected == VerifyStatus::Pass {
+                assert_eq!(report.status, VerifyStatus::Warn);
+                assert!(has_flag("install_hook_present"));
+                assert!(!has_flag("target_missing"));
+            } else {
+                assert!(has_flag("target_missing"));
+            }
+        }
+    }
+
+    #[test]
+    fn confirmed_registry_package_survives_missing_linked_repository() {
+        let policy = Policy::default().unwrap();
+        let registry = RegistryInfo {
+            exists: true,
+            fetch_attempted: true,
+            repo_url: Some("https://github.com/acme/project".into()),
+            install_hooks: vec!["postinstall".into()],
+            ..RegistryInfo::default()
+        };
+        let report = evaluate_verification(VerificationInput {
+            target: "project",
+            ecosystem: "npm",
+            resolved_repo: Some("acme/project"),
+            repo: None,
+            detail: None,
+            registry: Some(&registry),
+            deps: None,
+            offline: false,
+            repo_lookup_failed: false,
+            policy: &policy,
+        });
+        assert_eq!(report.status, VerifyStatus::Warn);
+        assert_eq!(status(&report, "existence"), VerifyStatus::Pass);
+        assert_eq!(status(&report, "repository_backlink"), VerifyStatus::Warn);
+        assert!(
+            report
+                .risk_flags
+                .iter()
+                .any(|flag| flag == "repo_link_mismatch")
+        );
+        assert!(
+            report
+                .risk_flags
+                .iter()
+                .any(|flag| flag == "install_hook_present")
+        );
+        assert!(
+            !report
+                .risk_flags
+                .iter()
+                .any(|flag| flag == "target_missing")
+        );
+    }
+
+    #[test]
+    fn established_download_volume_offsets_missing_creation_date() {
+        let policy = Policy::default().unwrap();
+        for (total, recent, expected) in [
+            (Some(1_000_000), None, VerifyStatus::Pass),
+            (Some(100), Some(50_000), VerifyStatus::Pass),
+            (Some(999_999), Some(49_999), VerifyStatus::Warn),
+        ] {
+            let registry = RegistryInfo {
+                exists: true,
+                fetch_attempted: true,
+                downloads_total: total,
+                downloads_recent: recent,
+                ..RegistryInfo::default()
+            };
+            let report = evaluate_verification(VerificationInput {
+                target: "@types/node",
+                ecosystem: "npm",
+                resolved_repo: None,
+                repo: None,
+                detail: None,
+                registry: Some(&registry),
+                deps: None,
+                offline: false,
+                repo_lookup_failed: false,
+                policy: &policy,
+            });
+            assert_eq!(status(&report, "slopsquatting"), expected);
+        }
     }
 }

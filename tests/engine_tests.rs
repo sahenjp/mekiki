@@ -19,6 +19,7 @@ fn offline_engine() -> Engine {
         privacy: PrivacyProfile::Offline,
         policy: Policy::default().unwrap(),
         search_url: None,
+        crawl_url: None,
         ca_bundle: None,
         cache_path: PathBuf::from(":memory:"),
         allow_unauth_github: true,
@@ -32,6 +33,7 @@ fn standard_engine_with_cache(cache: Arc<Cache>) -> Engine {
             privacy: PrivacyProfile::Standard,
             policy: Policy::default().unwrap(),
             search_url: None,
+            crawl_url: None,
             ca_bundle: None,
             cache_path: PathBuf::from(":memory:"),
             allow_unauth_github: true,
@@ -72,7 +74,7 @@ async fn mcp_initialize_notification_and_tools_list() {
     .await
     .unwrap();
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 7);
+    assert_eq!(tools.len(), 11);
     let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
     for expected in [
         "oss_discover",
@@ -82,6 +84,10 @@ async fn mcp_initialize_notification_and_tools_list() {
         "oss_alternatives",
         "oss_audit",
         "oss_scan_skill",
+        "oss_verify_paper",
+        "oss_scrutinize_artifact",
+        "oss_verify_model",
+        "oss_verify_advisory",
     ] {
         assert!(names.contains(&expected), "missing tool {expected}");
     }
@@ -90,7 +96,8 @@ async fn mcp_initialize_notification_and_tools_list() {
         assert_eq!(t["annotations"]["readOnlyHint"], true);
         assert_eq!(t["annotations"]["destructiveHint"], false);
         assert_eq!(t["annotations"]["idempotentHint"], true);
-        let expected_open_world = t["name"] != "oss_scan_skill";
+        let expected_open_world =
+            t["name"] != "oss_scan_skill" && t["name"] != "oss_scrutinize_artifact";
         assert_eq!(t["annotations"]["openWorldHint"], expected_open_world);
     }
 }
@@ -429,6 +436,7 @@ async fn engine_verify_package_auto_resolves_registry_github_repo_from_cache() {
             privacy: PrivacyProfile::Standard,
             policy: Policy::default().unwrap(),
             search_url: None,
+            crawl_url: None,
             ca_bundle: None,
             cache_path: PathBuf::from(":memory:"),
             allow_unauth_github: true,
@@ -847,7 +855,7 @@ async fn http_daemon_host_origin_auth_and_mcp() {
         .unwrap();
     assert_eq!(res.status(), 200);
     let body: Value = res.json().await.unwrap();
-    assert_eq!(body["result"]["tools"].as_array().unwrap().len(), 7);
+    assert_eq!(body["result"]["tools"].as_array().unwrap().len(), 11);
 
     // Non-POST on /mcp is rejected.
     let res = client.get(format!("{base}/mcp")).send().await.unwrap();
@@ -1275,7 +1283,7 @@ fn cli_parse_report() {
 fn cli_parse_setup() {
     let cli = Cli::try_parse_from(["mekiki", "setup"]).unwrap();
     match cli.command {
-        Command::Setup { client, hook } => {
+        Command::Setup { client, hook, .. } => {
             assert_eq!(client, "all");
             assert!(!hook);
         }
@@ -1284,7 +1292,7 @@ fn cli_parse_setup() {
 
     let cli = Cli::try_parse_from(["mekiki", "setup", "--client", "codex"]).unwrap();
     match cli.command {
-        Command::Setup { client, hook } => {
+        Command::Setup { client, hook, .. } => {
             assert_eq!(client, "codex");
             assert!(!hook);
         }
@@ -1294,7 +1302,7 @@ fn cli_parse_setup() {
     let cli =
         Cli::try_parse_from(["mekiki", "setup", "--client", "claude-code", "--hook"]).unwrap();
     match cli.command {
-        Command::Setup { client, hook } => {
+        Command::Setup { client, hook, .. } => {
             assert_eq!(client, "claude-code");
             assert!(hook);
         }
@@ -1671,4 +1679,150 @@ async fn mcp_oss_scan_skill_is_offline_inline_and_detects_injection() {
     .await
     .unwrap();
     assert_eq!(missing["result"]["isError"], true);
+}
+
+#[tokio::test]
+async fn mcp_compare_accepts_repo_shorthand_and_inspect_deduplicates_aliases() {
+    let engine = offline_engine();
+    let mut detail = RepoDetails::default();
+    detail.summary.slug = "owner/repo".into();
+    detail.summary.name = "repo".into();
+    engine
+        .cache()
+        .put(
+            "repo:owner/repo",
+            "github",
+            &serde_json::to_string(&detail).unwrap(),
+            None,
+            3600,
+        )
+        .unwrap();
+    let response = handle_request(
+        &engine,
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"oss_compare","arguments":{"repo":"owner/repo"}}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response["result"]["isError"], false, "{response}");
+    assert_eq!(
+        response["result"]["structuredContent"]["items"][0]["detail"]["summary"]["slug"],
+        "owner/repo"
+    );
+    let files: Vec<_> = (0..20).map(|n| format!("file{n}.md")).collect();
+    let result = handle_request(&engine,json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+        "params":{"name":"oss_inspect","arguments":{"repo":"owner/repo","file": files, "files": files}}})).await.unwrap();
+    assert!(
+        result["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("offline"),
+        "{result}"
+    );
+}
+
+#[tokio::test]
+async fn verify_registry_coverage_and_auto_detection() {
+    let engine = offline_engine();
+    let tools = handle_request(
+        &engine,
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+    )
+    .await
+    .unwrap();
+    let schema = |name: &str| {
+        &tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap()["inputSchema"]["properties"]
+    };
+    let manifest_types = &schema("oss_audit")["manifest_type"]["enum"];
+    assert_eq!(manifest_types.as_array().unwrap().len(), 25);
+    assert_eq!(
+        manifest_types,
+        &json!(mekiki::audit::supported_manifest_types())
+    );
+    let ecosystems = schema("oss_verify")["ecosystem"]["enum"]
+        .as_array()
+        .unwrap();
+    assert_eq!(ecosystems.len(), 16);
+    let verify = async |target: &str, eco: &str| {
+        engine
+            .verify(VerifyParams {
+                target: target.into(),
+                ecosystem: Some(eco.into()),
+                repo: None,
+                version: None,
+            })
+            .await
+            .unwrap()
+    };
+    for eco in ecosystems
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|e| *e != "auto")
+    {
+        let target = match eco {
+            "github" => "a/b",
+            "maven" => "org.example:lib",
+            _ => "example",
+        };
+        assert_eq!(verify(target, eco).await.ecosystem, eco);
+    }
+    for module in ["rsc.io/quote", "golang.org/x/text"] {
+        let r = verify(module, "auto").await;
+        assert_eq!(r.ecosystem, "go");
+        assert!(r.resolved_repo.is_none());
+    }
+    assert_eq!(verify("no-such-pkg", "auto").await.ecosystem, "unknown");
+    for eco in ["pub", "hex", "hackage"] {
+        let item = RegistryInfo {
+            ecosystem: eco.into(),
+            package: "demo".into(),
+            exists: true,
+            fetch_attempted: true,
+            ..Default::default()
+        };
+        engine
+            .cache()
+            .put(
+                &format!("registry:{eco}:demo"),
+                eco,
+                &serde_json::to_string(&item).unwrap(),
+                None,
+                3600,
+            )
+            .unwrap();
+        assert_eq!(verify("demo", "auto").await.ecosystem, eco);
+    }
+}
+
+#[tokio::test]
+async fn audit_isolates_invalid_packages_and_preserves_order() {
+    let engine = offline_engine();
+    let entries = ["valid", "bad name", "other"]
+        .into_iter()
+        .map(|package| mekiki::audit::AuditTarget {
+            ecosystem: "crates".into(),
+            package: package.into(),
+            version: None,
+        })
+        .collect();
+    let report = engine.audit("inline".into(), entries).await.unwrap();
+    assert_eq!(report.total, 3);
+    assert_eq!(report.failed, 1);
+    assert_eq!(report.results[1].status, VerifyStatus::Fail);
+    assert_eq!(report.results[1].checks[0].name, "validation");
+    assert_eq!(report.results[2].target, "other");
+}
+
+#[test]
+fn daemon_rejects_oversized_token_without_overwriting_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("daemon.token");
+    std::fs::write(&path, "a".repeat(4097)).unwrap();
+    assert!(mekiki::mcp::http::load_or_create_token(&path).is_err());
+    assert_eq!(std::fs::metadata(path).unwrap().len(), 4097);
 }

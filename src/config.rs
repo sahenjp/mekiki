@@ -201,6 +201,7 @@ pub struct RuntimeConfig {
     pub privacy: PrivacyProfile,
     pub policy: Policy,
     pub search_url: Option<String>,
+    pub crawl_url: Option<String>,
     pub ca_bundle: Option<PathBuf>,
     pub cache_path: PathBuf,
     pub allow_unauth_github: bool,
@@ -232,9 +233,14 @@ impl RuntimeConfig {
         } else {
             Policy::default()?
         };
-        let search_url = ["MEKIKI_SEARCH_URL", "RUSTXNG_URL", "SEARXNG_URL"]
-            .iter()
-            .find_map(|k| env::var(k).ok());
+        let first_url = |keys: &[&str]| {
+            keys.iter()
+                .filter_map(|key| env::var(key).ok())
+                .map(|s| s.trim().to_owned())
+                .find(|s| !s.is_empty())
+        };
+        let search_url = first_url(&["MEKIKI_SEARCH_URL", "RUSTXNG_URL", "SEARXNG_URL"]);
+        let crawl_url = first_url(&["MEKIKI_CRAWL_URL", "RUSTCRAWL_URL"]);
         let ca_bundle = env::var("MEKIKI_CA_BUNDLE")
             .ok()
             .map(|s| s.trim().to_owned())
@@ -255,6 +261,7 @@ impl RuntimeConfig {
             privacy,
             policy,
             search_url,
+            crawl_url,
             ca_bundle,
             cache_path,
             allow_unauth_github,

@@ -11,8 +11,12 @@ use thiserror::Error;
 pub mod depsdev;
 pub mod github;
 pub mod hn;
+pub mod huggingface;
+pub mod osv;
 pub mod registries;
+pub mod rustcrawl;
 pub mod rustxng;
+pub mod scholar;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RepoSummary {
     pub slug: String,
@@ -149,14 +153,18 @@ pub fn clean(value: &str, max: usize) -> (String, bool) {
     let s = sanitize_untrusted(value, max);
     (scrub_secrets(&s.text), s.injection_suspected)
 }
-type ClientPoolKey = (Option<String>, Option<PathBuf>);
+type ClientPoolKey = (Option<String>, Option<String>, Option<PathBuf>);
 type ClientPool = HashMap<ClientPoolKey, SafeHttpClient>;
 
 pub(crate) fn client(cfg: &RuntimeConfig) -> Result<SafeHttpClient, ClientError> {
     static CLIENTS: OnceLock<Mutex<ClientPool>> = OnceLock::new();
     const MAX_POOLED_CLIENTS: usize = 16;
 
-    let key: ClientPoolKey = (cfg.search_url.clone(), cfg.ca_bundle.clone());
+    let key: ClientPoolKey = (
+        cfg.search_url.clone(),
+        cfg.crawl_url.clone(),
+        cfg.ca_bundle.clone(),
+    );
     let pool = CLIENTS.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(client) = pool
         .lock()
@@ -167,14 +175,23 @@ pub(crate) fn client(cfg: &RuntimeConfig) -> Result<SafeHttpClient, ClientError>
         return Ok(client);
     }
 
-    let constructed =
-        SafeHttpClient::new_with_ca(cfg.search_url.as_deref(), cfg.ca_bundle.as_deref())?;
+    let origins: Vec<_> = [cfg.search_url.as_deref(), cfg.crawl_url.as_deref()]
+        .into_iter()
+        .flatten()
+        .collect();
+    let constructed = SafeHttpClient::new_with_origins(&origins, cfg.ca_bundle.as_deref())?;
     let mut clients = pool.lock().expect("client pool mutex poisoned");
     if !clients.contains_key(&key) && clients.len() >= MAX_POOLED_CLIENTS {
         clients.clear();
     }
     Ok(clients.entry(key).or_insert(constructed).clone())
 }
+fn check_outbound(cfg: &RuntimeConfig, value: &str) -> Result<(), ClientError> {
+    crate::security::validate_safe_arg(value, &cfg.policy.dlp)
+        .map(|_| ())
+        .map_err(|e| ClientError::Invalid(e.to_string()))
+}
+
 pub(crate) fn online(profile: PrivacyProfile) -> bool {
     profile != PrivacyProfile::Offline
 }

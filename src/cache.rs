@@ -29,6 +29,16 @@ pub struct Cache {
 const EXPIRED_PRUNE_GRACE_SECS: i64 = 7 * 24 * 60 * 60;
 const PRUNE_EVERY_PUTS: u64 = 32;
 const L1_CAPACITY: usize = 1024;
+fn scrub_json(value: &mut serde_json::Value) {
+    use serde_json::Value;
+    match value {
+        Value::String(s) => *s = scrub_secrets(s),
+        Value::Array(values) => values.iter_mut().for_each(scrub_json),
+        Value::Object(fields) => fields.values_mut().for_each(scrub_json),
+        _ => {}
+    }
+}
+
 impl Cache {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, CacheError> {
         if let Some(parent) = path.as_ref().parent()
@@ -172,7 +182,12 @@ impl Cache {
         let k = Self::normalize_key(key);
         let now = Self::now();
         let expires_at = now + ttl_secs;
-        let payload = scrub_secrets(payload);
+        let payload = if let Ok(mut value) = serde_json::from_str(payload) {
+            scrub_json(&mut value);
+            value.to_string()
+        } else {
+            scrub_secrets(payload)
+        };
         {
             let mut l1 = self.l1.write().expect("cache l1 lock poisoned");
             self.conn.lock().expect("cache mutex poisoned").execute("INSERT INTO entries(key,namespace,payload,etag,created_at,expires_at) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(key) DO UPDATE SET namespace=excluded.namespace,payload=excluded.payload,etag=excluded.etag,created_at=excluded.created_at,expires_at=excluded.expires_at",params![k,namespace,&payload,etag,now,expires_at])?;

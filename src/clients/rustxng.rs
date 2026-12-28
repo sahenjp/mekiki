@@ -11,9 +11,10 @@ pub struct SearchHit {
     pub extracted_slug: Option<String>,
 }
 
-fn search_engines() -> String {
-    let sanitized = std::env::var("MEKIKI_SEARCH_ENGINES")
-        .ok()
+fn search_engines(engines_override: Option<&str>) -> String {
+    let configured = std::env::var("MEKIKI_SEARCH_ENGINES").ok();
+    let sanitized = engines_override
+        .or(configured.as_deref())
         .map(|value| {
             value
                 .chars()
@@ -32,14 +33,38 @@ pub async fn search(
     language: Option<&str>,
     limit: usize,
 ) -> Result<Vec<SearchHit>, ClientError> {
-    let enabled = cfg.search_url.is_some()
+    search_with_engines(cfg, cache, query, language, None, limit).await
+}
+
+fn search_base(cfg: &RuntimeConfig) -> Option<&str> {
+    let base = cfg.search_url.as_deref()?.trim().trim_end_matches('/');
+    (!base.is_empty()
         && matches!(
             cfg.privacy,
             PrivacyProfile::Standard | PrivacyProfile::SelfHosted
-        );
-    if !enabled {
-        return Ok(Vec::new());
+        ))
+    .then_some(base)
+}
+
+pub async fn check_ready(cfg: &RuntimeConfig) -> Option<bool> {
+    let base = search_base(cfg)?;
+    let c = client(cfg).ok()?;
+    for path in ["/readyz", "/healthz"] {
+        if c.get_text(&format!("{base}{path}"), None).await.is_ok() {
+            return Some(true);
+        }
     }
+    Some(false)
+}
+
+pub async fn search_with_engines(
+    cfg: &RuntimeConfig,
+    cache: &Cache,
+    query: &str,
+    language: Option<&str>,
+    engines_override: Option<&str>,
+    limit: usize,
+) -> Result<Vec<SearchHit>, ClientError> {
     let effective = match language.map(str::trim).filter(|l| !l.is_empty()) {
         Some(l)
             if !query
@@ -50,19 +75,26 @@ pub async fn search(
         }
         _ => query.to_owned(),
     };
-    let key = format!("rustxng:{effective}:{limit}");
+    let engines = search_engines(engines_override);
+    let key = if engines == "github,hackernews,reddit" {
+        format!("rustxng:{effective}:{limit}")
+    } else {
+        format!("rustxng-engines:{engines}:{effective}:{limit}")
+    };
     if let Some(v) = parse_cached(cache, &key)? {
         return Ok(v);
     }
-    let base = cfg
-        .search_url
-        .as_deref()
-        .unwrap_or_default()
-        .trim_end_matches('/');
+    let Some(base) = search_base(cfg) else {
+        return Ok(Vec::new());
+    };
+    check_outbound(cfg, query)?;
+    if let Some(language) = language.filter(|l| !l.trim().is_empty()) {
+        check_outbound(cfg, language)?;
+    }
+    check_outbound(cfg, &engines)?;
     let url = format!(
-        "{base}/search?q={}&format=json&engines={}",
-        url_encode(&effective),
-        search_engines()
+        "{base}/search?q={}&format=json&engines={engines}",
+        url_encode(&effective)
     );
     let c = client(cfg)?;
     let body = c.get_json::<Value>(&url, None).await?;
@@ -88,10 +120,22 @@ pub async fn search(
                 .unwrap_or_default();
             let (snippet, _) = clean(snippet_raw, 1024);
             let (url, _) = clean(url, 2048);
-            let (engine, _) = clean(
-                r.get("engine").and_then(Value::as_str).unwrap_or_default(),
-                128,
-            );
+            let engine = r
+                .get("engine")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    r.get("engines")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .take(128)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                });
+            let engine = clean(&engine, 128).0;
             Some(SearchHit {
                 title,
                 url: url.clone(),
