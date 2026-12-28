@@ -2,9 +2,12 @@ mod closure;
 pub mod code_llm;
 pub mod corpus;
 pub mod figures;
+pub mod jats;
 pub mod pdf;
+pub mod reagents;
 pub mod spreadsheet;
 pub mod stats;
+pub mod tables;
 
 use crate::security::prompt_guard::{PromptFinding, PromptSeverity, scan_prompt_injection};
 use crate::verify::VerifyStatus;
@@ -406,6 +409,54 @@ pub fn scrutinize_text(source: &str, text: &str) -> ArtifactScrutinyReport {
     )
 }
 
+/// Audit a JATS/NLM article XML across paragraphs, tables, and reagents.
+pub fn scrutinize_jats(source: &str, xml: &str) -> ArtifactScrutinyReport {
+    let (report, _) = examine_jats(source, xml);
+    report
+}
+
+pub(crate) fn examine_jats(source: &str, xml: &str) -> (ArtifactScrutinyReport, jats::Article) {
+    let article = jats::parse_article(xml);
+    let prose = article.paragraphs.join("\n");
+    let (mut stats_checked, mut findings) = stats::scan_stat_claims(&prose);
+    for table in &article.tables {
+        let (checked, table_findings) = tables::scan_table(table);
+        stats_checked += checked;
+        findings.extend(table_findings);
+    }
+    let (reagent_checked, reagent_findings) =
+        reagents::scan_reagents(&article.paragraphs, &article.tables);
+    stats_checked += reagent_checked;
+    findings.extend(reagent_findings);
+    findings.extend(common_text_findings(&prose, ""));
+    let refs = extract_verifiable_refs(&prose);
+    let checks = vec![
+        "sha256".to_owned(),
+        "jats_parse".to_owned(),
+        "statcheck".to_owned(),
+        "grim".to_owned(),
+        "grimmer".to_owned(),
+        "percentage_closure".to_owned(),
+        "interval_closure".to_owned(),
+        "table_closure".to_owned(),
+        "reagent_forensics".to_owned(),
+        "llm_leakage".to_owned(),
+        "prompt_injection".to_owned(),
+        "secret_scrub".to_owned(),
+        "reference_extraction".to_owned(),
+    ];
+    let report = build_report(
+        source,
+        "jats",
+        sha256_hex(xml.as_bytes()),
+        checks,
+        findings,
+        refs,
+        stats_checked,
+    );
+    (report, article)
+}
+
 /// Audit a CSV/TSV table for numeric generation and duplication patterns.
 pub fn scrutinize_csv(source: &str, csv_text: &str) -> ArtifactScrutinyReport {
     spreadsheet::scrutinize_csv(source, csv_text)
@@ -680,6 +731,45 @@ mod tests {
                 .findings
                 .iter()
                 .any(|f| f.rule_id == "stat_decision_error")
+        );
+    }
+
+    #[test]
+    fn jats_combines_prose_tables_and_reagents() {
+        let xml = "<article><p>Effect was t(10) = 1.50, p = 0.02.</p>\
+                   <table-wrap><label>Table 1</label><table>\
+                   <thead><tr><th>Factor</th><th>OR (95% CI)</th></tr></thead>\
+                   <tbody><tr><td>Age</td><td>0.72 (1.20-1.80)</td></tr></tbody></table></table-wrap>\
+                   <table-wrap><label>Table S1</label><table>\
+                   <thead><tr><th>Gene</th><th>siRNA sequence</th></tr></thead>\
+                   <tbody><tr><td>TP53</td><td>ACTGGACTTAACGTACGATC</td></tr>\
+                   <tr><td>Negative control</td><td>ACTGGACTTAACGTACGATC</td></tr></tbody></table></table-wrap></article>";
+        let report = scrutinize_jats("paper.xml", xml);
+        assert_eq!(report.artifact_kind, "jats");
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "stat_decision_error")
+        );
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "stat_ratio_ci_bounds_impossible")
+        );
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "reagent_control_targets_gene")
+        );
+        let paper = apply_profile(report, ScrutinyProfile::Paper);
+        assert!(
+            paper
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "reagent_control_targets_gene")
         );
     }
 }

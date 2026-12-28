@@ -977,6 +977,7 @@ pub fn scrutinize_artifact_inline(
     let source = source.as_str();
     match kind {
         "text" => Ok(forensics::scrutinize_text(source, content)),
+        "jats" => Ok(forensics::scrutinize_jats(source, content)),
         "csv" => Ok(forensics::scrutinize_csv(source, content)),
         "code" => Ok(forensics::scrutinize_code(
             source,

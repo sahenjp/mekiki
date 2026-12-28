@@ -51,14 +51,14 @@ fn regexes() -> &'static ClosureRegexes {
 
 /// A reported value and the interval its printed precision allows.
 #[derive(Clone, Copy)]
-struct Reported {
-    value: f64,
-    lo: f64,
-    hi: f64,
+pub(crate) struct Reported {
+    pub(crate) value: f64,
+    pub(crate) lo: f64,
+    pub(crate) hi: f64,
 }
 
 impl Reported {
-    fn parse(raw: &str) -> Option<Self> {
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
         let value: f64 = raw.parse().ok().filter(|v: &f64| v.is_finite())?;
         let half = rounding_delta(raw) + 1e-9;
         Some(Self {

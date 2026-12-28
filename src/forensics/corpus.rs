@@ -72,6 +72,7 @@ fn kind_of(name: &str) -> Option<&'static str> {
         "pdf" => "pdf",
         "xlsx" => "xlsx",
         "csv" | "tsv" => "csv",
+        "xml" | "nxml" => "jats",
         "png" | "jpg" | "jpeg" | "tif" | "tiff" | "gif" | "bmp" | "webp" => "image",
         "py" | "r" | "jl" => "code",
         "txt" | "md" => "text",
@@ -145,6 +146,13 @@ fn examine(label: &str, bytes: &[u8]) -> Result<Examined, String> {
             super::image_report(label, bytes, Vec::new(), false)
         }
         "xlsx" => super::scrutinize_xlsx_bytes(label, bytes)?,
+        "jats" => {
+            let xml = text()?;
+            if !super::jats::is_article(xml) {
+                return Err("not a JATS article XML".to_owned());
+            }
+            super::scrutinize_jats(label, xml)
+        }
         "csv" => super::scrutinize_csv(label, text()?),
         "code" => super::scrutinize_code(label, label, text()?),
         _ => super::scrutinize_text(label, text()?),
@@ -241,9 +249,13 @@ pub fn scrutinize_corpus(
     );
     // An unreadable supported file means the directory was not fully examined.
     if verdict == VerifyStatus::Pass
-        && skipped
-            .iter()
-            .any(|s| kind_of(&s.file).is_some() && s.reason != "undecodable or tiny image")
+        && skipped.iter().any(|s| {
+            kind_of(&s.file).is_some()
+                && !matches!(
+                    s.reason.as_str(),
+                    "undecodable or tiny image" | "not a JATS article XML"
+                )
+        })
     {
         verdict = VerifyStatus::Warn;
     }

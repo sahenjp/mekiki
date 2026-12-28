@@ -128,9 +128,9 @@ impl Plane {
         let (w, h) = (2 * self.w, 2 * self.h);
         let mut px = Vec::with_capacity(w * h);
         for y in 0..h {
-            let (y0, y1) = (y / 2, ((y + 1) / 2).min(self.h - 1));
+            let (y0, y1) = (y / 2, y.div_ceil(2).min(self.h - 1));
             for x in 0..w {
-                let (x0, x1) = (x / 2, ((x + 1) / 2).min(self.w - 1));
+                let (x0, x1) = (x / 2, x.div_ceil(2).min(self.w - 1));
                 px.push(
                     0.25 * (self.at(x0, y0) + self.at(x1, y0) + self.at(x0, y1) + self.at(x1, y1)),
                 );

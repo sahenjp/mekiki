@@ -171,10 +171,12 @@ pub enum Command {
     /// Checks a local artifact offline or extracts a public page via RustCrawl.
     Scrutinize {
         target: String,
-        #[arg(long,default_value="auto",value_parser=["auto","text","csv","xlsx","pdf","code","image","url"])]
+        #[arg(long,default_value="auto",value_parser=["auto","text","jats","csv","xlsx","pdf","code","image","url"])]
         kind: String,
         #[arg(long,default_value="general",value_parser=["general","paper","supply-chain"])]
         profile: String,
+        #[arg(long, value_name = "PATH")]
+        gencode: Option<PathBuf>,
         #[arg(long)]
         sarif: Option<PathBuf>,
         #[arg(long,default_value="high",value_parser=["low","medium","high","critical"])]
@@ -660,17 +662,21 @@ pub async fn run() -> ExitCode {
             target,
             kind,
             profile,
+            gencode,
             sarif,
             fail_on,
         } => {
             scrutinize(
                 &engine,
                 target,
-                &kind,
-                &profile,
-                sarif.as_deref(),
-                &fail_on,
-                json,
+                ScrutinizeOptions {
+                    kind: &kind,
+                    profile: &profile,
+                    gencode: gencode.as_deref(),
+                    sarif: sarif.as_deref(),
+                    fail_on: &fail_on,
+                    json,
+                },
             )
             .await
         }
@@ -1991,7 +1997,44 @@ fn read_artifact(path: &std::path::Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn local_artifact(path: &std::path::Path, kind: &str) -> Result<ArtifactScrutinyReport, String> {
+fn verify_reagents_with_gencode(
+    gencode_path: &std::path::Path,
+    article: &forensics::jats::Article,
+) -> Result<Vec<forensics::ForensicFinding>, String> {
+    let read_error = |e: std::io::Error| format!("Cannot read GENCODE reference: {e}");
+    let meta = gencode_path.symlink_metadata().map_err(read_error)?;
+    if !meta.is_file() {
+        return Err("Expected a regular GENCODE FASTA file. Symlinks are refused".into());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(gencode_path).map_err(read_error)?;
+    if !file.metadata().map_err(read_error)?.is_file() {
+        return Err("Expected a regular GENCODE FASTA file".into());
+    }
+    let is_gz = gencode_path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("gz"));
+    if is_gz {
+        let reader = flate2::read::MultiGzDecoder::new(file);
+        forensics::reagents::verify_targets(&article.paragraphs, &article.tables, reader)
+            .map_err(read_error)
+    } else {
+        forensics::reagents::verify_targets(&article.paragraphs, &article.tables, file)
+            .map_err(read_error)
+    }
+}
+
+fn local_artifact(
+    path: &std::path::Path,
+    kind: &str,
+    gencode: Option<&std::path::Path>,
+) -> Result<ArtifactScrutinyReport, String> {
     let bytes = read_artifact(path)?;
     let source =
         crate::clients::clean(&path.file_name().unwrap_or_default().to_string_lossy(), 255).0;
@@ -2007,6 +2050,7 @@ fn local_artifact(path: &std::path::Path, kind: &str) -> Result<ArtifactScrutiny
             "pdf" => "pdf",
             "png" | "jpg" | "jpeg" | "tif" | "tiff" | "gif" | "bmp" | "webp" => "image",
             "csv" | "tsv" => "csv",
+            "xml" | "nxml" => "jats",
             "py" | "r" | "jl" => "code",
             _ => "text",
         }
@@ -2020,9 +2064,33 @@ fn local_artifact(path: &std::path::Path, kind: &str) -> Result<ArtifactScrutiny
         _ => {
             let text = std::str::from_utf8(&bytes).map_err(|_| "Expected UTF-8 text")?;
             Ok(match kind {
-                "csv" => forensics::scrutinize_csv(&source, text),
-                "code" => forensics::scrutinize_code(&source, &source, text),
-                _ => forensics::scrutinize_text(&source, text),
+                "jats" => {
+                    let (mut report, article) = forensics::examine_jats(&source, text);
+                    if let Some(ref_path) = gencode {
+                        let extra = verify_reagents_with_gencode(ref_path, &article)?;
+                        report.checks_run.push("reagent_gencode".to_owned());
+                        report = forensics::with_findings(report, extra);
+                    }
+                    report
+                }
+                "code" => {
+                    if gencode.is_some() {
+                        eprintln!("warning: --gencode only applies to JATS article XML files");
+                    }
+                    forensics::scrutinize_code(&source, &source, text)
+                }
+                "csv" => {
+                    if gencode.is_some() {
+                        eprintln!("warning: --gencode only applies to JATS article XML files");
+                    }
+                    forensics::scrutinize_csv(&source, text)
+                }
+                _ => {
+                    if gencode.is_some() {
+                        eprintln!("warning: --gencode only applies to JATS article XML files");
+                    }
+                    forensics::scrutinize_text(&source, text)
+                }
             })
         }
     }
@@ -2042,22 +2110,37 @@ fn render_findings(report: &ArtifactScrutinyReport) -> String {
     out
 }
 
-async fn scrutinize(
-    engine: &Engine,
-    target: String,
-    kind: &str,
-    profile: &str,
-    sarif: Option<&std::path::Path>,
-    fail_on: &str,
+struct ScrutinizeOptions<'a> {
+    kind: &'a str,
+    profile: &'a str,
+    gencode: Option<&'a std::path::Path>,
+    sarif: Option<&'a std::path::Path>,
+    fail_on: &'a str,
     json: bool,
-) -> ExitCode {
+}
+
+async fn scrutinize(engine: &Engine, target: String, opts: ScrutinizeOptions<'_>) -> ExitCode {
+    let ScrutinizeOptions {
+        kind,
+        profile,
+        gencode,
+        sarif,
+        fail_on,
+        json,
+    } = opts;
     let profile = forensics::ScrutinyProfile::parse(profile).unwrap_or_default();
     {
         let path = std::path::Path::new(&target);
         if crate::imozuru::is_imozuru_topic_dir(path) {
+            if gencode.is_some() {
+                eprintln!("warning: --gencode only applies to JATS article XML files");
+            }
             return scrutinize_imozuru(engine, path, profile, sarif, fail_on, json).await;
         }
         if path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            if gencode.is_some() {
+                eprintln!("warning: --gencode only applies to single JATS article XML files");
+            }
             return scrutinize_corpus(path, profile, sarif, fail_on, json);
         }
     }
@@ -2065,6 +2148,9 @@ async fn scrutinize(
     let local_report;
     let report = if kind == "url" || target.starts_with("http://") || target.starts_with("https://")
     {
+        if gencode.is_some() {
+            eprintln!("warning: --gencode only applies to local JATS article XML files");
+        }
         url_report = match engine
             .scrutinize_url(UrlScrutinyParams {
                 url: target,
@@ -2103,7 +2189,7 @@ async fn scrutinize(
         };
         report
     } else {
-        local_report = match local_artifact(std::path::Path::new(&target), kind) {
+        local_report = match local_artifact(std::path::Path::new(&target), kind, gencode) {
             Ok(r) => forensics::apply_profile(r, profile),
             Err(e) => return fail(&e),
         };

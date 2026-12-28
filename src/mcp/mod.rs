@@ -171,9 +171,9 @@ fn tools_list() -> Value {
             },
             {
                 "name":"oss_scrutinize_artifact",
-                "description":"Offline static forensic checks of inline text, CSV, code or base64 XLSX/PDF. Maximum 700 KiB of content. Labels only, no paths.",
+                "description":"Offline static forensic checks of inline text, JATS XML, CSV, code or base64 XLSX/PDF/image. Maximum 700 KiB of content. Labels only, no paths.",
                 "inputSchema":input_schema(json!({
-                    "kind":{"type":"string","enum":["text","csv","xlsx_base64","pdf_base64","image_base64","code"]},
+                    "kind":{"type":"string","enum":["text","jats","csv","xlsx_base64","pdf_base64","image_base64","code"]},
                     "content":{"type":"string","maxLength":MAX_INLINE},
                     "profile":{"type":"string","enum":["general","paper","supply-chain"]},
                     "source":{"type":"string"}, "filename":{"type":"string"}, "privacy":privacy
