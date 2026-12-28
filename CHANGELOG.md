@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+### Added
+
+- Scrutiny profiles (`mekiki scrutinize --profile general|paper|supply-chain`, `profile` on `oss_scrutinize_artifact`): `paper` leaves out credential findings and `supply-chain` keeps only injection, secret, active-content, and hidden-text findings. Suppressed rules are always listed in `suppressed_findings`, and a suppressed high-severity finding never yields `Pass` (JSON output contract v1.5.0).
+- Interval-aware closure checks (`src/forensics/closure.rs`): OR/HR/RR/IRR estimates against their 95% CI, log-scale CI asymmetry, CI versus reported p-value, AUC and C-index bounds, I2 from Q and df, and F1 from precision and recall. Every reported value is treated as the range its printed precision allows.
+- PDF text now goes through the same statistics checks as plain text.
+- PDF checks for hidden text (invisible render mode, white fill, micro fonts), graded high only when it addresses an automated reader or reviewer, and for the same plotted line reused at another position or scale.
+- Compressed object streams are expanded, so catalogs and actions inside them are examined.
+
+### Fixed
+
+- PDF names written without whitespace (`/Filter/FlateDecode`, `/S/JavaScript`) or with `#xx` escapes were not recognized, which skipped page content and let active content go unreported.
+- `pdf_open_action` no longer fires for plain page navigation, `pdf_white_rectangle_occlusion` requires the rectangle to cover drawn text, repeated masks and tiny images are informational, and the extra `%%EOF` of linearized files is accepted.
+- `llm_placeholder_text` no longer matches `[cited <date>]` references or `[reference]` table groups, and quoted model output in PDF papers about language models is reported as medium instead of high.
+- Reaching a PDF decoding or text limit is reported as `pdf_decode_limit_reached` instead of being silent.
+
 ## 2026.12.10
 
 ### Added

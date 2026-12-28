@@ -555,15 +555,20 @@ pub fn p_value_r(r: f64, df: f64) -> Option<f64> {
     p_value_t(t, df)
 }
 
-fn stat_line(text: &str, offset: usize) -> usize {
-    text.as_bytes()[..offset.min(text.len())]
-        .iter()
-        .filter(|b| **b == b'\n')
-        .count()
-        + 1
+/// Maps byte offsets to line numbers without rescanning the text per match.
+pub(crate) struct LineIndex(Vec<usize>);
+
+impl LineIndex {
+    pub(crate) fn new(text: &str) -> Self {
+        Self(text.match_indices('\n').map(|(i, _)| i).collect())
+    }
+
+    pub(crate) fn line(&self, offset: usize) -> usize {
+        self.0.partition_point(|&newline| newline < offset) + 1
+    }
 }
 
-fn rounding_delta(raw: &str) -> f64 {
+pub(crate) fn rounding_delta(raw: &str) -> f64 {
     let s = raw.trim().trim_start_matches(['+', '-']);
     let decimals = s.split_once('.').map(|(_, frac)| frac.len()).unwrap_or(0);
     let d = decimals.min(12) as i32;
@@ -660,7 +665,7 @@ struct StatFindingCtx<'a, 'b> {
 }
 
 fn evaluate_claim(
-    text: &str,
+    lines: &LineIndex,
     offset: usize,
     parts: &ClaimParts<'_>,
     findings: &mut Vec<ForensicFinding>,
@@ -697,7 +702,7 @@ fn evaluate_claim(
     }
     let p_lo = p_values.iter().copied().fold(f64::INFINITY, f64::min);
     let p_hi = p_values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let line = stat_line(text, offset);
+    let line = lines.line(offset);
     let alpha = 0.05;
 
     let Some(op_raw) = parts.p_op else {
@@ -876,6 +881,7 @@ fn pvalue_bound_finding(
 
 /// Parse APA-style test statistics and mean/percentage claims, then recompute them.
 pub fn scan_stat_claims(text: &str) -> (usize, Vec<ForensicFinding>) {
+    let lines = LineIndex::new(text);
     let re = stat_regexes();
     let mut findings = Vec::new();
     let mut checked = 0usize;
@@ -897,7 +903,7 @@ pub fn scan_stat_claims(text: &str) -> (usize, Vec<ForensicFinding>) {
             p_op: caps.get(3).map(|m| m.as_str()),
             p_raw: caps.get(4).map(|m| m.as_str()),
         };
-        if evaluate_claim(text, whole.start(), &parts, &mut findings) {
+        if evaluate_claim(&lines, whole.start(), &parts, &mut findings) {
             checked += 1;
         }
     }
@@ -919,7 +925,7 @@ pub fn scan_stat_claims(text: &str) -> (usize, Vec<ForensicFinding>) {
             p_op: caps.get(4).map(|m| m.as_str()),
             p_raw: caps.get(5).map(|m| m.as_str()),
         };
-        if evaluate_claim(text, whole.start(), &parts, &mut findings) {
+        if evaluate_claim(&lines, whole.start(), &parts, &mut findings) {
             checked += 1;
         }
     }
@@ -940,7 +946,7 @@ pub fn scan_stat_claims(text: &str) -> (usize, Vec<ForensicFinding>) {
             p_op: caps.get(3).map(|m| m.as_str()),
             p_raw: caps.get(4).map(|m| m.as_str()),
         };
-        if evaluate_claim(text, whole.start(), &parts, &mut findings) {
+        if evaluate_claim(&lines, whole.start(), &parts, &mut findings) {
             checked += 1;
         }
     }
@@ -961,7 +967,7 @@ pub fn scan_stat_claims(text: &str) -> (usize, Vec<ForensicFinding>) {
             p_op: caps.get(3).map(|m| m.as_str()),
             p_raw: caps.get(4).map(|m| m.as_str()),
         };
-        if evaluate_claim(text, whole.start(), &parts, &mut findings) {
+        if evaluate_claim(&lines, whole.start(), &parts, &mut findings) {
             checked += 1;
         }
     }
@@ -979,7 +985,7 @@ pub fn scan_stat_claims(text: &str) -> (usize, Vec<ForensicFinding>) {
             p_op: caps.get(2).map(|m| m.as_str()),
             p_raw: caps.get(3).map(|m| m.as_str()),
         };
-        if evaluate_claim(text, whole.start(), &parts, &mut findings) {
+        if evaluate_claim(&lines, whole.start(), &parts, &mut findings) {
             checked += 1;
         }
     }
@@ -998,7 +1004,7 @@ pub fn scan_stat_claims(text: &str) -> (usize, Vec<ForensicFinding>) {
         if let Some(result) = check_grimmer(n, mean_raw, sd_raw) {
             checked += 1;
             if !result.possible {
-                let line = stat_line(text, whole.start());
+                let line = lines.line(whole.start());
                 findings.push(ForensicFinding {
                     rule_id: "stat_grimmer_inconsistency".to_owned(),
                     category: "stats_closure".to_owned(),
@@ -1029,7 +1035,7 @@ pub fn scan_stat_claims(text: &str) -> (usize, Vec<ForensicFinding>) {
         if let Some(result) = check_grim(n, mean_raw) {
             checked += 1;
             if !result.possible {
-                let line = stat_line(text, whole.start());
+                let line = lines.line(whole.start());
                 findings.push(ForensicFinding {
                     rule_id: "stat_grim_inconsistency".to_owned(),
                     category: "stats_closure".to_owned(),
@@ -1068,7 +1074,7 @@ pub fn scan_stat_claims(text: &str) -> (usize, Vec<ForensicFinding>) {
         if let Some(possible) = check_percentage_closure(k, n, pct_raw) {
             checked += 1;
             if !possible {
-                let line = stat_line(text, whole.start());
+                let line = lines.line(whole.start());
                 let exact = if n > 0 {
                     100.0 * k as f64 / n as f64
                 } else {
@@ -1094,6 +1100,11 @@ pub fn scan_stat_claims(text: &str) -> (usize, Vec<ForensicFinding>) {
             }
         }
     }
+
+    let (closure_checked, closure_findings) =
+        crate::forensics::closure::scan_closure_claims(text, &lines);
+    checked += closure_checked;
+    findings.extend(closure_findings);
 
     (checked, findings)
 }

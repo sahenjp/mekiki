@@ -59,6 +59,7 @@ Beyond packages, the same discipline covers papers, numbers, models, and advisor
 $ mekiki paper 10.1038/s41586-020-2649-2   # retractions, errata, trial registration
 $ mekiki paper 10.1038/s41586-020-2649-2 --refs  # snowball the citation graph
 $ mekiki scrutinize ./table1.xlsx          # recompute the reported numbers
+$ mekiki scrutinize ./paper.pdf --profile paper  # statistics, hidden text, reused plots
 $ mekiki scrutinize ./research/topic       # audit a whole imozuru topic directory
 $ mekiki model openai/whisper-large-v3     # pickle risk and linked paper status
 $ mekiki advisory CVE-2021-44228           # verify an advisory ID directly

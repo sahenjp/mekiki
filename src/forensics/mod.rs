@@ -1,3 +1,4 @@
+mod closure;
 pub mod code_llm;
 pub mod pdf;
 pub mod spreadsheet;
@@ -10,6 +11,99 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 pub use code_llm::extract_verifiable_refs;
+
+/// Domain profile controlling which forensic rules are prioritized or kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ScrutinyProfile {
+    #[default]
+    General,
+    Paper,
+    SupplyChain,
+}
+
+impl ScrutinyProfile {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "general" | "all" => Some(Self::General),
+            "paper" | "science" | "academic" => Some(Self::Paper),
+            "supply-chain" | "supply_chain" | "security" => Some(Self::SupplyChain),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::General => "general",
+            Self::Paper => "paper",
+            Self::SupplyChain => "supply-chain",
+        }
+    }
+
+    fn allows_finding(self, finding: &ForensicFinding) -> bool {
+        match self {
+            Self::General => true,
+            Self::Paper => finding.rule_id != "secret_exposure",
+            Self::SupplyChain => {
+                finding.category == "prompt_injection"
+                    || matches!(
+                        finding.rule_id.as_str(),
+                        "secret_exposure"
+                            | "pdf_active_javascript"
+                            | "pdf_open_action"
+                            | "pdf_launch_action"
+                            | "pdf_embedded_file"
+                            | "pdf_hidden_text_layer"
+                    )
+            }
+        }
+    }
+}
+
+/// Narrows a report to a profile while disclosing every suppressed rule.
+pub fn apply_profile(
+    report: ArtifactScrutinyReport,
+    profile: ScrutinyProfile,
+) -> ArtifactScrutinyReport {
+    if profile == ScrutinyProfile::General {
+        return report;
+    }
+    let (kept, dropped): (Vec<_>, Vec<_>) = report
+        .findings
+        .into_iter()
+        .partition(|f| profile.allows_finding(f));
+    let mut suppressed = report.suppressed_findings;
+    for finding in &dropped {
+        *suppressed.entry(finding.rule_id.clone()).or_default() += 1;
+    }
+    let mut scoped = build_report(
+        &report.source,
+        &report.artifact_kind,
+        report.sha256,
+        report.checks_run,
+        kept,
+        report.extracted_refs,
+        report.stats_checked,
+    );
+    // A suppressed high-severity finding must never read as a clean pass.
+    if scoped.verdict == VerifyStatus::Pass
+        && dropped.iter().any(|f| f.severity >= ForensicSeverity::High)
+    {
+        scoped.verdict = VerifyStatus::Warn;
+        scoped.recommended_action = "review_findings".to_owned();
+        scoped.summary = scoped.summary.replace("verdict=PASS", "verdict=WARN");
+    }
+    if !dropped.is_empty() {
+        scoped.summary.push_str(&format!(
+            " Profile {} suppressed {} finding(s).",
+            profile.as_str(),
+            dropped.len()
+        ));
+    }
+    scoped.profile = profile;
+    scoped.suppressed_findings = suppressed;
+    scoped
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ForensicSeverity {
@@ -77,6 +171,10 @@ pub struct ArtifactScrutinyReport {
     pub extracted_refs: ExtractedRefs,
     pub stats_checked: usize,
     pub summary: String,
+    #[serde(default)]
+    pub profile: ScrutinyProfile,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub suppressed_findings: BTreeMap<String, usize>,
 }
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
@@ -218,6 +316,8 @@ pub(crate) fn build_report(
         extracted_refs,
         stats_checked,
         summary,
+        profile: ScrutinyProfile::General,
+        suppressed_findings: BTreeMap::new(),
     }
 }
 
@@ -229,6 +329,7 @@ pub fn scrutinize_text(source: &str, text: &str) -> ArtifactScrutinyReport {
         "grim".to_owned(),
         "grimmer".to_owned(),
         "percentage_closure".to_owned(),
+        "interval_closure".to_owned(),
         "llm_leakage".to_owned(),
         "prompt_injection".to_owned(),
         "secret_scrub".to_owned(),
@@ -394,6 +495,8 @@ pub fn render_forensic_sarif(report: &ArtifactScrutinyReport) -> serde_json::Val
                 "riskScore": report.risk_score,
                 "statsChecked": report.stats_checked,
                 "checksRun": report.checks_run,
+                "profile": report.profile.as_str(),
+                "suppressedFindings": report.suppressed_findings,
                 "extractedRefs": report.extracted_refs,
             },
         }],
@@ -481,5 +584,47 @@ mod tests {
         let results = sarif["runs"][0]["results"].as_array().expect("results");
         assert_eq!(results.len(), report.findings.len());
         assert!(!results.is_empty());
+    }
+
+    #[test]
+    fn scrutiny_profile_specializes_findings() {
+        let text = "t(10) = 1.50, p = 0.02. Token: ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        let base = scrutinize_text("mixed.txt", text);
+        let paper = apply_profile(base.clone(), ScrutinyProfile::Paper);
+        assert!(
+            paper
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "stat_decision_error")
+        );
+        assert!(
+            !paper
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "secret_exposure")
+        );
+        assert_eq!(paper.suppressed_findings["secret_exposure"], 1);
+        let leak = scrutinize_text("k.txt", "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789");
+        let leak = apply_profile(leak, ScrutinyProfile::Paper);
+        assert!(leak.findings.is_empty());
+        assert_eq!(leak.verdict, VerifyStatus::Warn);
+        let sarif = render_forensic_sarif(&leak);
+        assert_eq!(
+            sarif["runs"][0]["properties"]["suppressedFindings"]["secret_exposure"],
+            1
+        );
+        let supply = apply_profile(base, ScrutinyProfile::SupplyChain);
+        assert!(
+            supply
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "secret_exposure")
+        );
+        assert!(
+            !supply
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "stat_decision_error")
+        );
     }
 }

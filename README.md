@@ -60,6 +60,7 @@ $ mekiki audit Cargo.lock                            # 依存を一括監査
 $ mekiki paper 10.1038/s41586-020-2649-2   # 論文の撤回・正誤表・臨床試験を確認
 $ mekiki paper 10.1038/s41586-020-2649-2 --refs  # 引用文献を芋づる式にたどる
 $ mekiki scrutinize ./table1.xlsx          # 報告された数値を計算し直して検査
+$ mekiki scrutinize ./paper.pdf --profile paper  # 論文PDFの統計・隠しテキスト・図の使い回しを検査
 $ mekiki scrutinize ./research/topic       # imozuru の調査ディレクトリを一括検査
 $ mekiki model openai/whisper-large-v3     # モデルのpickle実行リスクと紐づく論文
 $ mekiki advisory CVE-2021-44228           # 脆弱性IDを直接検証

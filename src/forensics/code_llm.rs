@@ -61,7 +61,7 @@ fn llm_rules() -> &'static [LlmRule] {
             (
                 "llm_placeholder_text",
                 ForensicSeverity::Low,
-                r"(?i)\[(?:insert|add|cite|reference|fill\s+in|placeholder)[^\]]{0,80}\]|\blorem\s+ipsum\b|\[citation\s+needed\]",
+                r"(?i)\[(?:insert|add|cite|reference\s+(?:needed|here)|fill\s+in|placeholder)\b[^\]]{0,80}\]|\blorem\s+ipsum\b|\[citation\s+needed\]",
                 "Replace unfinished placeholder text before publication.",
             ),
         ];
@@ -407,6 +407,14 @@ pub fn scrutinize_code(source: &str, filename: &str, code: &str) -> ArtifactScru
 mod tests {
     use super::*;
     use crate::verify::VerifyStatus;
+
+    #[test]
+    fn placeholder_rule_ignores_citation_dates_and_reference_groups() {
+        let count = |text: &str| scan_llm_leakage(text, "").len();
+        assert_eq!(count("SEER [cited 2025 Jan 30]. Women 1.00 [reference]"), 0);
+        assert_eq!(count("As shown before [insert citation here]."), 1);
+        assert_eq!(count("As shown before [reference needed]."), 1);
+    }
 
     #[test]
     fn reference_extraction_finds_all_classes() {

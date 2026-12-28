@@ -84,6 +84,7 @@ Deterministic offline scrutiny of a stats block, spreadsheet, PDF, code file, or
 ```console
 $ mekiki scrutinize ./table1.xlsx
 $ mekiki scrutinize ./results.pdf --sarif scrutiny.sarif
+$ mekiki scrutinize ./paper.pdf --profile paper
 $ mekiki scrutinize https://arxiv.org/abs/1706.03762
 $ mekiki scrutinize ./analysis.py --kind code
 ```
@@ -92,9 +93,12 @@ What it checks, by family:
 
 - reported means, dispersions, and test statistics are recomputed from the reported ingredients and compared against the printed values (GRIM, GRIMMER, statcheck-style)
 - XLSX hidden sheets, formula and cached-value disagreements, and external references
-- PDF object and stream structure, incremental updates, embedded files, and launch actions
+- OR, HR, RR, and AUC against their confidence intervals and p-values, I2 against Q, and F1 against precision and recall
+- PDF object and stream structure, incremental updates, embedded files, and launch actions, plus hidden text, covered text, and reused plot lines
 - identifiers recoverable from code and generated text (DOI, arXiv ID, NCT ID, CVE, GHSA, `owner/repo`)
 - injected instructions inside LLM output, reported as findings rather than followed
+
+`--profile paper` leaves out credential findings, and `--profile supply-chain` keeps only injection, secret, active-content, and hidden-text findings. The report always lists what a profile suppressed. The default, `general`, reports everything.
 
 Every finding carries a `rule_id`, a `category`, a `severity` (`info`, `low`, `medium`, `high`, `critical`), a `location`, structured `evidence`, and a `remediation`. With `--sarif` the result is also emitted as SARIF 2.1.0, and `partialFingerprints.artifact` pins each finding to the exact SHA-256 of the bytes examined.
 

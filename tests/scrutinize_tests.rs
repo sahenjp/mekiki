@@ -187,6 +187,29 @@ async fn mcp_compare_accepts_repo_shorthand() {
 }
 
 #[tokio::test]
+async fn mcp_scrutinize_profile_discloses_suppression_and_rejects_unknown_values() {
+    let engine = offline_engine();
+    let content = "token ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    let result = call_tool(
+        &engine,
+        "oss_scrutinize_artifact",
+        json!({"kind": "text", "content": content, "profile": "paper"}),
+    )
+    .await;
+    let report = &result["structuredContent"];
+    assert_eq!(report["profile"], "paper", "{result}");
+    assert_eq!(report["verdict"], "Warn");
+    assert_eq!(report["suppressed_findings"]["secret_exposure"], 1);
+    let result = call_tool(
+        &engine,
+        "oss_scrutinize_artifact",
+        json!({"kind": "text", "content": content, "profile": "papre"}),
+    )
+    .await;
+    assert_eq!(result["isError"], true, "{result}");
+}
+
+#[tokio::test]
 async fn mcp_scrutinize_artifact_detects_text_csv_code_xlsx_and_pdf_issues() {
     let engine = offline_engine();
 
