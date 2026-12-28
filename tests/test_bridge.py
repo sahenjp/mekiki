@@ -64,6 +64,106 @@ def _make_fake_binary(directory: pathlib.Path) -> pathlib.Path:
 
 
 class BridgeTests(unittest.TestCase):
+    def test_binary_ignores_cwd_builds(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch.object(bridge.shutil, "which", return_value=None):
+            root = pathlib.Path(td)
+            for profile in ("debug", "release"):
+                directory = root / "target" / profile
+                directory.mkdir(parents=True)
+                (directory / ("mekiki.exe" if os.name == "nt" else "mekiki")).touch()
+            with mock.patch.object(bridge, "__file__", str(root / "trusted/a/b/c/d.py")):
+                previous = os.getcwd()
+                try:
+                    os.chdir(root)
+                    self.assertIsNone(bridge.binary())
+                finally:
+                    os.chdir(previous)
+
+    def test_daemon_bypasses_proxy_and_blocks_redirect(self):
+        def redirect(handler):
+            handler.send_response(302)
+            handler.send_header("Location", "/leak")
+            handler.end_headers()
+
+        with server() as (_, url), mock.patch.dict(os.environ, {"http_proxy": "http://127.0.0.1:1",
+                                                               "no_proxy": ""}, clear=True), \
+                mock.patch.object(bridge.urllib.request, "proxy_bypass", return_value=False):
+            self.assertEqual(bridge.health(url), Handler.health_payload)
+            with mock.patch.object(Handler, "do_POST", redirect), mock.patch.object(Handler, "do_GET") as get, \
+                    self.assertRaises(bridge.urllib.error.HTTPError) as error:
+                bridge.request(url + "/mcp", "POST", b"{}", {"Authorization": "Bearer test"})
+            self.assertEqual(error.exception.code, 302)
+            error.exception.close()
+            get.assert_not_called()
+
+    def test_invalid_privacy_before_transport(self):
+        for value in ("offine", "off\u200bline"):
+            with mock.patch.dict(os.environ, {"MEKIKI_PRIVACY": value}), \
+                    mock.patch.object(sys, "argv", ["bridge", "discover", "x"]), \
+                    mock.patch.object(bridge, "health") as health, contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit):
+                bridge.main()
+            health.assert_not_called()
+
+    def test_response_limit(self):
+        with mock.patch.object(bridge, "MAX_DAEMON_BYTES", 2):
+            self.assertEqual(bridge._read_json(io.BytesIO(b"{}")), {})
+            with self.assertRaisesRegex(ValueError, "size limit"):
+                bridge._read_json(io.BytesIO(b"{} "))
+
+    def test_deep_daemon_json_is_rejected(self):
+        literal = '"[{' * 5000
+        self.assertEqual(bridge._decode_json(json.dumps(literal)), literal)
+        nested = b"[" * 5000 + b"]" * 5000
+        with mock.patch.object(bridge, "request", return_value=io.BytesIO(nested)), \
+                mock.patch.object(bridge, "token", return_value="token"), \
+                contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+            bridge.call_daemon(bridge.DEFAULT_URL, "discover", {})
+        self.assertIn("invalid daemon response", err.getvalue())
+
+    def test_invalid_envelopes(self):
+        for payload in ({}, {"result": None}, [], None, {"jsonrpc": "2.0", "id": 1, "result": None},
+                        {"jsonrpc": "2.0", "id": 1, "result": {}},
+                        {"jsonrpc": "2.0", "id": 1, "result": {"structuredContent": None}},
+                        {"jsonrpc": "2.0", "id": 2, "result": {"content": []}}):
+            with self.subTest(payload=payload), contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertNotEqual(bridge._daemon_output(payload), 0)
+                self.assertIn("invalid daemon", err.getvalue())
+
+    def test_positional_flags_are_data(self):
+        parser = bridge.make_parser()
+        for command in ("discover", "alternatives", "compare", "verify", "inspect", "paper",
+                        "model", "advisory", "scrutinize", "audit"):
+            args = parser.parse_args([command, "--json", "--", "--privacy=standard"])
+            self.assertEqual(bridge._cli_command("mekiki", args),
+                             ["mekiki", command, "--json", "--", "--privacy=standard"])
+
+    def test_auto_verify_skips_daemon(self):
+        with mock.patch.object(sys, "argv", ["bridge", "verify", "10.1234/example"]), \
+                mock.patch.object(bridge, "health") as health, \
+                mock.patch.object(bridge, "binary", return_value="mekiki"), \
+                mock.patch.object(subprocess, "run") as run:
+            bridge.main()
+            health.assert_not_called()
+            run.assert_called_once_with(["mekiki", "verify", "--", "10.1234/example"], check=False)
+
+    def test_conflicting_paper_modes(self):
+        for flags in (["--refs", "--cites"], ["--discover", "--url", "https://example.org"]):
+            with mock.patch.object(sys, "argv", ["bridge", "paper", "x", *flags]), \
+                    mock.patch.object(bridge, "health") as health, contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit) as error:
+                bridge.main()
+            self.assertEqual(error.exception.code, 2)
+            health.assert_not_called()
+
+    def test_scrutinize_options(self):
+        for kind, profile in (("jats", "paper"), ("image", "supply-chain")):
+            options = ["--kind", kind, "--profile", profile, "--gencode", "reference"]
+            args = bridge.make_parser().parse_args(["scrutinize", "file", *options])
+            self.assertEqual(bridge._cli_command("mekiki", args),
+                             ["mekiki", "scrutinize", *options, "--", "file"])
+
     def test_token_path_follows_platform_defaults(self):
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
@@ -127,7 +227,7 @@ class BridgeTests(unittest.TestCase):
                 env = dict(os.environ, MEKIKI_DAEMON_URL=url, MEKIKI_BIN=str(script), OUT=str(out))
                 result = subprocess.run([sys.executable, str(BRIDGE), "discover", "--query", "x", "--json"], env=env, text=True, capture_output=True)
             self.assertEqual(result.returncode, 0)
-            self.assertEqual(json.loads(out.read_text()), ["discover", "--query", "x", "--json"])
+            self.assertEqual(json.loads(out.read_text()), ["discover", "--query", "x", "--json", "--"])
             Handler.health_payload = {"api_version": 1, "status": "ok"}
 
     def test_verify_daemon_positional_package_uses_target(self):
@@ -171,7 +271,7 @@ class BridgeTests(unittest.TestCase):
                 env = dict(os.environ, MEKIKI_DAEMON_URL=url, MEKIKI_BIN=str(script), OUT=str(out))
                 result = subprocess.run([sys.executable, str(BRIDGE), "compare", "--repo", "a/b", "--html", report, "--json"], env=env, text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(json.loads(out.read_text()), ["compare", "--repo", "a/b", "--html", report, "--json"])
+            self.assertEqual(json.loads(out.read_text()), ["compare", "--repo", "a/b", "--html", report, "--json", "--"])
 
     def test_scrutiny_daemon_calls(self):
         cases = [
@@ -184,7 +284,8 @@ class BridgeTests(unittest.TestCase):
              {"query": "speech", "mode": "search", "limit": 4}),
             (["advisory", "CVE-2024-1234", "--privacy", "offline"], "oss_verify_advisory",
              {"id": "CVE-2024-1234", "privacy": "offline"}),
-            (["verify", "abc", "--pkg-version", "1.2.3"], "oss_verify", {"target": "abc", "version": "1.2.3"}),
+            (["verify", "abc", "--ecosystem", "npm", "--pkg-version", "1.2.3"], "oss_verify",
+             {"target": "abc", "ecosystem": "npm", "version": "1.2.3"}),
         ]
         with tempfile.TemporaryDirectory() as td, server() as (_, url):
             token = pathlib.Path(td) / "token"
@@ -198,26 +299,26 @@ class BridgeTests(unittest.TestCase):
 
     def test_local_scrutiny_never_calls_daemon(self):
         for argv in (["scrutinize", "data.csv", "--kind", "csv", "--sarif", "out.sarif", "--fail-on", "medium"],
-                     ["paper", "10.1234/abc", "--text-file", "draft.txt", "--privacy", "offline"]):
+                     ["paper", "10.1234/abc", "--privacy", "offline", "--text-file", "draft.txt"]):
             with mock.patch.object(sys, "argv", ["bridge", *argv]), mock.patch.object(bridge, "health") as health, \
                     mock.patch.object(bridge, "binary", return_value="mekiki"), mock.patch.object(subprocess, "run") as run:
                 run.return_value.returncode = 2
                 self.assertEqual(bridge.main(), 2)
                 health.assert_not_called()
-                run.assert_called_once_with(["mekiki", *argv], check=False)
+                run.assert_called_once_with(["mekiki", argv[0], *argv[2:], "--", argv[1]], check=False)
 
     def test_cli_argument_forwarding(self):
         cases = [
-            (["paper", "topic", "--discover", "--limit", "4"], ["paper", "topic", "--discover", "--limit", "4"]),
-            (["model", "org/item", "--dataset"], ["model", "org/item", "--dataset"]),
-            (["advisory", "GO-2024-1234"], ["advisory", "GO-2024-1234"]),
-            (["discover", "--language", "Rust", "q"], ["discover", "--language", "Rust", "q"]),
-            (["compare", "--repo", "a/b", "c/d", "--profile", "fast"], ["compare", "--repo", "a/b", "--profile", "fast", "c/d"]),
-            (["compare", "--repo", "a/b", "--html", "report.html"], ["compare", "--repo", "a/b", "--html", "report.html"]),
-            (["alternatives", "--target", "a/b", "--language", "Rust", "--limit", "5"], ["alternatives", "--language", "Rust", "--limit", "5", "--target", "a/b"]),
-            (["alternatives", "a/b", "--profile", "fast"], ["alternatives", "--profile", "fast", "a/b"]),
-            (["inspect", "--repo", "a/b", "--topic", "x", "--file", "a", "--file", "b"], ["inspect", "--repo", "a/b", "--topic", "x", "--file", "a", "--file", "b"]),
-            (["verify", "a/b", "--ecosystem", "cargo", "--package", "pkg"], ["verify", "--ecosystem", "cargo", "--package", "pkg", "a/b"]),
+            (["paper", "topic", "--discover", "--limit", "4"], ["paper", "--discover", "--limit", "4", "--", "topic"]),
+            (["model", "org/item", "--dataset"], ["model", "--dataset", "--", "org/item"]),
+            (["advisory", "GO-2024-1234"], ["advisory", "--", "GO-2024-1234"]),
+            (["discover", "--language", "Rust", "q"], ["discover", "--language", "Rust", "--", "q"]),
+            (["compare", "--repo", "a/b", "c/d", "--profile", "fast"], ["compare", "--repo", "a/b", "--profile", "fast", "--", "c/d"]),
+            (["compare", "--repo", "a/b", "--html", "report.html"], ["compare", "--repo", "a/b", "--html", "report.html", "--"]),
+            (["alternatives", "--target", "a/b", "--language", "Rust", "--limit", "5"], ["alternatives", "--target", "a/b", "--language", "Rust", "--limit", "5", "--"]),
+            (["alternatives", "a/b", "--profile", "fast"], ["alternatives", "--profile", "fast", "--", "a/b"]),
+            (["inspect", "--repo", "a/b", "--topic", "x", "--file", "a", "--file", "b"], ["inspect", "--repo", "a/b", "--topic", "x", "--file", "a", "--file", "b", "--"]),
+            (["verify", "a/b", "--ecosystem", "cargo", "--package", "pkg"], ["verify", "--ecosystem", "cargo", "--package", "pkg", "--", "a/b"]),
         ]
         with tempfile.TemporaryDirectory() as td:
             out = pathlib.Path(td) / "args.json"; script = _make_fake_binary(pathlib.Path(td))
@@ -248,7 +349,7 @@ class BridgeAuditTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(
                 json.loads(out.read_text()),
-                ["audit", "--sarif", str(sarif), "--limit", "7", "--privacy", "offline", str(manifest), "--json"],
+                ["audit", "--privacy", "offline", "--sarif", str(sarif), "--limit", "7", "--json", "--", str(manifest)],
             )
 
     def test_audit_cli_argument_forwarding_without_sarif(self):
@@ -264,7 +365,7 @@ class BridgeAuditTests(unittest.TestCase):
                 capture_output=True,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(json.loads(out.read_text()), ["audit", "--limit", "3", "Cargo.lock"])
+            self.assertEqual(json.loads(out.read_text()), ["audit", "--limit", "3", "--", "Cargo.lock"])
 
 
 DICT_SCRIPT = ROOT / "scripts/update_typosquat_dicts.py"

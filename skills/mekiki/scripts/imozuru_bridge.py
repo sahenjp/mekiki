@@ -92,6 +92,13 @@ def export(data, query, round_number):
             return
         for slug in values.get("github_slugs", []):
             github(slug)
+        pmids = values.get("pmids", [])
+        if not isinstance(pmids, list):
+            raise ValueError("invalid pmids")
+        for pmid in pmids:
+            if not isinstance(pmid, str) or not re.fullmatch(r"[0-9]{1,9}", pmid):
+                raise ValueError("invalid pmid")
+            emit(pmid, f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/")
         for key, pattern, prefix in REF_SOURCES:
             for value in values.get(key, []):
                 if not isinstance(value, str) or not pattern.fullmatch(value):
@@ -140,12 +147,18 @@ def export(data, query, round_number):
         for entry in data.get("clinical_trials", []):
             trial(entry)
         forensics(data)
-    elif "artifact" in data:
-        info = data["artifact"]
-        if isinstance(info, dict):
+    elif "artifact" in data or "artifacts" in data:
+        artifacts = data.get("artifacts", [data.get("artifact")])
+        if not isinstance(artifacts, list):
+            raise ValueError("invalid artifacts")
+        for info in artifacts:
+            if info is None and "artifacts" not in data:
+                continue
+            if not isinstance(info, dict):
+                raise ValueError("invalid artifact")
             slug = hf_slug(str(info.get("id") or ""))
             if slug:
-                section = "datasets" if str(info.get("kind", "")).lower() == "dataset" else ""
+                section = "datasets" if str(info.get("kind", data.get("kind", ""))).lower() == "dataset" else ""
                 emit(slug, "https://huggingface.co/" + (section + "/" if section else "") + slug)
         for entry in data.get("linked_papers", []):
             paper(entry)
@@ -172,6 +185,18 @@ def export(data, query, round_number):
             "query": query, "hits": list(hits.values())}
 
 
+def trim_link(url):
+    extra = url.count(")") - url.count("(")
+    end = len(url)
+    while end:
+        if url[end - 1] == ")" and extra > 0:
+            extra -= 1
+        elif url[end - 1] not in ".,;。]":
+            break
+        end -= 1
+    return url[:end]
+
+
 def scan(lines, text=False):
     result = {key: [] for key in EXTENDED_KEYS}
     seen = set()
@@ -184,7 +209,7 @@ def scan(lines, text=False):
             continue
         if text:
             links = re.findall(r"""https?://[^\s<>"']+""", line)
-            row = {"hits": [{"url": u.rstrip(".,;)。]")} for u in links]}
+            row = {"hits": [{"url": trim_link(u)} for u in links]}
         else:
             row = json.loads(line)
         hits = row.get("hits", [row] if "url" in row else None)

@@ -4,6 +4,8 @@ from __future__ import annotations
 import argparse, json, math, os, shutil, subprocess, sys, urllib.error, urllib.parse, urllib.request
 from pathlib import Path
 
+MAX_DAEMON_DEPTH = 128
+MAX_DAEMON_BYTES = 16 * 1024 * 1024
 DEFAULT_URL = "http://127.0.0.1:18790"
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
@@ -20,16 +22,46 @@ def daemon_url() -> str:
         die("daemon URL must be localhost")
     return raw
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+def _decode_json(text):
+    # Python's decoder recursion limit varies by interpreter and platform.
+    depth = 0
+    quoted = escaped = False
+    for char in text:
+        if escaped:
+            escaped = False
+        elif quoted and char == "\\":
+            escaped = True
+        elif char == '"':
+            quoted = not quoted
+        elif not quoted and char in "[{":
+            depth += 1
+            if depth > MAX_DAEMON_DEPTH:
+                raise ValueError("daemon JSON exceeds nesting limit")
+        elif not quoted and char in "]}":
+            depth -= 1
+    return json.loads(text)
+
+def _read_json(response):
+    body = response.read(MAX_DAEMON_BYTES + 1)
+    if len(body) > MAX_DAEMON_BYTES:
+        raise ValueError("daemon response exceeds size limit")
+    return _decode_json(body.decode("utf-8"))
+
 def request(url: str, method: str = "GET", body: bytes | None = None, headers: dict[str, str] | None = None, timeout: float = 1.0):
     req = urllib.request.Request(url, data=body, headers=headers or {}, method=method)
-    return urllib.request.urlopen(req, timeout=timeout)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
+    return opener.open(req, timeout=timeout)
 
 def health(url: str) -> dict | None:
     try:
         with request(url + "/healthz") as response:
-            data = json.loads(response.read().decode("utf-8"))
+            data = _read_json(response)
             return data if isinstance(data, dict) else None
-    except (OSError, urllib.error.URLError, ValueError):
+    except (OSError, urllib.error.URLError, ValueError, RecursionError):
         return None
 
 def _is_windows() -> bool:
@@ -64,34 +96,41 @@ def binary() -> str | None:
         shutil.which("mekiki"),
         str(root / "target" / "release" / exe),
         str(root / "target" / "debug" / exe),
-        str(Path("target") / "release" / exe),
-        str(Path("target") / "debug" / exe),
     ]
-    # Treat the environment override like the repository-relative candidates:
-    # an absolute path is useful only when it actually points at a binary.
-    return next((p for p in choices if p and os.path.exists(p)), None)
+    return next((p for p in choices if p and Path(p).is_absolute() and Path(p).is_file()), None)
 
-def _daemon_output(payload: dict) -> int:
-    if payload.get("error") is not None:
-        print(json.dumps(payload["error"], ensure_ascii=False), file=sys.stderr)
+def _daemon_output(payload: object) -> int:
+    if (not isinstance(payload, dict) or payload.get("jsonrpc") != "2.0"
+            or type(payload.get("id")) is not int or payload["id"] != 1
+            or ("error" in payload) == ("result" in payload)):
+        print("invalid daemon JSON-RPC envelope", file=sys.stderr)
         return 1
-    result = payload.get("result")
-    if not isinstance(result, dict):
-        print(json.dumps(payload, ensure_ascii=False))
-        return 0
+    if "error" in payload:
+        print("daemon JSON-RPC error:", json.dumps(payload["error"], ensure_ascii=False), file=sys.stderr)
+        return 1
+    result = payload["result"]
+    if not isinstance(result, dict) or not isinstance(result.get("isError", False), bool):
+        print("invalid daemon JSON-RPC result", file=sys.stderr)
+        return 1
     if result.get("isError") is True:
         content = result.get("content")
         print(json.dumps(content if content is not None else result, ensure_ascii=False), file=sys.stderr)
         return 1
     if "structuredContent" in result:
+        if not isinstance(result["structuredContent"], dict):
+            print("invalid daemon structured content", file=sys.stderr)
+            return 1
         print(json.dumps(result["structuredContent"], ensure_ascii=False))
         return 0
-    content = result.get("content", [])
-    texts = [item.get("text") for item in content if isinstance(item, dict) and isinstance(item.get("text"), str)] if isinstance(content, list) else []
+    content = result.get("content")
+    if not isinstance(content, list) or not all(isinstance(item, dict) for item in content):
+        print("invalid daemon result content", file=sys.stderr)
+        return 1
+    texts = [item.get("text") for item in content if isinstance(item.get("text"), str)]
     if len(texts) == 1:
         try:
-            print(json.dumps(json.loads(texts[0]), ensure_ascii=False))
-        except ValueError:
+            print(json.dumps(_decode_json(texts[0]), ensure_ascii=False))
+        except json.JSONDecodeError:
             print(json.dumps(texts[0], ensure_ascii=False))
     else:
         print(json.dumps(content, ensure_ascii=False))
@@ -115,15 +154,23 @@ def call_daemon(url: str, method: str, arguments: dict) -> int:
     headers = {"Content-Type": "application/json", "Authorization": "Bearer " + auth}
     try:
         with request(url + "/mcp", "POST", payload, headers, _daemon_timeout()) as response:
-            return _daemon_output(json.loads(response.read().decode("utf-8")))
+            return _daemon_output(_read_json(response))
     except (OSError, urllib.error.URLError) as exc:
         die("daemon request failed: " + str(exc))
-    except ValueError as exc:
-        die("daemon returned invalid JSON: " + str(exc))
+    except (ValueError, RecursionError) as exc:
+        die("invalid daemon response: " + str(exc))
+
+def _privacy(value: str) -> str:
+    normalized = value.lower()
+    if normalized in {"selfhosted", "self_hosted"}:
+        return "self-hosted"
+    if normalized not in {"strict", "standard", "offline", "self-hosted"}:
+        raise argparse.ArgumentTypeError("invalid privacy profile")
+    return normalized
 
 def _add_common(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="request JSON output")
-    parser.add_argument("--privacy")
+    parser.add_argument("--privacy", type=_privacy)
 
 def make_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Bridge mekiki MCP or CLI")
@@ -144,13 +191,14 @@ def make_parser() -> argparse.ArgumentParser:
     paper = sub.add_parser("paper")
     _add_common(paper)
     paper.add_argument("target")
-    paper.add_argument("--discover", action="store_true")
-    paper.add_argument("--refs", action="store_true")
-    paper.add_argument("--cites", action="store_true")
+    mode = paper.add_mutually_exclusive_group()
+    mode.add_argument("--discover", action="store_true")
+    mode.add_argument("--refs", action="store_true")
+    mode.add_argument("--cites", action="store_true")
     paper.add_argument("--field")
     paper.add_argument("--limit", type=int)
     paper.add_argument("--text-file")
-    paper.add_argument("--url")
+    mode.add_argument("--url")
     model = sub.add_parser("model")
     _add_common(model)
     model.add_argument("target")
@@ -163,7 +211,9 @@ def make_parser() -> argparse.ArgumentParser:
     scrutinize = sub.add_parser("scrutinize")
     _add_common(scrutinize)
     scrutinize.add_argument("target")
-    scrutinize.add_argument("--kind", choices=["auto", "text", "code", "csv", "pdf", "xlsx", "url"])
+    scrutinize.add_argument("--kind", choices=["auto", "text", "code", "csv", "pdf", "xlsx", "jats", "image", "url"])
+    scrutinize.add_argument("--profile", choices=["general", "paper", "supply-chain"])
+    scrutinize.add_argument("--gencode")
     scrutinize.add_argument("--sarif")
     scrutinize.add_argument("--fail-on", choices=["low", "medium", "high", "critical"])
     audit = sub.add_parser("audit"); _add_common(audit)
@@ -234,48 +284,40 @@ def _arguments(args: argparse.Namespace) -> dict:
 
 def _cli_command(exe: str, args: argparse.Namespace) -> list[str]:
     command = [exe, args.command]
-    if args.command == "discover":
-        for key in ("query", "language", "profile", "limit", "privacy"):
-            value = getattr(args, key, None)
-            if value is not None: command += ["--" + key, str(value)]
-        command += args.values
-    elif args.command == "compare":
-        for repo in args.repo: command += ["--repo", repo]
-        if args.profile is not None: command += ["--profile", args.profile]
-        if args.html is not None: command += ["--html", args.html]
-        if args.privacy is not None: command += ["--privacy", args.privacy]
-        command += args.values
-    elif args.command == "alternatives":
-        for key in ("language", "profile", "limit", "privacy"):
-            value = getattr(args, key, None)
-            if value is not None: command += ["--" + key, str(value)]
-        if args.target is not None: command += ["--target", args.target]
-        command += args.values
-    elif args.command in {"paper", "model", "advisory", "scrutinize"}:
-        command.append(args.target)
-        for key in ("discover", "refs", "cites", "dataset", "search"):
-            if getattr(args, key, False): command.append("--" + key)
-        for key in ("field", "limit", "text_file", "url", "kind", "sarif", "fail_on", "privacy"):
-            value = getattr(args, key, None)
-            if value is not None: command += ["--" + key.replace("_", "-"), str(value)]
-    elif args.command == "audit":
-        if args.sarif is not None: command += ["--sarif", args.sarif]
-        if args.limit is not None: command += ["--limit", str(args.limit)]
-        if args.privacy is not None: command += ["--privacy", args.privacy]
-        if args.path is not None: command.append(args.path)
-    else:
-        if args.repo is not None: command += ["--repo", args.repo]
-        for key in ("topic", "ecosystem", "package", "pkg_version", "genre"):
-            value = getattr(args, key, None)
-            if value is not None: command += ["--" + key.replace("_", "-"), value]
-        for value in getattr(args, "file", []): command += ["--file", value]
-        if args.privacy is not None: command += ["--privacy", args.privacy]
-        command += args.values
-    if args.json: command.append("--json")
-    return command
+    positional = getattr(args, "values", [])
+    if args.command in {"paper", "model", "advisory", "scrutinize"}:
+        positional = [args.target]
+    elif args.command == "audit" and args.path is not None:
+        positional = [args.path]
+
+    for key, value in vars(args).items():
+        if key in {"command", "values", "path", "json"} or value is None:
+            continue
+        if key == "target" and args.command != "alternatives":
+            continue
+        flag = "--" + key.replace("_", "-")
+        if isinstance(value, bool):
+            if value:
+                command.append(flag)
+            continue
+        for item in value if isinstance(value, list) else [value]:
+            # Bind leading hyphens to the option that owns the value.
+            if str(item).startswith("-"):
+                command.append(f"{flag}={item}")
+            else:
+                command.extend([flag, str(item)])
+    if args.json:
+        command.append("--json")
+    return [*command, "--", *positional]
 
 def main() -> int:
-    args = make_parser().parse_args(); url = daemon_url()
+    args = make_parser().parse_args()
+    if "MEKIKI_PRIVACY" in os.environ:
+        try:
+            os.environ["MEKIKI_PRIVACY"] = _privacy(os.environ["MEKIKI_PRIVACY"])
+        except argparse.ArgumentTypeError:
+            die("invalid MEKIKI_PRIVACY")
+    url = daemon_url()
     if args.command == "health":
         data = health(url)
         if data is None: die("daemon unavailable")
@@ -283,8 +325,8 @@ def main() -> int:
     html_report = args.command == "compare" and getattr(args, "html", None) is not None
     cli_only = (
         html_report or args.command in {"audit", "scrutinize"}
-        or (args.command == "paper" and (args.text_file or (args.discover and args.url)))
-        or (args.command == "verify" and args.genre is not None)
+        or (args.command == "paper" and args.text_file is not None)
+        or (args.command == "verify" and (args.genre is not None or not args.ecosystem))
     )
     status = None if cli_only else health(url)
     if status is not None and not cli_only:

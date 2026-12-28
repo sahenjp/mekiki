@@ -100,6 +100,22 @@ class ExchangeTests(unittest.TestCase):
         data = {"target": "10.1234/xyz", "paper": None, "clinical_trials": [], "forensics": None}
         self.assertEqual(bridge.export(data, "unknown", 1)["hits"], [])
 
+    def test_model_search_and_recovered_pmids(self):
+        data = {"query": "test", "artifacts": []}
+        self.assertEqual(bridge.export(data, None, 1)["hits"], [])
+        data["artifacts"] = [{"id": "a/b", "kind": "model"}, {"id": "a/c", "kind": "dataset"}]
+        self.assertEqual([hit["url"] for hit in bridge.export(data, None, 1)["hits"]],
+                         ["https://huggingface.co/a/b", "https://huggingface.co/datasets/a/c"])
+        report = {"extracted_refs": {"pmids": ["1234"]}}
+        self.assertEqual(bridge.export(report, "x", 1)["hits"][0]["url"],
+                         "https://pubmed.ncbi.nlm.nih.gov/1234/")
+        with self.assertRaises(ValueError):
+            bridge.export({"extracted_refs": {"pmids": ["1/path"]}}, "x", 1)
+
+    def test_balanced_doi_parentheses(self):
+        links = ["[paper](https://doi.org/10.1234/study(2020)). https://doi.org/10.1234/a(b(c))"]
+        self.assertEqual(bridge.collect(links, True)["dois"], ["10.1234/study(2020)", "10.1234/a(b(c))"])
+
     def test_model_verify(self):
         model = {"id": "openai/whisper-large-v3", "kind": "model",
                  "artifact": {"kind": "model", "id": "openai/whisper-large-v3"},

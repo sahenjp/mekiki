@@ -18,18 +18,25 @@ def extract_section(changelog_text: str, version_or_tag: str) -> str | None:
         return None
 
     escaped = re.escape(version)
-    heading_re = re.compile(
-        rf"^##[ \t]+(?:\[{escaped}\]|{escaped})(?:[ \t]+.*)?$",
-        re.MULTILINE,
-    )
-    match = heading_re.search(changelog_text)
-    if match is None:
-        return None
-
-    start = match.end()
-    next_heading = re.search(r"^##\s+", changelog_text[start:], re.MULTILINE)
-    end = start + next_heading.start() if next_heading else len(changelog_text)
-    body = changelog_text[start:end].strip()
+    heading_re = re.compile(rf"##[ \t]+(?:\[{escaped}\]|{escaped})(?:[ \t]+.*)?")
+    fence = None
+    body_lines = None
+    for line in changelog_text.splitlines(keepends=True):
+        if fence:
+            if fence.fullmatch(line.rstrip("\r\n")):
+                fence = None
+        elif opening := re.match(r"^ {0,3}(`{3,}|~{3,})", line):
+            marker = opening[1]
+            fence = re.compile(r" {0,3}" + marker + marker[0] + r"*[ \t]*")
+        elif re.match(r"^##[ \t]+", line):
+            if body_lines is not None:
+                break
+            if heading_re.fullmatch(line.rstrip("\r\n")):
+                body_lines = []
+            continue
+        if body_lines is not None:
+            body_lines.append(line)
+    body = "".join(body_lines or []).strip()
     return body + "\n" if body else None
 
 

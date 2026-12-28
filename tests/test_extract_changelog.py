@@ -40,6 +40,13 @@ SAMPLE = """# Changelog
 
 
 class ExtractChangelogTest(unittest.TestCase):
+    def test_fenced_headings_are_literal(self):
+        for fence in ("```", "~~~"):
+            example = f"{fence}md\n## 1.2.3\n## other\n{fence}"
+            text = f"{example}\n## 1.2.3\nstart\n{example}\nend\n## older\n"
+            self.assertEqual(extract_changelog.extract_section(text, "1.2.3"),
+                             f"start\n{example}\nend\n")
+
     def test_extracts_version_with_v_prefix(self) -> None:
         body = extract_changelog.extract_section(SAMPLE, "v2026.12.8")
         self.assertEqual(

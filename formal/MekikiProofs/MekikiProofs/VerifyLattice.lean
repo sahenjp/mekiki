@@ -101,3 +101,42 @@ theorem recommendedAction_of_foldWorst_fail (checks : List VerifyStatus)
     (h : foldWorst checks = .Fail) : recommendedAction (foldWorst checks) = .Reject := by
   rw [h]
   rfl
+
+namespace Status
+
+def severity : VerifyStatus → Nat
+  | .Pass => 0
+  | .Warn => 1
+  | .Fail => 2
+
+def le (a b : VerifyStatus) : Prop := severity a ≤ severity b
+
+theorem le_refl (a : VerifyStatus) : le a a := Nat.le_refl _
+
+theorem le_total (a b : VerifyStatus) : le a b ∨ le b a := Nat.le_total _ _
+
+theorem le_trans {a b c : VerifyStatus} (hab : le a b) (hbc : le b c) : le a c :=
+  Nat.le_trans hab hbc
+
+theorem le_antisymm {a b : VerifyStatus} (hab : le a b) (hba : le b a) : a = b := by
+  cases a <;> cases b <;> simp_all [le, severity]
+
+theorem worst_join (a b c : VerifyStatus) : le (worst a b) c ↔ le a c ∧ le b c := by
+  cases a <;> cases b <;> cases c <;> simp [le, severity, worst]
+
+theorem worst_upper (a b : VerifyStatus) : le a (worst a b) ∧ le b (worst a b) :=
+  (worst_join a b _).mp (le_refl _)
+
+end Status
+
+/-- Apply the warning floor after filtering high or critical findings. -/
+def applyProfileFloor (kept : VerifyStatus) (suppressedHigh : Bool) : VerifyStatus :=
+  if suppressedHigh then worst kept .Warn else kept
+
+theorem suppressed_high_floor (kept : VerifyStatus) :
+    Status.le .Warn (applyProfileFloor kept true) :=
+  (Status.worst_upper kept .Warn).2
+
+theorem profile_preserves_fail (suppressedHigh : Bool) :
+    applyProfileFloor .Fail suppressedHigh = .Fail := by
+  cases suppressedHigh <;> rfl

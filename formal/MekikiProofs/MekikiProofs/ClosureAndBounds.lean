@@ -13,26 +13,30 @@ theorem clamp100_mono {a b : Nat} (h : a ≤ b) : clamp100 a ≤ clamp100 b := b
   unfold clamp100
   omega
 
-/-- Percentage feasibility: some integer count in 0..n can round to the value. -/
-def pctFeasible (n : Nat) (scale : Nat) (pctScaled : Int) : Prop :=
-  ∃ k : Int, 0 ≤ k ∧ k ≤ (n : Int) ∧
-    iabs (2 * 100 * (scale : Int) * k - 2 * pctScaled * (n : Int)) ≤ (n : Int)
+/-- Check a parsed percentage at fixed count k, rejecting a zero denominator. -/
+def pctRoundsFromK (k n scale pctScaled : Nat) : Bool :=
+  let left := (n : Int) * pctScaled * 2
+  let right := (k : Int) * scale * 200
+  decide (0 < n ∧ k ≤ n ∧ iabs (left - right) ≤ n)
 
-theorem pct_closure_sound (n : Nat) (scale : Nat) (pctScaled : Int)
-    (h : ¬ pctFeasible n scale pctScaled) (k : Int) (hk0 : 0 ≤ k) (hkn : k ≤ (n : Int))
-    (hround : iabs (2 * 100 * (scale : Int) * k
-      - 2 * pctScaled * (n : Int)) ≤ (n : Int)) :
-    False := by
-  apply h
-  unfold pctFeasible
-  exact ⟨k, hk0, hkn, hround⟩
+theorem pct_rounds_iff (k n scale pctScaled : Nat) :
+    pctRoundsFromK k n scale pctScaled = true ↔
+    0 < n ∧ k ≤ n ∧
+      (n : Int) * pctScaled * 2 - n ≤ (k : Int) * scale * 200 ∧
+      (k : Int) * scale * 200 ≤ (n : Int) * pctScaled * 2 + n := by
+  unfold pctRoundsFromK
+  dsimp only
+  rw [decide_eq_true_eq]
+  unfold iabs
+  split <;> omega
 
-theorem pct_closure_sound_nat (n : Nat) (scale : Nat) (pctScaled : Int)
-    (h : ¬ pctFeasible n scale pctScaled) (k : Nat) (hk : k ≤ n)
-    (hround : iabs (2 * 100 * (scale : Int) * (k : Int)
-      - 2 * pctScaled * (n : Int)) ≤ (n : Int)) :
-    False :=
-  pct_closure_sound n scale pctScaled h (k : Int) (by omega) (by omega) hround
+/-- Signed measurements require symmetric bounds even below zero. -/
+def signedInterval (value half : Int) : Int × Int := (value - half, value + half)
+
+theorem clamp_bounds_ordered (value half : Int) (h : 0 ≤ half) :
+    (signedInterval value half).1 ≤ (signedInterval value half).2 := by
+  simp only [signedInterval]
+  omega
 
 private def xorNat : Nat → Nat → Nat → Nat
   | 0, _, _ => 0

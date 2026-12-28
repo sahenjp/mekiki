@@ -27,7 +27,7 @@ jobs:
     # is skipped with a warning instead of failing the run.
     steps:
       - name: Post or update sticky checklist
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         with:
           script: |
             const marker = '<!-- mekiki-pr-review -->';
@@ -112,32 +112,22 @@ jobs:
 
             const touched = surfaces.filter((s) => paths.some(s.matches));
 
-            // Detect test updates: tests/ files, or inline #[cfg(test)] modules
-            // inside changed src/*.rs files (fetched read-only via the API,
-            // capped to keep this job cheap).
-            const testPathChanged = paths.some(
-              (p) => p.startsWith('tests/') || p.includes('/tests/') || /_tests\.rs$/.test(p),
-            );
-            let inlineTests = false;
-            const srcRust = paths.filter((p) => p.startsWith('src/') && p.endsWith('.rs')).slice(0, 10);
-            for (const path of srcRust) {
-              try {
-                const res = await github.rest.repos.getContent({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  ref: pr.base.sha,
-                  path,
-                  mediaType: { format: 'raw' },
-                });
-                if (typeof res.data === 'string' && res.data.includes('#[cfg(test)]')) {
-                  inlineTests = true;
-                  break;
+            const testsUpdated = files.some(({ filename, additions, patch }) => {
+              if (!additions) return false;
+              if (/(^|\/)tests\/|_tests\.rs$/.test(filename)) return true;
+              if (!filename.startsWith('src/') || !filename.endsWith('.rs') || !patch) return false;
+              // Scope evidence to one hunk so unrelated test context cannot mask production edits.
+              return patch.split(/^@@ /m).some((hunk) => {
+                let inTest = false;
+                for (const line of hunk.split('\n')) {
+                  if (line.startsWith('-')) continue;
+                  if (/^[+ ]\s*#\[(cfg\(test\)|test)\]/.test(line) ||
+                      /^\S+ \+\S+ @@ (mod tests\b|#\[cfg\(test\)\])/.test(line)) inTest = true;
+                  if (inTest && line.startsWith('+')) return true;
                 }
-              } catch (error) {
-                core.info(`Could not fetch ${path}: ${error.message}`);
-              }
-            }
-            const testsUpdated = testPathChanged || inlineTests;
+                return false;
+              });
+            });
             const srcChanged = paths.some((p) => p.startsWith('src/') || p === 'Cargo.toml');
             const docsUpdated = paths.some(
               (p) =>

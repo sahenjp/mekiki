@@ -73,3 +73,35 @@ theorem effectiveProfile_no_lower (configured requested : PrivacyProfile) :
     simp only [canOverride, decide_eq_true_eq] at h
     omega
   · omega
+
+namespace PrivacyProfile
+
+/-- Stricter profiles permit fewer disclosures. -/
+def le (a b : PrivacyProfile) : Prop := rank b ≤ rank a
+
+theorem le_refl (a : PrivacyProfile) : le a a := Nat.le_refl _
+
+theorem le_total (a b : PrivacyProfile) : le a b ∨ le b a := Nat.le_total _ _
+
+theorem le_antisymm {a b : PrivacyProfile} (hab : le a b) (hba : le b a) : a = b :=
+  rank_inj (Nat.le_antisymm hba hab)
+
+theorem le_trans {a b c : PrivacyProfile} (hab : le a b) (hbc : le b c) : le a c :=
+  Nat.le_trans hbc hab
+
+def tighten := effectiveProfile
+
+theorem tighten_idem (a : PrivacyProfile) : tighten a a = a := by
+  simp [tighten, effectiveProfile]
+
+theorem tighten_comm (a b : PrivacyProfile) : tighten a b = tighten b a := by
+  cases a <;> cases b <;> rfl
+
+theorem tighten_le_left (a b : PrivacyProfile) : le (tighten a b) a :=
+  effectiveProfile_no_lower a b
+
+theorem tighten_le_right (a b : PrivacyProfile) : le (tighten a b) b := by
+  rw [tighten_comm]
+  exact tighten_le_left b a
+
+end PrivacyProfile
