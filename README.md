@@ -48,13 +48,40 @@ mekiki (https://github.com/sahenjp/mekiki) をこの環境に導入してくだ�
 <p align="center"><img src="docs/images/features.svg" alt="mekikiの主な機能: 実行前に止める、実データで選ぶ、秘密は出さない" width="100%"></p>
 
 ```console
-$ echo 'npm install lodahs' | mekiki hook          # 偽パッケージをブロック
-$ mekiki scan-skill ./skills/example                # スキルの不正プロンプトを静的検査
-$ mekiki compare tokio-rs/tokio BurntSushi/rust-csv # 候補を実データで比較
-$ mekiki audit Cargo.lock                           # 依存を一括監査
+$ echo 'npm install lodahs' | mekiki hook           # 偽パッケージをブロック
+$ mekiki scan-skill ./skills/example                 # スキルの不正プロンプトを静的検査
+$ mekiki compare tokio-rs/tokio BurntSushi/rust-csv  # 候補を実データで比較
+$ mekiki audit Cargo.lock                            # 依存を一括監査
 ```
 
-すべてのコマンドは [docs/USAGE.md](docs/USAGE.md) を参照。
+パッケージ以外も同じ方針で検証します。
+
+```console
+$ mekiki paper 10.1038/s41586-020-2649-2   # 論文の撤回・正誤表・臨床試験を確認
+$ mekiki paper 10.1038/s41586-020-2649-2 --refs  # 引用文献を芋づる式にたどる
+$ mekiki scrutinize ./table1.xlsx          # 報告された数値を計算し直して検査
+$ mekiki scrutinize ./research/topic       # imozuru の調査ディレクトリを一括検査
+$ mekiki model openai/whisper-large-v3     # モデルのpickle実行リスクと紐づく論文
+$ mekiki advisory CVE-2021-44228           # 脆弱性IDを直接検証
+```
+
+すべてのコマンドは [docs/USAGE.md](docs/USAGE.md) を参照。依存の検証は 15 エコシステム、監査は 25 形式のマニフェスト・ロックファイルに対応します。
+
+## 推奨コンパニオン構成: RustXNG + RustCrawl
+
+mekiki は追加サービスなしで単体動作します。さらに広い探索と本文抽出が必要な場合は、セルフホストの2つの Rust サービスを任意で組み合わせられます。
+
+- [RustXNG](https://github.com/RustXNG/RustXNG): Web・コミュニティ・学術 (arxiv / openalex / crossref / pubmed) のメタ検索
+- [RustCrawl](https://github.com/RustXNG/RustCrawl): 公開URL・論文ページ・PDF のサニタイズ済み Markdown 抽出
+
+```sh
+cargo install rustxng --locked && cargo install rustcrawl --locked
+mekiki setup --stack
+```
+
+構成手順・セキュリティ上の扱い・導入チェックリストは [docs/RUSTXNG_RUSTCRAWL.md](docs/RUSTXNG_RUSTCRAWL.md) にまとめてあります。
+
+[imozuruとの連携](skills/mekiki/SKILL.md#optional-imozuru-handoff)は双方向です。`collect --extended` は調査ログから OSS 候補・論文・臨床試験・勧告・Hub 成果物を抜き出し、`export` は引用の芋づるや検証結果を元の調査ログに戻します。`mekiki scrutinize <topic_dir>` は、原文に無い引用や指示文の混ざった保存ページを含めてコーパス全体を監査します。変換処理はオフラインです。
 
 ## 更新
 - `mekiki update --yes` で更新できます。
@@ -70,6 +97,7 @@ $ mekiki audit Cargo.lock                           # 依存を一括監査
 ## ドキュメント・開発
 
 - 使い方: [docs/USAGE.md](docs/USAGE.md)
+- 推奨コンパニオン構成: [docs/RUSTXNG_RUSTCRAWL.md](docs/RUSTXNG_RUSTCRAWL.md)
 - セキュリティ: [SECURITY.md](SECURITY.md)
 - 開発に参加: [CONTRIBUTING.md](CONTRIBUTING.md) / [AGENTS.md](AGENTS.md)
 - AI 向け要約: [llms.txt](llms.txt)

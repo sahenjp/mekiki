@@ -62,35 +62,37 @@ pub fn load_or_create_token(path: &Path) -> std::io::Result<String> {
             "refusing symlink token file",
         ));
     }
-    let existing = {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(path)
-                .and_then(|mut file| {
-                    let mut value = String::new();
-                    std::io::Read::read_to_string(&mut file, &mut value)?;
-                    Ok(value)
-                })
-        }
-        #[cfg(not(unix))]
-        {
-            std::fs::read_to_string(path)
-        }
-    };
-    if let Ok(existing) = existing {
-        let token = existing.trim();
-        if !token.is_empty() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    use std::io::{ErrorKind, Read};
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    match options.open(path) {
+        Ok(file) => {
+            let meta = file.metadata()?;
+            if !meta.is_file() || meta.len() > 4096 {
+                return Err(std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    "expected a regular token file of at most 4 KiB",
+                ));
             }
-            return Ok(token.to_owned());
+            let mut existing = String::new();
+            file.take(4096).read_to_string(&mut existing)?;
+            let token = existing.trim();
+            if !token.is_empty() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+                }
+                return Ok(token.to_owned());
+            }
         }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
     let mut bytes = [0u8; 32];
     rand::rng().fill_bytes(&mut bytes);
@@ -125,6 +127,9 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/healthz", get(healthz))
         .route("/mcp", post(mcp_post))
         .with_state(state.clone())
+        .layer(axum::extract::DefaultBodyLimit::max(
+            MAX_MCP_BODY_BYTES + 4096,
+        ))
         .layer(middleware::from_fn(move |req: Request, next: Next| {
             let state = Arc::clone(&state);
             async move { edge_guard(&state, req, next).await }

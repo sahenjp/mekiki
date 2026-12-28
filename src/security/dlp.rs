@@ -1,5 +1,6 @@
 use crate::config::DlpPolicy;
 use regex::Regex;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::OnceLock;
 use thiserror::Error;
 
@@ -65,36 +66,50 @@ fn local_path_pattern() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
         Regex::new(
-            r"(?i)(?:/home/|/users/|/etc/|/var/|/tmp/|/root/|/private/|/proc/|/sys/|/opt/|/usr/|/mnt/|/volumes/|~/|~\\|\b[a-z]:[/\\]|\\\\[a-z0-9_.-]+\\)",
+            r"(?i)(?:[/]home/|/users/|/etc/|/var/|/tmp/|/root/|/private/|/proc/|/sys/|/opt/|/usr/|/mnt/|/volumes/|~/|~\\|\b[a-z]:[/\\]|\\\\[a-z0-9_.-]+\\)",
         )
         .unwrap()
     })
 }
 fn email_pattern() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(r"(?i)\b[^\s@]+@[^\s@]+\.[^\s@]+\b").unwrap())
-}
-fn private_ip_pattern() -> &'static Regex {
-    static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
-        Regex::new(
-            [
-                // IPv6 ULA fc00::/7
-                r"\bf[cd][0-9a-f]{2}::[0-9a-f:]*",
-                // IPv6 link-local fe80::/10
-                r"\bfe[89ab][0-9a-f]::[0-9a-f:]*",
-                // IPv4-compatible/mapped IPv6 (::10.0.0.1, ::ffff:10.0.0.1)
-                r"::(?:[0-9a-f]{1,4}:)?(?:\d{1,3}\.){3}\d{1,3}\b",
-            ]
-            .join("|")
-            .as_str(),
-        )
-        .unwrap()
+        Regex::new(r"\b[\w.!#$%&'*+/=?^{}|~-]+@([\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)+)\b").unwrap()
     })
+}
+
+fn contains_email(value: &str) -> bool {
+    static SEMVER: OnceLock<Regex> = OnceLock::new();
+    let semver = SEMVER.get_or_init(|| {
+        Regex::new(r"(?i)^v?[0-9]+(?:\.[0-9]+){1,2}(?:-[a-z0-9-]+(?:\.[a-z0-9-]+)*)?$").unwrap()
+    });
+    email_pattern()
+        .captures_iter(value)
+        .any(|m| !semver.is_match(&m[1]))
+}
+
+fn contains_private_ipv6(value: &str) -> bool {
+    value
+        .split(|c: char| !c.is_alphanumeric() && !matches!(c, '.' | ':' | '%'))
+        .filter_map(|token| {
+            token
+                .split('%')
+                .next()?
+                .trim_matches('.')
+                .parse::<Ipv6Addr>()
+                .ok()
+        })
+        .any(|ip| {
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_unique_local()
+                || ip.is_unicast_link_local()
+                || ip.to_ipv4_mapped().is_some_and(is_private_ipv4)
+        })
 }
 /// True for IPv4 addresses in private, loopback, unspecified, link-local,
 /// CGNAT, or benchmarking ranges.
-fn is_private_ipv4(ip: std::net::Ipv4Addr) -> bool {
+fn is_private_ipv4(ip: Ipv4Addr) -> bool {
     let octets = ip.octets();
     ip.is_private()
         || ip.is_loopback()
@@ -115,7 +130,7 @@ fn contains_private_ipv4(value: &str) -> bool {
         .filter(|run| !run.is_empty())
         .any(|run| {
             run.trim_matches('.')
-                .parse::<std::net::Ipv4Addr>()
+                .parse::<Ipv4Addr>()
                 .is_ok_and(is_private_ipv4)
         })
 }
@@ -223,12 +238,10 @@ pub fn validate_safe_arg(value: &str, cfg: &DlpPolicy) -> Result<String, DlpErro
     if cfg.block_local_paths && local_path_pattern().is_match(value) {
         return Err(DlpError::LocalPath);
     }
-    if cfg.block_emails && email_pattern().is_match(value) {
+    if cfg.block_emails && contains_email(value) {
         return Err(DlpError::Email);
     }
-    if cfg.block_private_ips
-        && (private_ip_pattern().is_match(value) || contains_private_ipv4(value))
-    {
+    if cfg.block_private_ips && (contains_private_ipv6(value) || contains_private_ipv4(value)) {
         return Err(DlpError::PrivateIp);
     }
     if cfg.block_high_entropy {
@@ -301,4 +314,65 @@ pub fn scrub_secrets(text: &str) -> String {
         };
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Policy;
+
+    #[test]
+    fn dlp_rejects_private_ipv6_addresses() {
+        let mut policy = Policy::default().unwrap().dlp;
+        for value in [
+            "::1",
+            "(::),",
+            "query [::1]:8080",
+            "https://[fe80::2%25eth0]:443/path",
+            "fe80:1:2:3:4:5:6:7%eth0.",
+            "fd00:1:2:3:4:5:6:7",
+            "fc00::a",
+            "::ffff:10.0.0.1",
+            "::ffff:a00:1",
+        ] {
+            assert_eq!(
+                validate_safe_arg(value, &policy),
+                Err(DlpError::PrivateIp),
+                "{value}"
+            );
+        }
+        for value in [
+            "2001:4860::8888",
+            "::ffff:8.8.8.8",
+            "fec0::1",
+            "label::text",
+        ] {
+            assert!(validate_safe_arg(value, &policy).is_ok(), "{value}");
+        }
+        policy.block_private_ips = false;
+        assert!(validate_safe_arg("[::1]", &policy).is_ok());
+    }
+
+    #[test]
+    fn dlp_distinguishes_version_pins_from_email_addresses() {
+        let policy = Policy::default().unwrap().dlp;
+        for value in [
+            "lodash@4.17.21",
+            "@scope/pkg@1.2.3",
+            "pkg@v1.2.3-rc.1+build",
+        ] {
+            assert!(validate_safe_arg(value, &policy).is_ok(), "{value}");
+        }
+        for value in [
+            "user@example.com",
+            "user+tag@1.example.com",
+            "pkg@1.2.3,user@example.com",
+        ] {
+            assert_eq!(
+                validate_safe_arg(value, &policy),
+                Err(DlpError::Email),
+                "{value}"
+            );
+        }
+    }
 }

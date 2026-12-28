@@ -1,9 +1,11 @@
 use crate::clients::{RepoSummary, hn::HnMention, rustxng::SearchHit};
 use crate::config::{PrivacyProfile, RuntimeConfig};
 use crate::engine::{
-    AlternativesParams, AlternativesResult, CompareParams, DiscoverParams, Engine, EngineError,
-    InspectParams, VerifyParams,
+    AdvisoryVerifyParams, AlternativesParams, AlternativesResult, CompareParams, DiscoverParams,
+    Engine, EngineError, InspectParams, ModelSearchParams, ModelVerifyParams, PaperCitationParams,
+    PaperCitationResult, PaperDiscoverParams, PaperVerifyParams, UrlScrutinyParams, VerifyParams,
 };
+use crate::forensics::{self, ArtifactScrutinyReport, ForensicSeverity};
 use crate::hook::{
     BlockedPackage, HookDecision, HookPackage, evaluate_hook_reports,
     extract_install_plan_with_policy, format_block_message, format_claude_code_deny,
@@ -12,7 +14,7 @@ use crate::hook::{
 use crate::mcp::http::{DaemonState, build_router, load_or_create_token, token_file_path};
 use crate::scoring::ScoredCandidate;
 use crate::security::{scrub_secrets, validate_repo_slug};
-use crate::verify::{VerifyReport, VerifyStatus};
+use crate::verify::{VerifyCheck, VerifyReport, VerifyStatus};
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 use std::path::PathBuf;
@@ -34,6 +36,8 @@ pub struct Cli {
     pub policy: Option<String>,
     #[arg(long = "search-url", global = true)]
     pub search_url: Option<String>,
+    #[arg(long, global = true, value_name = "URL")]
+    pub crawl_url: Option<String>,
     #[arg(
         long = "ca-bundle",
         global = true,
@@ -119,7 +123,7 @@ pub enum Command {
         #[arg(long = "file")]
         files: Vec<String>,
     },
-    /// Verify a package or repository against slopsquatting
+    /// Verifies a package, repository, paper, model, dataset or advisory.
     Verify {
         #[arg(value_name = "TARGET")]
         target_pos: Option<String>,
@@ -129,6 +133,50 @@ pub enum Command {
         package: Option<String>,
         #[arg(long)]
         repo: Option<String>,
+        #[arg(long, value_name = "VER")]
+        pkg_version: Option<String>,
+        #[arg(long, default_value="auto", value_parser=["oss","paper","model","dataset","advisory","auto"])]
+        genre: String,
+    },
+    /// Finds papers or checks publication status and scientific claims.
+    Paper {
+        target: String,
+        #[arg(long)]
+        discover: bool,
+        #[arg(long)]
+        refs: bool,
+        #[arg(long)]
+        cites: bool,
+        #[arg(long)]
+        field: Option<String>,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+        #[arg(long)]
+        text_file: Option<PathBuf>,
+        #[arg(long)]
+        url: Option<String>,
+    },
+    /// Searches or verifies Hugging Face models and datasets.
+    Model {
+        target: String,
+        #[arg(long)]
+        dataset: bool,
+        #[arg(long)]
+        search: bool,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
+    /// Verifies a security advisory identifier with OSV.
+    Advisory { id: String },
+    /// Checks a local artifact offline or extracts a public page via RustCrawl.
+    Scrutinize {
+        target: String,
+        #[arg(long,default_value="auto",value_parser=["auto","text","csv","xlsx","pdf","code","url"])]
+        kind: String,
+        #[arg(long)]
+        sarif: Option<PathBuf>,
+        #[arg(long,default_value="high",value_parser=["low","medium","high","critical"])]
+        fail_on: String,
     },
     /// Audit dependencies listed in a manifest file
     Audit {
@@ -167,6 +215,8 @@ pub enum Command {
         client: String,
         #[arg(long)]
         hook: bool,
+        #[arg(long, conflicts_with = "hook")]
+        stack: bool,
     },
     /// Manage the local cache
     Cache {
@@ -471,35 +521,145 @@ pub async fn run() -> ExitCode {
             ecosystem,
             package,
             repo,
+            pkg_version,
+            genre,
         } => {
             let Some((target, repo_param)) = resolve_verify_args(target_pos, package, repo) else {
                 return fail("verify requires a target, --package, or --repo");
             };
-            let params = VerifyParams {
-                target,
-                ecosystem,
-                repo: repo_param,
-                version: None,
+            let genre = if genre == "auto" {
+                if ecosystem.is_some() || repo_param.is_some() || pkg_version.is_some() {
+                    "oss"
+                } else {
+                    infer_genre(&target)
+                }
+            } else {
+                &genre
             };
-            finish(engine.verify(params).await, json, |r| {
-                let mut out = format!("{}\n", r.summary);
-                if let Some(repo) = &r.resolved_repo {
-                    out.push_str(&format!("Resolved repo: {repo}\n"));
-                }
-                for c in &r.checks {
-                    let tag = match c.status {
-                        VerifyStatus::Pass => "[PASS]",
-                        VerifyStatus::Warn => "[WARN]",
-                        VerifyStatus::Fail => "[FAIL]",
+            if genre != "oss"
+                && (ecosystem.is_some() || repo_param.is_some() || pkg_version.is_some())
+            {
+                return fail("--ecosystem, --repo and --pkg-version require the OSS genre");
+            }
+            match genre {
+                "paper" => paper(&engine, target, None, None, json).await,
+                "model" | "dataset" => model(&engine, target, genre, json).await,
+                "advisory" => advisory(&engine, target, json).await,
+                _ => {
+                    let params = VerifyParams {
+                        target,
+                        ecosystem,
+                        repo: repo_param,
+                        version: pkg_version,
                     };
-                    out.push_str(&format!("  {tag} {} - {}\n", c.name, c.detail));
+                    finish(engine.verify(params).await, json, |r| {
+                        let mut out = format!("{}\n", r.summary);
+                        if let Some(repo) = &r.resolved_repo {
+                            out.push_str(&format!("Resolved repo: {repo}\n"));
+                        }
+                        out.push_str(&render_checks(&r.checks, &r.risk_flags));
+                        out
+                    })
                 }
-                if !r.risk_flags.is_empty() {
-                    out.push_str(&format!("Risk flags: {}\n", r.risk_flags.join(", ")));
-                }
-                out
-            })
+            }
         }
+        Command::Paper {
+            target,
+            discover,
+            refs,
+            cites,
+            field,
+            limit,
+            text_file,
+            url,
+        } => {
+            if refs || cites {
+                if refs && cites {
+                    return fail("--refs and --cites cannot be combined");
+                }
+                if discover || field.is_some() || text_file.is_some() || url.is_some() {
+                    return fail(
+                        "--refs/--cites cannot be combined with --discover, --field, --text-file, or --url",
+                    );
+                }
+                let direction = if refs { "refs" } else { "cites" };
+                return paper_citations(&engine, target, direction, limit, json).await;
+            }
+            if discover {
+                if text_file.is_some() || url.is_some() {
+                    return fail("--text-file and --url require paper verification");
+                }
+                let params = PaperDiscoverParams {
+                    query: target,
+                    field,
+                    limit: Some(limit),
+                };
+                finish(engine.discover_papers(params).await, json, |r| {
+                    let mut out = format!("{} papers for {:?}\n", r.papers.len(), r.query);
+                    for p in &r.papers {
+                        out.push_str(&format!("  {}  {}\n", p.id, p.title));
+                    }
+                    append_mentions(&mut out, &[], &r.web_hits);
+                    for w in &r.warnings {
+                        out.push_str(&format!("warning: {w}\n"));
+                    }
+                    out
+                })
+            } else {
+                let text = match text_file.as_deref().map(read_artifact).transpose() {
+                    Ok(Some(bytes)) => match String::from_utf8(bytes) {
+                        Ok(text) => Some(text),
+                        Err(_) => return fail("expected UTF-8 paper text"),
+                    },
+                    Ok(None) => None,
+                    Err(e) => return fail(&e),
+                };
+                paper(&engine, target, text, url, json).await
+            }
+        }
+        Command::Model {
+            target,
+            dataset,
+            search,
+            limit,
+        } => {
+            let kind = if dataset { "dataset" } else { "model" };
+            if search {
+                let params = ModelSearchParams {
+                    query: target,
+                    kind: Some(kind.into()),
+                    limit: Some(limit),
+                };
+                finish(engine.search_models(params).await, json, |r| {
+                    let mut out = format!(
+                        "{} {} results for {:?}\n",
+                        r.artifacts.len(),
+                        r.kind,
+                        r.query
+                    );
+                    for item in &r.artifacts {
+                        out.push_str(&format!(
+                            "  {}  license: {}\n",
+                            item.id,
+                            item.license.as_deref().unwrap_or("unknown")
+                        ));
+                    }
+                    for w in &r.warnings {
+                        out.push_str(&format!("warning: {w}\n"));
+                    }
+                    out
+                })
+            } else {
+                model(&engine, target, kind, json).await
+            }
+        }
+        Command::Advisory { id } => advisory(&engine, id, json).await,
+        Command::Scrutinize {
+            target,
+            kind,
+            sarif,
+            fail_on,
+        } => scrutinize(&engine, target, &kind, sarif.as_deref(), &fail_on, json).await,
         Command::Hook {
             command,
             strict,
@@ -522,8 +682,7 @@ pub async fn run() -> ExitCode {
             let mut seen: std::collections::BTreeSet<_> = plan
                 .targets
                 .iter()
-                .filter(|t| t.ecosystem == "pypi")
-                .map(|t| t.package.to_ascii_lowercase())
+                .map(|t| (t.ecosystem.clone(), t.package.to_ascii_lowercase()))
                 .collect();
             let mut manifest_errors = Vec::new();
             let mut manifest_visited = std::collections::BTreeSet::new();
@@ -541,7 +700,7 @@ pub async fn run() -> ExitCode {
                 manifest_loaded
                     .targets
                     .into_iter()
-                    .filter(|t| seen.insert(t.package.to_ascii_lowercase())),
+                    .filter(|t| seen.insert((t.ecosystem.clone(), t.package.to_ascii_lowercase()))),
             );
             plan.policy_blocks.extend(manifest_loaded.policy_blocks);
             for err in manifest_errors {
@@ -686,7 +845,24 @@ pub async fn run() -> ExitCode {
                 ExitCode::SUCCESS
             }
         }
-        Command::Setup { client, hook } => match setup_snippets(&client, hook) {
+        Command::Setup { stack: true, .. } => {
+            let script = r#"# With RustXNG and RustCrawl listening on loopback:
+export MEKIKI_SEARCH_URL=http://127.0.0.1:29483
+export MEKIKI_CRAWL_URL=http://127.0.0.1:8080
+mekiki doctor
+mekiki mcp"#;
+            finish(
+                Ok(serde_json::json!({"stack":script,"mcpServers":{"mekiki":{
+                    "command":"mekiki","args":["mcp"],"env":{
+                        "MEKIKI_SEARCH_URL":"http://127.0.0.1:29483",
+                        "MEKIKI_CRAWL_URL":"http://127.0.0.1:8080"
+                    }
+                }}})),
+                json,
+                |_| format!("{script}\n"),
+            )
+        }
+        Command::Setup { client, hook, .. } => match setup_snippets(&client, hook) {
             Ok(snippets) => {
                 if json {
                     let map: serde_json::Map<String, serde_json::Value> = snippets
@@ -808,11 +984,24 @@ pub async fn run() -> ExitCode {
                     "cache entries: {} (fresh: {})",
                     report.cache_stats.entries, report.cache_stats.fresh_entries
                 );
-                println!("search url configured: {}", report.search_url_configured);
-                match report.search_url_ready {
-                    Some(ready) => println!("search url ready: {ready}"),
-                    None => println!("search url ready: n/a"),
+                for (service, configured, ready) in [
+                    (
+                        "rustxng",
+                        report.search_url_configured,
+                        report.search_url_ready,
+                    ),
+                    (
+                        "rustcrawl",
+                        report.crawl_url_configured,
+                        report.crawl_url_ready,
+                    ),
+                ] {
+                    println!(
+                        "{service} configured: {configured}, ready: {}",
+                        ready.map_or_else(|| "n/a".into(), |v| v.to_string())
+                    );
                 }
+                println!("kernel_backend: {}", report.kernel_backend);
             }
             ExitCode::SUCCESS
         }
@@ -826,7 +1015,18 @@ fn audit_file_size_limit(path: &std::path::Path) -> usize {
         .unwrap_or_default();
     if matches!(
         name.as_str(),
-        "cargo.lock" | "package-lock.json" | "requirements.txt"
+        "cargo.lock"
+            | "package-lock.json"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "requirements.txt"
+            | "uv.lock"
+            | "poetry.lock"
+            | "composer.lock"
+            | "gemfile.lock"
+            | "cabal.project.freeze"
+            | "mix.lock"
+            | "pubspec.lock"
     ) {
         2 * 1024 * 1024
     } else {
@@ -1237,6 +1437,9 @@ fn build_config(cli: &Cli) -> Result<RuntimeConfig, crate::config::ConfigError> 
     if let Some(u) = &cli.search_url {
         cfg.search_url = Some(u.clone());
     }
+    if let Some(u) = &cli.crawl_url {
+        cfg.crawl_url = Some(u.clone());
+    }
     // an empty or whitespace-only --ca-bundle / MEKIKI_CA_BUNDLE is treated
     // as unset, matching RuntimeConfig::from_env
     if let Some(path) = &cli.ca_bundle
@@ -1602,4 +1805,474 @@ fn finish<T: Serialize>(
 fn fail(message: &str) -> ExitCode {
     eprintln!("error: {}", scrub_secrets(message));
     ExitCode::FAILURE
+}
+
+fn infer_genre(target: &str) -> &'static str {
+    use crate::clients::scholar;
+    let upper = target.to_ascii_uppercase();
+    if ["CVE-", "GHSA-", "RUSTSEC-", "PYSEC-", "GO-", "HSEC-"]
+        .iter()
+        .any(|p| upper.starts_with(p))
+        && target.matches('-').count() >= 2
+        && target.chars().any(|c| c.is_ascii_digit())
+    {
+        "advisory"
+    } else if scholar::detect_doi(target).is_some()
+        || scholar::detect_arxiv_id(target).is_some()
+        || scholar::detect_pmid(target).is_some()
+    {
+        "paper"
+    } else {
+        "oss"
+    }
+}
+
+fn render_checks(checks: &[VerifyCheck], flags: &[String]) -> String {
+    let mut out = String::new();
+    for c in checks {
+        let tag = match c.status {
+            VerifyStatus::Pass => "[PASS]",
+            VerifyStatus::Warn => "[WARN]",
+            VerifyStatus::Fail => "[FAIL]",
+        };
+        out.push_str(&format!("  {tag} {} - {}\n", c.name, c.detail));
+    }
+    if !flags.is_empty() {
+        out.push_str(&format!("Risk flags: {}\n", flags.join(", ")));
+    }
+    out
+}
+
+async fn paper(
+    engine: &Engine,
+    target: String,
+    text: Option<String>,
+    url: Option<String>,
+    json: bool,
+) -> ExitCode {
+    finish(
+        engine
+            .verify_paper(PaperVerifyParams { target, text, url })
+            .await,
+        json,
+        |r| {
+            let mut out = format!("{} ({})\n", r.summary, r.recommended_action);
+            if let Some(p) = &r.paper {
+                out.push_str(&format!("{}\n", p.title));
+            }
+            out.push_str(&render_checks(&r.checks, &r.risk_flags));
+            if let Some(f) = &r.forensics {
+                out.push_str(&render_findings(f));
+            }
+            for link in &r.reproducible_checks {
+                out.push_str(&format!("  {link}\n"));
+            }
+            out
+        },
+    )
+}
+
+async fn paper_citations(
+    engine: &Engine,
+    target: String,
+    direction: &str,
+    limit: usize,
+    json: bool,
+) -> ExitCode {
+    finish(
+        engine
+            .paper_citations(PaperCitationParams {
+                target,
+                direction: direction.to_owned(),
+                limit: Some(limit),
+            })
+            .await,
+        json,
+        |r: &PaperCitationResult| {
+            let mut out = format!("{}\n", r.summary);
+            for paper in &r.papers {
+                out.push_str(&format!(
+                    "  {}  {}{}\n",
+                    paper.id,
+                    paper.title,
+                    paper
+                        .doi
+                        .as_deref()
+                        .map(|d| format!("  doi:{d}"))
+                        .unwrap_or_default()
+                ));
+            }
+            for warning in &r.warnings {
+                out.push_str(&format!("warning: {warning}\n"));
+            }
+            out
+        },
+    )
+}
+
+async fn model(engine: &Engine, id: String, kind: &str, json: bool) -> ExitCode {
+    finish(
+        engine
+            .verify_model(ModelVerifyParams {
+                id,
+                kind: Some(kind.into()),
+            })
+            .await,
+        json,
+        |r| {
+            format!(
+                "{} ({})\n{}",
+                r.summary,
+                r.recommended_action,
+                render_checks(&r.checks, &r.risk_flags)
+            )
+        },
+    )
+}
+
+async fn advisory(engine: &Engine, id: String, json: bool) -> ExitCode {
+    finish(
+        engine.verify_advisory(AdvisoryVerifyParams { id }).await,
+        json,
+        |r| {
+            let mut out = format!("{} ({})\n", r.summary, r.recommended_action);
+            if let Some(summary) = r.advisory.as_ref().and_then(|a| a.summary.as_deref()) {
+                out.push_str(&format!("{summary}\n"));
+            }
+            out.push_str(&render_checks(&r.checks, &r.risk_flags));
+            out
+        },
+    )
+}
+
+fn read_artifact(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    let read_error = |e: std::io::Error| format!("Cannot read artifact: {e}");
+    let meta = path.symlink_metadata().map_err(read_error)?;
+    if !meta.is_file() {
+        return Err("Expected a regular file. Symlinks are refused".into());
+    }
+    if meta.len() > LIMIT {
+        return Err("Artifact exceeds 16 MiB".into());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(read_error)?;
+    if !file.metadata().map_err(read_error)?.is_file() {
+        return Err("Expected a regular file".into());
+    }
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(read_error)?;
+    if bytes.len() as u64 > LIMIT {
+        return Err("Artifact exceeds 16 MiB".into());
+    }
+    Ok(bytes)
+}
+
+fn local_artifact(path: &std::path::Path, kind: &str) -> Result<ArtifactScrutinyReport, String> {
+    let bytes = read_artifact(path)?;
+    let source =
+        crate::clients::clean(&path.file_name().unwrap_or_default().to_string_lossy(), 255).0;
+    let kind = if kind == "auto" {
+        match path
+            .extension()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "xlsx" => "xlsx",
+            "pdf" => "pdf",
+            "csv" | "tsv" => "csv",
+            "py" | "r" | "jl" => "code",
+            _ => "text",
+        }
+    } else {
+        kind
+    };
+    match kind {
+        "pdf" => forensics::scrutinize_pdf_bytes(&source, &bytes),
+        "xlsx" => forensics::scrutinize_xlsx_bytes(&source, &bytes),
+        _ => {
+            let text = std::str::from_utf8(&bytes).map_err(|_| "Expected UTF-8 text")?;
+            Ok(match kind {
+                "csv" => forensics::scrutinize_csv(&source, text),
+                "code" => forensics::scrutinize_code(&source, &source, text),
+                _ => forensics::scrutinize_text(&source, text),
+            })
+        }
+    }
+}
+
+fn render_findings(report: &ArtifactScrutinyReport) -> String {
+    let mut out = String::new();
+    for f in &report.findings {
+        out.push_str(&format!(
+            "  [{}] {} at {}: {}\n",
+            f.severity.as_str(),
+            f.rule_id,
+            f.location,
+            f.detail
+        ));
+    }
+    out
+}
+
+async fn scrutinize(
+    engine: &Engine,
+    target: String,
+    kind: &str,
+    sarif: Option<&std::path::Path>,
+    fail_on: &str,
+    json: bool,
+) -> ExitCode {
+    {
+        let path = std::path::Path::new(&target);
+        if crate::imozuru::is_imozuru_topic_dir(path) {
+            return scrutinize_imozuru(engine, path, sarif, fail_on, json).await;
+        }
+    }
+    let url_report;
+    let local_report;
+    let report = if kind == "url" || target.starts_with("http://") || target.starts_with("https://")
+    {
+        url_report = match engine
+            .scrutinize_url(UrlScrutinyParams {
+                url: target,
+                max_bytes: None,
+            })
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => return fail(&e.to_string()),
+        };
+        let code = finish(Ok(&url_report), json, |r| {
+            let mut out = format!("{} ({})\n", r.summary, r.recommended_action);
+            for w in &r.warnings {
+                out.push_str(&format!("warning: {w}\n"));
+            }
+            for p in &r.verified_papers {
+                out.push_str(&format!("  {}\n", p.summary));
+            }
+            for a in &r.verified_advisories {
+                out.push_str(&format!("  {}\n", a.summary));
+            }
+            for t in &r.verified_trials {
+                out.push_str(&format!("  {} found: {}\n", t.nct_id, t.exists));
+            }
+            if let Some(f) = &r.forensics {
+                out.push_str(&format!("{}\n{}", f.summary, render_findings(f)));
+            }
+            out
+        });
+        if code != ExitCode::SUCCESS {
+            return code;
+        }
+        let Some(report) = &url_report.forensics else {
+            return ExitCode::FAILURE;
+        };
+        report
+    } else {
+        local_report = match local_artifact(std::path::Path::new(&target), kind) {
+            Ok(r) => r,
+            Err(e) => return fail(&e),
+        };
+        let code = finish(Ok(&local_report), json, |r| {
+            format!("{}\n{}", r.summary, render_findings(r))
+        });
+        if code != ExitCode::SUCCESS {
+            return code;
+        }
+        &local_report
+    };
+    if let Some(path) = sarif
+        && let Err(e) = std::fs::write(path, forensics::render_forensic_sarif(report).to_string())
+    {
+        return fail(&format!("Failed to write SARIF: {e}"));
+    }
+    let threshold = match fail_on {
+        "low" => ForensicSeverity::Low,
+        "medium" => ForensicSeverity::Medium,
+        "critical" => ForensicSeverity::Critical,
+        _ => ForensicSeverity::High,
+    };
+    if report.findings.iter().any(|f| f.severity >= threshold) {
+        ExitCode::from(2)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+async fn scrutinize_imozuru(
+    engine: &Engine,
+    dir: &std::path::Path,
+    sarif: Option<&std::path::Path>,
+    fail_on: &str,
+    json: bool,
+) -> ExitCode {
+    let mut report = match crate::imozuru::audit_imozuru_dir(dir) {
+        Ok(report) => report,
+        Err(e) => return fail(&e),
+    };
+    if engine.cfg.privacy != PrivacyProfile::Offline {
+        cross_verify_imozuru(engine, &mut report).await;
+    }
+    crate::imozuru::refresh_verdict(&mut report);
+    if let Some(path) = sarif {
+        let value = crate::imozuru::render_imozuru_sarif(&report);
+        if let Err(e) = std::fs::write(path, value.to_string()) {
+            return fail(&format!("Failed to write SARIF: {e}"));
+        }
+    }
+    let code = finish(Ok(&report), json, |r| {
+        let mut out = format!(
+            "{}\nrecommended_action: {}\n",
+            r.summary, r.recommended_action
+        );
+        out.push_str(&format!(
+            "files_scanned: {}\nquotes: {}/{}\n",
+            r.files_scanned, r.quotes_matched, r.quotes_checked
+        ));
+        for m in &r.quote_mismatches {
+            out.push_str(&format!(
+                "  [MISMATCH] {} {}:{} {}\n",
+                m.location, m.file, m.line, m.reason
+            ));
+        }
+        for source in &r.source_reports {
+            for finding in &source.findings {
+                out.push_str(&format!(
+                    "  [{}] {} at {}: {}\n",
+                    finding.severity.as_str(),
+                    finding.rule_id,
+                    finding.location,
+                    finding.detail
+                ));
+            }
+        }
+        for paper in &r.verified_papers {
+            out.push_str(&format!("  {}\n", paper.summary));
+        }
+        for advisory in &r.verified_advisories {
+            out.push_str(&format!("  {}\n", advisory.summary));
+        }
+        for trial in &r.verified_trials {
+            out.push_str(&format!("  {} found: {}\n", trial.nct_id, trial.exists));
+        }
+        for warning in &r.warnings {
+            out.push_str(&format!("warning: {warning}\n"));
+        }
+        out
+    });
+    if code != ExitCode::SUCCESS {
+        return code;
+    }
+    let threshold = match fail_on {
+        "low" => ForensicSeverity::Low,
+        "medium" => ForensicSeverity::Medium,
+        "critical" => ForensicSeverity::Critical,
+        _ => ForensicSeverity::High,
+    };
+    let mismatched = !report.quote_mismatches.is_empty();
+    let flagged = report
+        .source_reports
+        .iter()
+        .flat_map(|report| &report.findings)
+        .any(|finding| finding.severity >= threshold);
+    if mismatched || flagged {
+        ExitCode::from(2)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+async fn cross_verify_imozuru(engine: &Engine, report: &mut crate::imozuru::ImozuruAuditReport) {
+    let mut paper_targets = Vec::new();
+    for target in report
+        .extracted_refs
+        .dois
+        .iter()
+        .chain(&report.extracted_refs.arxiv_ids)
+    {
+        if paper_targets.len() >= 5 {
+            break;
+        }
+        if !paper_targets.contains(target) {
+            paper_targets.push(target.clone());
+        }
+    }
+    for target in paper_targets {
+        match engine
+            .verify_paper(PaperVerifyParams {
+                target,
+                text: None,
+                url: None,
+            })
+            .await
+        {
+            Ok(result) => report.verified_papers.push(result),
+            Err(_) => report
+                .warnings
+                .push("Unable to verify a referenced paper".into()),
+        }
+    }
+    let mut advisories = Vec::new();
+    for id in report
+        .extracted_refs
+        .cve_ids
+        .iter()
+        .chain(&report.extracted_refs.ghsa_ids)
+    {
+        if advisories.len() >= 5 {
+            break;
+        }
+        if !advisories.contains(id) {
+            advisories.push(id.clone());
+        }
+    }
+    for id in advisories {
+        match engine.verify_advisory(AdvisoryVerifyParams { id }).await {
+            Ok(result) => report.verified_advisories.push(result),
+            Err(_) => report
+                .warnings
+                .push("Unable to verify a referenced advisory".into()),
+        }
+    }
+    let mut trial_ids = Vec::new();
+    for raw in &report.extracted_refs.nct_ids {
+        if trial_ids.len() >= 5 {
+            break;
+        }
+        let Some(id) = crate::clients::scholar::normalize_nct_id(raw) else {
+            continue;
+        };
+        if trial_ids.contains(&id) {
+            continue;
+        }
+        if crate::security::validate_safe_arg(&id, &engine.cfg.policy.dlp).is_ok() {
+            trial_ids.push(id);
+        }
+    }
+    for id in trial_ids {
+        match crate::clients::scholar::lookup_clinical_trial(
+            &engine.cfg,
+            engine.cache.as_ref(),
+            &id,
+        )
+        .await
+        {
+            Ok(trial) => report.verified_trials.push(trial),
+            Err(_) => report
+                .warnings
+                .push("Unable to verify a referenced clinical trial".into()),
+        }
+    }
 }

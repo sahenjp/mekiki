@@ -1,6 +1,6 @@
 [package]
 name = "mekiki"
-version = "2026.12.9"
+version = "2026.12.10"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
@@ -13,6 +13,13 @@ categories = ["command-line-utilities", "development-tools"]
 
 [lints.cargo]
 redundant_homepage = "allow"
+
+[features]
+default = []
+native-c = ["dep:cc"]
+
+[build-dependencies]
+cc = { version = "1", optional = true }
 
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "net", "signal", "sync", "time"] }

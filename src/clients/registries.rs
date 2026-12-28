@@ -31,7 +31,9 @@ fn clean_opt(value: Option<&str>, max: usize) -> Option<String> {
 
 fn http_not_found(err: &ClientError) -> bool {
     match err {
-        ClientError::Network(crate::security::net::NetError::Request(m)) => m.contains("404"),
+        ClientError::Network(crate::security::net::NetError::Request(m)) => {
+            m.split_whitespace().take(2).eq(["HTTP", "404"])
+        }
         _ => false,
     }
 }
@@ -45,7 +47,13 @@ fn normalize_ecosystem(ecosystem: &str) -> Result<&'static str, ClientError> {
         "go" | "golang" => Ok("go"),
         "packagist" | "php" | "composer" => Ok("packagist"),
         "nuget" | "dotnet" | "csharp" => Ok("nuget"),
-        "maven" | "java" => Ok("maven"),
+        "hackage" | "haskell" | "cabal" | "stack" => Ok("hackage"),
+        "maven" | "java" | "kotlin" | "scala" => Ok("maven"),
+        "hex" | "elixir" | "erlang" | "mix" => Ok("hex"),
+        "pub" | "dart" | "flutter" => Ok("pub"),
+        "conan" | "c" | "cpp" | "c++" => Ok("conan"),
+        "vcpkg" => Ok("vcpkg"),
+        "opam" | "ocaml" => Ok("opam"),
         _ => Err(ClientError::Invalid(format!(
             "unsupported ecosystem: {ecosystem}"
         ))),
@@ -80,15 +88,26 @@ fn go_module_escape(module: &str) -> String {
         .join("/")
 }
 
-fn registry_path_escape(path: &str) -> String {
-    path.split('/')
-        .map(|segment| {
-            let mut out = String::new();
-            push_percent_encoded(&mut out, segment, false);
-            out
-        })
-        .collect::<Vec<_>>()
-        .join("/")
+fn validate_segments(path: &str) -> Result<(), ClientError> {
+    if path
+        .split('/')
+        .any(|segment| matches!(segment.trim(), "" | "." | ".."))
+    {
+        return Err(ClientError::Invalid("invalid registry path segment".into()));
+    }
+    Ok(())
+}
+
+fn registry_path_escape(path: &str) -> Result<String, ClientError> {
+    validate_segments(path)?;
+    let mut out = String::new();
+    for segment in path.split('/') {
+        if !out.is_empty() {
+            out.push('/');
+        }
+        push_percent_encoded(&mut out, segment, false);
+    }
+    Ok(out)
 }
 
 fn split_version(version: &str) -> (Vec<u64>, Option<String>) {
@@ -252,7 +271,7 @@ fn parse_packagist_response(package: &str, v: &Value) -> RegistryInfo {
         exists: selected.is_some(),
         latest_version: selected
             .and_then(|ver| clean_opt(ver.get("version").and_then(Value::as_str), 128)),
-        created_at,
+        created_at: clean_opt(created_at.as_deref(), 64),
         downloads_total: None,
         downloads_recent: None,
         repo_url: selected.and_then(|ver| {
@@ -263,16 +282,7 @@ fn parse_packagist_response(package: &str, v: &Value) -> RegistryInfo {
                 2048,
             )
         }),
-        license: selected.and_then(|ver| {
-            clean_opt(
-                ver.get("license")
-                    .and_then(Value::as_array)
-                    .and_then(|l| l.first())
-                    .and_then(Value::as_str)
-                    .or_else(|| ver.get("license").and_then(Value::as_str)),
-                512,
-            )
-        }),
+        license: selected.and_then(|ver| license_expression(ver.get("license")?)),
         deprecated_or_yanked: abandoned,
         install_hooks: Vec::new(),
         fetch_attempted: true,
@@ -282,7 +292,7 @@ fn parse_packagist_response(package: &str, v: &Value) -> RegistryInfo {
 async fn packagist_lookup(c: &SafeHttpClient, package: &str) -> Result<RegistryInfo, ClientError> {
     let url = format!(
         "https://repo.packagist.org/p2/{}.json",
-        registry_path_escape(&package.to_ascii_lowercase())
+        registry_path_escape(&package.to_ascii_lowercase())?
     );
     let v = c.get_json::<Value>(&url, None).await?;
     Ok(parse_packagist_response(package, &v))
@@ -342,7 +352,7 @@ fn parse_nuget_response(package: &str, v: &Value) -> RegistryInfo {
         exists: catalog.is_some(),
         latest_version: catalog
             .and_then(|c| clean_opt(c.get("version").and_then(Value::as_str), 128)),
-        created_at,
+        created_at: clean_opt(created_at.as_deref(), 64),
         downloads_total: None,
         downloads_recent: None,
         repo_url: catalog
@@ -392,10 +402,7 @@ fn parse_crates_response(package: &str, v: &Value) -> RegistryInfo {
         package: package.to_owned(),
         exists: true,
         latest_version: clean_opt(newest, 128),
-        created_at: krate
-            .get("created_at")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        created_at: clean_opt(krate.get("created_at").and_then(Value::as_str), 64),
         downloads_total: krate.get("downloads").and_then(Value::as_u64),
         downloads_recent: krate.get("recent_downloads").and_then(Value::as_u64),
         repo_url: clean_opt(krate.get("repository").and_then(Value::as_str), 2048),
@@ -468,11 +475,7 @@ fn parse_npm_packument(package: &str, v: &Value, downloads_recent: Option<u64>) 
         package: package.to_owned(),
         exists: true,
         latest_version: clean_opt(latest.as_deref(), 128),
-        created_at: v
-            .get("time")
-            .and_then(|t| t.get("created"))
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        created_at: clean_opt(v.pointer("/time/created").and_then(Value::as_str), 64),
         downloads_total: None,
         downloads_recent,
         repo_url,
@@ -578,9 +581,10 @@ fn parse_pypi_response(package: &str, v: &Value) -> RegistryInfo {
                 .and_then(|releases| releases.get(latest))
                 .and_then(Value::as_array)
                 .filter(|files| {
-                    files
-                        .iter()
-                        .any(|file| file.get("yanked").and_then(Value::as_bool).unwrap_or(false))
+                    !files.is_empty()
+                        && files
+                            .iter()
+                            .all(|file| file.get("yanked").and_then(Value::as_bool) == Some(true))
                 })
         })
         .map(|_| "latest version yanked".to_owned());
@@ -632,7 +636,7 @@ fn build_pypi_info(
         package: package.to_owned(),
         exists: true,
         latest_version: clean_opt(info.get("version").and_then(Value::as_str), 128),
-        created_at,
+        created_at: clean_opt(created_at.as_deref(), 64),
         downloads_total: None,
         downloads_recent: None,
         repo_url,
@@ -692,7 +696,12 @@ fn parse_rubygems_response(package: &str, v: &Value, versions: Option<&Value>) -
         package: package.to_owned(),
         exists: true,
         latest_version: clean_opt(v.get("version").and_then(Value::as_str), 128),
-        created_at: versions.and_then(parse_rubygems_oldest_created_at),
+        created_at: clean_opt(
+            versions
+                .and_then(parse_rubygems_oldest_created_at)
+                .as_deref(),
+            64,
+        ),
         downloads_total: v.get("downloads").and_then(Value::as_u64),
         downloads_recent: v.get("version_downloads").and_then(Value::as_u64),
         repo_url,
@@ -719,6 +728,319 @@ async fn rubygems_lookup(c: &SafeHttpClient, package: &str) -> Result<RegistryIn
         &gem?,
         versions.ok().as_ref(),
     ))
+}
+
+fn license_expression(value: &Value) -> Option<String> {
+    if let Some(licenses) = value.as_array() {
+        let joined = licenses
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        clean_opt(Some(&joined), 512)
+    } else {
+        clean_opt(value.as_str(), 512)
+    }
+}
+
+fn found(ecosystem: &str, package: &str, version: Option<&str>) -> RegistryInfo {
+    RegistryInfo {
+        ecosystem: ecosystem.into(),
+        package: package.into(),
+        exists: true,
+        latest_version: clean_opt(version, 128),
+        fetch_attempted: true,
+        ..Default::default()
+    }
+}
+
+fn newest<'a>(versions: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    versions
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+        .max_by(|a, b| compare_versions(a, b))
+}
+
+fn parse_hackage_response(package: &str, body: &Value) -> Option<RegistryInfo> {
+    let map = body.as_object()?;
+    let latest = |status: &str| {
+        let key = format!("{status}-version");
+        let list = map
+            .get(&key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str);
+        let entries = map
+            .iter()
+            .filter_map(|(k, v)| (v.as_str() == Some(status)).then_some(k.as_str()));
+        newest(list.chain(entries))
+    };
+    let normal = latest("normal");
+    let unpreferred = latest("unpreferred");
+    let deprecated = latest("deprecated");
+    let mut info = found(
+        "hackage",
+        package,
+        Some(normal.or(unpreferred).or(deprecated)?),
+    );
+    if (normal.is_none() && unpreferred.is_none() && deprecated.is_some())
+        || body.get("deprecated").and_then(Value::as_bool) == Some(true)
+    {
+        info.deprecated_or_yanked = Some("package is deprecated".into());
+    }
+    Some(info)
+}
+
+async fn hackage_lookup(c: &SafeHttpClient, package: &str) -> Result<RegistryInfo, ClientError> {
+    let base = format!(
+        "https://hackage.haskell.org/package/{}",
+        url_encode(package)
+    );
+    if let Ok(body) = c
+        .get_json::<Value>(&format!("{base}/preferred.json"), None)
+        .await
+        && let Some(info) = parse_hackage_response(package, &body)
+    {
+        return Ok(info);
+    }
+    let body = c.get_json::<Value>(&format!("{base}.json"), None).await?;
+    parse_hackage_response(package, &body)
+        .ok_or_else(|| ClientError::Decode("missing Hackage versions".into()))
+}
+
+fn maven_coordinate(package: &str) -> (Option<&str>, &str) {
+    package
+        .split_once(':')
+        .map_or((None, package), |(group, artifact)| (Some(group), artifact))
+}
+
+fn parse_maven_response(package: &str, body: &Value) -> Result<RegistryInfo, ClientError> {
+    let docs = body
+        .pointer("/response/docs")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ClientError::Decode("missing Maven search results".into()))?;
+    let (group, artifact) = maven_coordinate(package);
+    let mut matches = docs.iter().filter(|doc| {
+        doc.get("a").and_then(Value::as_str) == Some(artifact)
+            && group.is_none_or(|g| doc.get("g").and_then(Value::as_str) == Some(g))
+    });
+    let first = matches.next();
+    // Different groups can publish unrelated artifacts under the same name.
+    let version = first
+        .filter(|_| matches.next().is_none())
+        .and_then(|doc| doc.get("latestVersion"))
+        .and_then(Value::as_str);
+    let mut info = found("maven", package, version);
+    info.exists = first.is_some();
+    if !info.exists && !docs.is_empty() {
+        return Err(ClientError::Decode("unexpected Maven coordinates".into()));
+    }
+    Ok(info)
+}
+
+async fn maven_lookup(c: &SafeHttpClient, package: &str) -> Result<RegistryInfo, ClientError> {
+    let (group, artifact) = maven_coordinate(package);
+    for part in group.into_iter().chain([artifact]) {
+        if part.is_empty()
+            || !part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        {
+            return Err(ClientError::Invalid("invalid Maven coordinate".into()));
+        }
+    }
+    let query = match group {
+        Some(g) => format!(r#"g:"{g}" AND a:"{artifact}""#),
+        None => format!(r#"a:"{artifact}""#),
+    };
+    let url = format!(
+        "https://search.maven.org/solrsearch/select?q={}&rows=5&wt=json",
+        url_encode(&query)
+    );
+    let body = c.get_json(&url, None).await?;
+    parse_maven_response(package, &body)
+}
+
+fn parse_hex_response(package: &str, body: &Value) -> RegistryInfo {
+    let releases = body.get("releases").and_then(Value::as_array);
+    let latest = body
+        .get("latest_version")
+        .and_then(Value::as_str)
+        .or_else(|| releases?.first()?.get("version")?.as_str());
+    let mut info = found("hex", package, latest);
+    info.created_at = clean_opt(body.get("inserted_at").and_then(Value::as_str), 64);
+    info.downloads_total = body.pointer("/downloads/all").and_then(Value::as_u64);
+    info.downloads_recent = body.pointer("/downloads/recent").and_then(Value::as_u64);
+    info.license = body.pointer("/meta/licenses").and_then(license_expression);
+    info.repo_url = clean_opt(
+        body.pointer("/meta/links")
+            .and_then(Value::as_object)
+            .and_then(|links| {
+                links
+                    .values()
+                    .filter_map(Value::as_str)
+                    .find(|s| github_repo_slug(s).is_some())
+            }),
+        2048,
+    );
+    let retirement = latest.and_then(|version| {
+        body.get("retirements")
+            .and_then(|r| r.get(version))
+            .or_else(|| {
+                releases?
+                    .iter()
+                    .find(|r| r.get("version").and_then(Value::as_str) == Some(version))?
+                    .get("retirement")
+            })
+    });
+    if let Some(reason) =
+        retirement.filter(|v| v.is_object() || v.is_string() || v.as_bool() == Some(true))
+    {
+        let detail = clean_opt(
+            reason
+                .get("reason")
+                .and_then(Value::as_str)
+                .or_else(|| reason.as_str()),
+            128,
+        );
+        info.deprecated_or_yanked = Some(detail.map_or_else(
+            || "release retired".into(),
+            |s| format!("release retired: {s}"),
+        ));
+    }
+    info
+}
+
+fn parse_pub_response(package: &str, body: &Value) -> RegistryInfo {
+    let mut info = found(
+        "pub",
+        package,
+        body.pointer("/latest/version").and_then(Value::as_str),
+    );
+    let earliest = oldest_timestamp(
+        body.get("versions")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|v| v.get("published").and_then(Value::as_str)),
+    );
+    info.created_at = clean_opt(
+        earliest
+            .as_deref()
+            .or_else(|| body.pointer("/latest/published")?.as_str()),
+        64,
+    );
+    info.repo_url = clean_opt(
+        ["repository", "homepage"]
+            .iter()
+            .find_map(|k| body.pointer("/latest/pubspec")?.get(k)?.as_str()),
+        2048,
+    );
+    if body.get("isDiscontinued").and_then(Value::as_bool) == Some(true) {
+        info.deprecated_or_yanked = Some("package discontinued".into());
+    }
+    info
+}
+
+fn parse_conan_response(package: &str, yaml: &str) -> RegistryInfo {
+    let mut lines = yaml
+        .lines()
+        .map(|s| s.split('#').next().unwrap_or_default().trim_end())
+        .filter(|s| !s.is_empty())
+        .skip_while(|s| *s != "versions:")
+        .skip(1)
+        .take_while(|s| s.starts_with(' '))
+        .peekable();
+    let indent = lines.peek().map_or(0, |s| s.len() - s.trim_start().len());
+    let versions = lines.filter_map(|line| {
+        if line.len() - line.trim_start().len() != indent {
+            return None;
+        }
+        let (version, _) = line.trim().split_once(':')?;
+        Some(version.trim().trim_matches(['"', '\'']))
+    });
+    found("conan", package, newest(versions))
+}
+
+fn parse_vcpkg_response(package: &str, body: &Value) -> RegistryInfo {
+    let version = [
+        "version",
+        "version-semver",
+        "version-string",
+        "version-date",
+    ]
+    .iter()
+    .find_map(|key| body.get(key)?.as_str());
+    let mut info = found("vcpkg", package, version);
+    info.license = body.get("license").and_then(license_expression);
+    info.repo_url = clean_opt(
+        ["repository", "homepage"]
+            .iter()
+            .find_map(|key| body.get(key)?.as_str()),
+        2048,
+    );
+    info
+}
+
+fn parse_opam_response(package: &str, body: &Value) -> RegistryInfo {
+    let prefix = format!("{package}.");
+    let versions = body.as_array().into_iter().flatten().filter_map(|entry| {
+        if entry.get("type")?.as_str()? != "dir" {
+            return None;
+        }
+        entry.get("name")?.as_str()?.strip_prefix(&prefix)
+    });
+    found("opam", package, newest(versions))
+}
+
+async fn index_lookup(
+    c: &SafeHttpClient,
+    eco: &str,
+    package: &str,
+) -> Result<RegistryInfo, ClientError> {
+    if package.contains('/') {
+        return Err(ClientError::Invalid(
+            "expected a single package name".into(),
+        ));
+    }
+    let name = registry_path_escape(package)?;
+    let url = match eco {
+        "hex" => format!("https://hex.pm/api/packages/{name}"),
+        "pub" => format!("https://pub.dev/api/packages/{name}"),
+        "conan" => format!(
+            "https://raw.githubusercontent.com/conan-io/conan-center-index/master/recipes/{name}/config.yml"
+        ),
+        "vcpkg" => format!(
+            "https://raw.githubusercontent.com/microsoft/vcpkg/master/ports/{name}/vcpkg.json"
+        ),
+        "opam" => {
+            format!("https://api.github.com/repos/ocaml/opam-repository/contents/packages/{name}")
+        }
+        _ => return Err(ClientError::Invalid("unknown registry".into())),
+    };
+    if eco == "conan" {
+        let yaml = c.get_text(&url, None).await?;
+        if !yaml.lines().any(|line| line.trim_end() == "versions:") {
+            return Err(ClientError::Decode("missing Conan versions".into()));
+        }
+        return Ok(parse_conan_response(package, &yaml));
+    }
+    let body: Value = c.get_json(&url, None).await?;
+    match eco {
+        "hex" if body.get("name").and_then(Value::as_str) == Some(package) => {
+            Ok(parse_hex_response(package, &body))
+        }
+        "pub" if body.get("name").and_then(Value::as_str) == Some(package) => {
+            Ok(parse_pub_response(package, &body))
+        }
+        "vcpkg" if body.get("name").and_then(Value::as_str) == Some(package) => {
+            Ok(parse_vcpkg_response(package, &body))
+        }
+        "opam" if body.is_array() => Ok(parse_opam_response(package, &body)),
+        _ => Err(ClientError::Decode("unexpected package metadata".into())),
+    }
 }
 
 fn registry_search_kind(language_hint: Option<&str>, query: &str) -> Option<&'static str> {
@@ -757,6 +1079,7 @@ fn registry_search_query(query: &str, language: &str) -> String {
 
 fn push_slug(out: &mut Vec<String>, slug: Option<String>) {
     if let Some(slug) = slug
+        && clean(&slug, 140).0 == slug
         && !out.iter().any(|s| s.eq_ignore_ascii_case(&slug))
     {
         out.push(slug);
@@ -832,9 +1155,6 @@ pub async fn search_registry_slugs(
     let Some(kind) = registry_search_kind(language_hint, query) else {
         return Ok(Vec::new());
     };
-    if !online(cfg.privacy) {
-        return Ok(Vec::new());
-    }
     let limit = limit.clamp(1, 25);
     let search_query = {
         let q = registry_search_query(query, kind);
@@ -855,6 +1175,10 @@ pub async fn search_registry_slugs(
     if let Some(v) = parse_cached(cache, &key)? {
         return Ok(v);
     }
+    if !online(cfg.privacy) {
+        return Ok(Vec::new());
+    }
+    check_outbound(cfg, query)?;
     let encoded = url_encode(&search_query);
     let url = match kind {
         "crates" => {
@@ -884,13 +1208,10 @@ pub async fn lookup(
     package: &str,
 ) -> Result<RegistryInfo, ClientError> {
     let eco = normalize_ecosystem(ecosystem)?;
-    if matches!(eco, "maven") {
-        return Ok(RegistryInfo {
-            ecosystem: eco.to_owned(),
-            package: package.to_owned(),
-            fetch_attempted: false,
-            ..Default::default()
-        });
+    validate_segments(package)?;
+    let key = format!("registry:{eco}:{package}");
+    if let Some(v) = parse_cached(cache, &key)? {
+        return Ok(v);
     }
     if !online(cfg.privacy) {
         return Ok(RegistryInfo {
@@ -899,10 +1220,7 @@ pub async fn lookup(
             ..Default::default()
         });
     }
-    let key = format!("registry:{eco}:{package}");
-    if let Some(v) = parse_cached(cache, &key)? {
-        return Ok(v);
-    }
+    check_outbound(cfg, package)?;
     let c = client(cfg)?;
     let result = match eco {
         "crates" => crates_lookup(&c, package).await,
@@ -912,6 +1230,9 @@ pub async fn lookup(
         "go" => go_lookup(&c, package).await,
         "packagist" => packagist_lookup(&c, package).await,
         "nuget" => nuget_lookup(&c, package).await,
+        "hackage" => hackage_lookup(&c, package).await,
+        "maven" => maven_lookup(&c, package).await,
+        "hex" | "pub" | "conan" | "vcpkg" | "opam" => index_lookup(&c, eco, package).await,
         other => {
             return Ok(RegistryInfo {
                 ecosystem: other.to_owned(),
@@ -926,6 +1247,7 @@ pub async fn lookup(
             cache_json(cache, &key, "registry", &info, 21600, None)?;
             Ok(info)
         }
+        Err(e @ ClientError::Invalid(_)) => Err(e),
         Err(e) if http_not_found(&e) => {
             let info = RegistryInfo {
                 ecosystem: eco.to_owned(),
@@ -1195,6 +1517,156 @@ mod tests {
         assert_eq!(
             parse_rubygems_search_slugs(&body),
             vec!["rails/rails", "rubocop/rubocop"]
+        );
+    }
+}
+
+#[cfg(test)]
+mod registry_fixtures {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn path_segments_and_registry_aliases() {
+        for path in [
+            "",
+            ".",
+            "..",
+            "/x",
+            "x/",
+            "x//y",
+            "a/./b",
+            "../../packages.json",
+        ] {
+            assert!(registry_path_escape(path).is_err(), "{path}");
+        }
+        assert_eq!(registry_path_escape("a/b?#").unwrap(), "a/b%3F%23");
+        for (eco, aliases) in [
+            ("hackage", &["haskell", "cabal", "stack"][..]),
+            ("maven", &["java", "kotlin", "scala"]),
+            ("hex", &["elixir", "erlang", "mix"]),
+            ("pub", &["dart", "flutter"]),
+            ("conan", &["c", "cpp", "c++"]),
+            ("opam", &["ocaml"]),
+            ("vcpkg", &["vcpkg"]),
+        ] {
+            for alias in aliases {
+                assert_eq!(normalize_ecosystem(alias).unwrap(), eco);
+            }
+        }
+    }
+
+    #[test]
+    fn pypi_yanks_require_every_file_and_packagist_keeps_all_licenses() {
+        for (files, yanked) in [
+            (json!([]), false),
+            (json!([{"yanked":true},{}]), false),
+            (json!([{"yanked":true},{"yanked":false}]), false),
+            (json!([{"yanked":true},{"yanked":true}]), true),
+        ] {
+            let v = json!({"info":{"version":"1"},"releases":{"1":files}});
+            assert_eq!(
+                parse_pypi_response("pkg", &v)
+                    .deprecated_or_yanked
+                    .is_some(),
+                yanked
+            );
+        }
+        let v = json!({"packages":{"a/b":[{"version":"2","license":["MIT","Apache-2.0"]}]}});
+        assert_eq!(
+            parse_packagist_response("a/b", &v).license.as_deref(),
+            Some("MIT OR Apache-2.0")
+        );
+    }
+
+    #[test]
+    fn hackage_prefers_normal_and_reads_version_map() {
+        let v = json!({"normal-version":["1.9","1.10"],"deprecated-version":["2"]});
+        let info = parse_hackage_response("aeson", &v).unwrap();
+        assert_eq!(info.latest_version.as_deref(), Some("1.10"));
+        assert!(info.deprecated_or_yanked.is_none());
+        let v = json!({"1.0":"deprecated","1.1":"deprecated"});
+        let info = parse_hackage_response("demo", &v).unwrap();
+        assert_eq!(info.latest_version.as_deref(), Some("1.1"));
+        assert!(info.deprecated_or_yanked.is_some());
+        assert!(parse_hackage_response("demo", &json!({})).is_none());
+    }
+
+    #[test]
+    fn maven_disambiguates_group_and_handles_no_matches() {
+        let v = json!({"response":{"docs":[{"g":"org.a","a":"lib","latestVersion":"2"},{"g":"org.b","a":"lib","latestVersion":"1"}]}});
+        assert_eq!(
+            parse_maven_response("org.b:lib", &v)
+                .unwrap()
+                .latest_version
+                .as_deref(),
+            Some("1")
+        );
+        let ambiguous = parse_maven_response("lib", &v).unwrap();
+        assert!(ambiguous.exists && ambiguous.latest_version.is_none());
+        assert!(
+            !parse_maven_response("missing", &json!({"response":{"docs":[]}}))
+                .unwrap()
+                .exists
+        );
+        assert!(parse_maven_response("lib", &json!({})).is_err());
+    }
+
+    #[test]
+    fn hex_checks_only_latest_retirement() {
+        let mut v = json!({"latest_version":"2","inserted_at":"2016-01-01","downloads":{"all":25,"recent":7},
+            "meta":{"licenses":["MIT","ISC"],"links":{"Docs":"https://hexdocs.pm/lib","Source":"https://github.com/acme/lib"}},
+            "retirements":{"1":{"reason":"invalid"}}});
+        let info = parse_hex_response("lib", &v);
+        assert!(info.deprecated_or_yanked.is_none());
+        assert_eq!(
+            info.repo_url.as_deref(),
+            Some("https://github.com/acme/lib")
+        );
+        assert_eq!(
+            (info.downloads_total, info.downloads_recent),
+            (Some(25), Some(7))
+        );
+        assert_eq!(info.license.as_deref(), Some("MIT OR ISC"));
+        assert_eq!(info.created_at.as_deref(), Some("2016-01-01"));
+        v["retirements"]["2"] = json!({"reason":"security"});
+        assert!(
+            parse_hex_response("lib", &v)
+                .deprecated_or_yanked
+                .unwrap()
+                .contains("security")
+        );
+    }
+
+    #[test]
+    fn pub_reads_oldest_publication_and_discontinuation() {
+        let v = json!({"latest":{"version":"2","pubspec":{"repository":"https://github.com/a/b"}},
+            "versions":[{"published":"2024-01-01"},{"published":"2021-01-01"}],"isDiscontinued":true});
+        let info = parse_pub_response("b", &v);
+        assert_eq!(info.created_at.as_deref(), Some("2021-01-01"));
+        assert_eq!(info.latest_version.as_deref(), Some("2"));
+        assert_eq!(info.repo_url.as_deref(), Some("https://github.com/a/b"));
+        assert!(info.deprecated_or_yanked.is_some());
+    }
+
+    #[test]
+    fn native_indexes_read_only_version_keys_and_matching_directories() {
+        let conan = parse_conan_response(
+            "fmt",
+            "versions:\n  '1.9':\n    folder: all\n  \"1.10\":\n    folder: all\nother:\n  999:",
+        );
+        assert_eq!(conan.latest_version.as_deref(), Some("1.10"));
+        let v =
+            json!({"version-semver":"3.4.5","homepage":"https://github.com/a/b","license":"MIT"});
+        let port = parse_vcpkg_response("b", &v);
+        assert_eq!(port.latest_version.as_deref(), Some("3.4.5"));
+        assert_eq!(port.license.as_deref(), Some("MIT"));
+        assert_eq!(port.repo_url.as_deref(), Some("https://github.com/a/b"));
+        let dirs = json!([{"type":"dir","name":"a.1.10"},{"type":"dir","name":"a.1.9"},
+            {"type":"dir","name":"b.3"},{"type":"file","name":"a.5"}]);
+        assert_eq!(
+            parse_opam_response("a", &dirs).latest_version.as_deref(),
+            Some("1.10")
         );
     }
 }

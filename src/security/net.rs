@@ -22,6 +22,17 @@ const HOSTS: &[&str] = &[
     "proxy.golang.org",
     "repo.packagist.org",
     "api.nuget.org",
+    "hackage.haskell.org",
+    "search.maven.org",
+    "hex.pm",
+    "pub.dev",
+    "api.crossref.org",
+    "api.openalex.org",
+    "export.arxiv.org",
+    "www.ebi.ac.uk",
+    "clinicaltrials.gov",
+    "huggingface.co",
+    "api.osv.dev",
 ];
 #[derive(Debug, Error)]
 pub enum NetError {
@@ -92,7 +103,7 @@ async fn capped_body(mut response: reqwest::Response) -> Result<Vec<u8>, NetErro
 #[derive(Clone)]
 pub struct SafeHttpClient {
     client: reqwest::Client,
-    extra_origin: Option<(String, Option<u16>, String)>,
+    extra_origins: Vec<(String, Option<u16>, String)>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConditionalText {
@@ -107,7 +118,14 @@ impl SafeHttpClient {
         search_url: Option<&str>,
         ca_bundle: Option<&std::path::Path>,
     ) -> Result<Self, NetError> {
-        let extra_origin = search_url
+        Self::new_with_origins(search_url.as_slice(), ca_bundle)
+    }
+    pub fn new_with_origins(
+        extra_urls: &[&str],
+        ca_bundle: Option<&std::path::Path>,
+    ) -> Result<Self, NetError> {
+        let extra_origins = extra_urls
+            .iter()
             .map(|s| {
                 let u = Url::parse(s).map_err(|e| NetError::Url(e.to_string()))?;
                 validate_url_parts(&u, true)?;
@@ -117,7 +135,7 @@ impl SafeHttpClient {
                     u.scheme().to_ascii_lowercase(),
                 ))
             })
-            .transpose()?;
+            .collect::<Result<_, _>>()?;
         let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(5))
@@ -133,7 +151,7 @@ impl SafeHttpClient {
             .map_err(|e| NetError::Request(e.to_string()))?;
         Ok(Self {
             client,
-            extra_origin,
+            extra_origins,
         })
     }
     pub fn check(&self, url: &str) -> Result<Url, NetError> {
@@ -142,9 +160,10 @@ impl SafeHttpClient {
             .host_str()
             .ok_or_else(|| NetError::Url("missing host".into()))?
             .to_ascii_lowercase();
-        let explicit = self.extra_origin.as_ref().is_some_and(|(h, p, s)| {
-            h == &host && p == &u.port_or_known_default() && s == u.scheme()
-        });
+        let explicit = self
+            .extra_origins
+            .iter()
+            .any(|(h, p, s)| h == &host && p == &u.port_or_known_default() && s == u.scheme());
         validate_url_parts(&u, explicit)?;
         if !HOSTS.contains(&host.as_str()) && !explicit {
             return Err(NetError::Disallowed(host));

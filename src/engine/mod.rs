@@ -1,6 +1,9 @@
 mod compare;
 mod discover;
+pub mod scrutinize;
 mod verify;
+
+pub use scrutinize::*;
 
 pub use compare::compare_markdown;
 
@@ -60,6 +63,7 @@ pub struct DiscoverResult {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct CompareParams {
+    #[serde(default)]
     pub repos: Vec<String>,
     #[serde(default)]
     pub profile: Option<String>,
@@ -142,6 +146,9 @@ pub struct DoctorReport {
     pub cache_stats: DoctorCacheStats,
     pub search_url_configured: bool,
     pub search_url_ready: Option<bool>,
+    pub crawl_url_configured: bool,
+    pub crawl_url_ready: Option<bool>,
+    pub kernel_backend: String,
 }
 
 pub struct Engine {
@@ -189,7 +196,17 @@ pub(super) fn infer_ecosystem(language: Option<&str>) -> Option<&'static str> {
         Some("packagist")
     } else if l == "c#" || l == "f#" || l.contains("csharp") || l.contains(".net") {
         Some("nuget")
-    } else if l.contains("java") {
+    } else if l.contains("haskell") {
+        Some("hackage")
+    } else if matches!(l.as_str(), "elixir" | "erlang") {
+        Some("hex")
+    } else if matches!(l.as_str(), "dart" | "flutter") {
+        Some("pub")
+    } else if matches!(l.as_str(), "c" | "c++" | "c/c++") {
+        Some("vcpkg")
+    } else if l == "ocaml" {
+        Some("opam")
+    } else if l.contains("java") || matches!(l.as_str(), "kotlin" | "scala") {
         Some("maven")
     } else {
         None

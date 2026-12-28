@@ -19,13 +19,13 @@ pub struct DepsDevSignal {
 
 fn system_name(ecosystem: &str) -> Option<&'static str> {
     match ecosystem.to_ascii_lowercase().as_str() {
-        "cargo" | "crates" | "rust" => Some("cargo"),
-        "npm" | "node" | "javascript" | "js" => Some("npm"),
-        "pypi" | "python" | "pip" => Some("pypi"),
-        "go" | "golang" => Some("go"),
-        "maven" | "java" => Some("maven"),
-        "rubygems" | "ruby" | "gem" => Some("rubygems"),
-        "nuget" | "dotnet" | "csharp" => Some("nuget"),
+        "cargo" | "crates" | "rust" => Some("CARGO"),
+        "npm" | "node" | "javascript" | "js" => Some("NPM"),
+        "pypi" | "python" | "pip" => Some("PYPI"),
+        "go" | "golang" => Some("GO"),
+        "maven" | "java" | "kotlin" | "scala" => Some("MAVEN"),
+        "rubygems" | "ruby" | "gem" => Some("RUBYGEMS"),
+        "nuget" | "dotnet" | "csharp" => Some("NUGET"),
         _ => None,
     }
 }
@@ -39,7 +39,7 @@ fn default_version(body: &Value) -> Option<String> {
         .and_then(|v| v.get("versionKey"))
         .and_then(|k| k.get("version"))
         .and_then(Value::as_str)
-        .map(str::to_owned)
+        .map(|s| clean(s, 128).0)
 }
 
 fn earliest_published_at(body: &Value) -> Option<String> {
@@ -50,7 +50,7 @@ fn earliest_published_at(body: &Value) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .min()
-        .map(str::to_owned)
+        .map(|s| clean(s, 64).0)
 }
 
 fn parse_transitive_deps(body: &Value) -> Option<usize> {
@@ -105,7 +105,7 @@ async fn version_signal(
         if let Some(keys) = v.get("advisoryKeys").and_then(Value::as_array) {
             out.advisory_ids = keys
                 .iter()
-                .filter_map(|k| k.get("id").and_then(Value::as_str).map(str::to_owned))
+                .filter_map(|k| k.get("id").and_then(Value::as_str).map(|s| clean(s, 128).0))
                 .collect();
             out.vuln_count = out.advisory_ids.len();
         }
@@ -139,7 +139,7 @@ async fn project_scorecard(c: &SafeHttpClient, slug: &str) -> Option<ScorecardPa
             checks
                 .iter()
                 .filter_map(|ch| {
-                    let name = ch.get("name").and_then(Value::as_str)?.to_owned();
+                    let name = clean(ch.get("name").and_then(Value::as_str)?, 128).0;
                     let score = ch.get("score").and_then(Value::as_f64).unwrap_or(-1.0);
                     Some((name, score))
                 })
@@ -176,10 +176,14 @@ pub async fn signal_for_version(
     version: Option<&str>,
     repo_slug: Option<&str>,
 ) -> Result<Option<DepsDevSignal>, ClientError> {
-    if !online(cfg.privacy) {
-        return Ok(None);
+    let mut eco = ecosystem.to_ascii_lowercase();
+    // deps.dev has no registry system for these ecosystems, so their cached
+    // signal is the GitHub project Scorecard entry.
+    let mut system = system_name(&eco);
+    if system.is_none() {
+        eco = "github".to_owned();
+        system = system_name(&eco);
     }
-    let eco = ecosystem.to_ascii_lowercase();
     let key = match version {
         Some(v) => format!(
             "depsdev:{eco}:{package}@{v}:{}",
@@ -190,6 +194,12 @@ pub async fn signal_for_version(
     if let Some(v) = parse_cached::<Option<DepsDevSignal>>(cache, &key)? {
         return Ok(v);
     }
+    if !online(cfg.privacy) {
+        return Ok(None);
+    }
+    for value in [Some(package), version, repo_slug].into_iter().flatten() {
+        check_outbound(cfg, value)?;
+    }
     let c = client(cfg)?;
     let mut out = DepsDevSignal {
         package: package.to_owned(),
@@ -197,7 +207,6 @@ pub async fn signal_for_version(
         ..Default::default()
     };
     let mut found = false;
-    let system = system_name(&eco);
     if let (Some(system), Some(explicit_version), Some(slug)) = (system, version, repo_slug) {
         let url = format!(
             "https://api.deps.dev/v3alpha/systems/{system}/packages/{}",

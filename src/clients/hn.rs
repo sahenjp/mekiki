@@ -77,15 +77,16 @@ pub async fn search(
     query: &str,
     limit: usize,
 ) -> Result<Vec<HnMention>, ClientError> {
-    if cfg.privacy != PrivacyProfile::Standard {
-        return Ok(Vec::new());
-    }
     let keywords = core_keywords(query);
     let q = cleaned_query(query);
     let key = format!("hn:{q}:{limit}");
     let raw: Vec<HnMention> = if let Some(v) = parse_cached(cache, &key)? {
         v
     } else {
+        if cfg.privacy != PrivacyProfile::Standard {
+            return Ok(Vec::new());
+        }
+        check_outbound(cfg, query)?;
         let c = client(cfg)?;
         let url = format!(
             "https://hn.algolia.com/api/v1/search?query={}&tags=story&hitsPerPage={}",
@@ -118,7 +119,7 @@ pub async fn search(
                     created_at: h
                         .get("created_at")
                         .and_then(Value::as_str)
-                        .map(str::to_owned),
+                        .map(|s| clean(s, 64).0),
                 })
             })
             .collect();

@@ -1,4 +1,5 @@
 use crate::engine::{CompareItem, CompareResult};
+use crate::scoring::effective_license;
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -114,6 +115,8 @@ fn meta_row(label: &str, value: String) -> String {
 fn render_item(idx: usize, item: &CompareItem) -> String {
     let s = &item.scored.summary;
     let d = &item.detail;
+    let license =
+        effective_license(&d.summary, item.registry.as_ref()).or(d.summary.license_name.as_deref());
     let mut h = String::with_capacity(4096);
 
     h.push_str("<article class=\"card\"><header class=\"card-head\">");
@@ -127,7 +130,7 @@ fn render_item(idx: usize, item: &CompareItem) -> String {
     if let Some(lang) = &s.language {
         let _ = write!(h, "<span class=\"badge\">{}</span>", escape_html(lang));
     }
-    if let Some(lic) = s.license_spdx.as_deref().or(s.license_name.as_deref()) {
+    if let Some(lic) = license {
         let _ = write!(h, "<span class=\"badge\">{}</span>", escape_html(lic));
     }
     if let Some(eco) = &item.ecosystem {
@@ -187,7 +190,7 @@ fn render_item(idx: usize, item: &CompareItem) -> String {
     h.push_str(&meta_row("Open issues", s.open_issues.to_string()));
     h.push_str(&meta_row("Merged PRs", s.merged_prs.to_string()));
     h.push_str(&meta_row("Latest release", esc_opt(&s.latest_release)));
-    h.push_str(&meta_row("License", esc_opt(&s.license_spdx)));
+    h.push_str(&meta_row("License", escape_html(license.unwrap_or("-"))));
     h.push_str(&meta_row("Pushed", esc_opt(&s.pushed_at)));
     if !d.manifests.is_empty() {
         let manifests = d
@@ -370,4 +373,52 @@ pub fn write_compare_html(result: &CompareResult, path: &Path) -> std::io::Resul
         std::fs::create_dir_all(parent)?;
     }
     std::fs::write(path, render_compare_html(result))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clients::{RepoDetails, RepoSummary, registries::RegistryInfo};
+    use crate::config::PrivacyProfile;
+    use crate::engine::compare_markdown;
+    use crate::scoring::{ScoreBreakdown, ScoredCandidate};
+
+    #[test]
+    fn html_and_markdown_use_the_same_license() {
+        for (spdx, expected) in [
+            (None, "MIT"),
+            (Some("NOASSERTION"), "MIT"),
+            (Some("BSD-3-Clause"), "BSD-3-Clause"),
+        ] {
+            let summary = RepoSummary {
+                license_spdx: spdx.map(str::to_owned),
+                license_name: Some("GitHub license name".into()),
+                ..RepoSummary::default()
+            };
+            let item = CompareItem {
+                detail: RepoDetails {
+                    summary: summary.clone(),
+                    ..RepoDetails::default()
+                },
+                ecosystem: None,
+                package: "example".into(),
+                deps: None,
+                registry: Some(RegistryInfo {
+                    license: Some("MIT".into()),
+                    ..RegistryInfo::default()
+                }),
+                scored: ScoredCandidate {
+                    summary,
+                    total_score: 0.0,
+                    breakdown: ScoreBreakdown::default(),
+                    risk_flags: Vec::new(),
+                },
+            };
+            let html = render_item(0, &item);
+            assert!(html.contains(&format!("<span class=\"badge\">{expected}</span>")));
+            assert!(html.contains(&format!("<dt>License</dt><dd>{expected}</dd>")));
+            let markdown = compare_markdown("production_safe", PrivacyProfile::Offline, &[item]);
+            assert!(markdown.contains(&format!("| {expected} |")));
+        }
+    }
 }

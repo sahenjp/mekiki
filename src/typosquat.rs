@@ -909,6 +909,168 @@ const NUGET_POPULAR: &[&str] = &[
     "serilog.sinks.seq",
 ];
 
+const HACKAGE_POPULAR: &[&str] = &[
+    "aeson",
+    "text",
+    "bytestring",
+    "containers",
+    "vector",
+    "lens",
+    "mtl",
+    "transformers",
+    "parsec",
+    "megaparsec",
+    "conduit",
+    "servant",
+    "yesod",
+    "warp",
+    "wai",
+    "attoparsec",
+    "async",
+    "stm",
+    "quickcheck",
+    "hspec",
+    "optparse-applicative",
+    "pandoc",
+    "http-client",
+    "http-conduit",
+    "persistent",
+    "unordered-containers",
+    "cassava",
+    "tasty",
+    "cryptonite",
+];
+
+const MAVEN_POPULAR: &[&str] = &[
+    "com.google.guava:guava",
+    "org.apache.commons:commons-lang3",
+    "com.fasterxml.jackson.core:jackson-databind",
+    "com.fasterxml.jackson.core:jackson-core",
+    "org.slf4j:slf4j-api",
+    "ch.qos.logback:logback-classic",
+    "org.junit.jupiter:junit-jupiter",
+    "org.springframework.boot:spring-boot-starter",
+    "io.netty:netty-all",
+    "com.google.code.gson:gson",
+    "org.mockito:mockito-core",
+    "org.apache.httpcomponents.client5:httpclient5",
+    "org.apache.logging.log4j:log4j-core",
+    "com.squareup.okhttp3:okhttp",
+    "commons-io:commons-io",
+    "org.jetbrains.kotlin:kotlin-stdlib",
+];
+
+const HEX_POPULAR: &[&str] = &[
+    "phoenix",
+    "ecto",
+    "plug",
+    "jason",
+    "req",
+    "finch",
+    "tesla",
+    "oban",
+    "live_view",
+    "phoenix_live_view",
+    "absinthe",
+    "broadway",
+    "swoosh",
+    "postgrex",
+    "cowboy",
+    "bandit",
+    "decimal",
+    "nimble_options",
+    "telemetry",
+    "ex_doc",
+];
+
+const PUB_POPULAR: &[&str] = &[
+    "http",
+    "dio",
+    "provider",
+    "riverpod",
+    "bloc",
+    "flutter_bloc",
+    "freezed",
+    "json_annotation",
+    "intl",
+    "path_provider",
+    "shared_preferences",
+    "go_router",
+    "flutter_riverpod",
+    "get_it",
+    "uuid",
+    "collection",
+    "shelf",
+    "drift",
+    "mockito",
+];
+
+const CONAN_POPULAR: &[&str] = &[
+    "boost",
+    "openssl",
+    "zlib",
+    "fmt",
+    "spdlog",
+    "nlohmann_json",
+    "catch2",
+    "gtest",
+    "eigen",
+    "protobuf",
+    "grpc",
+    "curl",
+    "sqlite3",
+    "libpng",
+    "zstd",
+    "libjpeg",
+    "libxml2",
+    "sdl",
+    "opencv",
+];
+
+const VCPKG_POPULAR: &[&str] = &[
+    "boost",
+    "openssl",
+    "zlib",
+    "fmt",
+    "spdlog",
+    "nlohmann-json",
+    "catch2",
+    "gtest",
+    "eigen3",
+    "protobuf",
+    "grpc",
+    "curl",
+    "sqlite3",
+    "libpng",
+    "zstd",
+    "libjpeg-turbo",
+    "libxml2",
+    "sdl2",
+    "opencv4",
+];
+
+const OPAM_POPULAR: &[&str] = &[
+    "dune",
+    "core",
+    "base",
+    "lwt",
+    "cohttp",
+    "yojson",
+    "cmdliner",
+    "ppx_deriving",
+    "alcotest",
+    "menhir",
+    "dream",
+    "eio",
+    "utop",
+    "ocamlformat",
+    "ocaml-lsp-server",
+    "ppx_jane",
+    "angstrom",
+    "cstruct",
+    "zarith",
+];
+
 #[derive(Debug)]
 struct PopularEntry {
     raw: &'static str,
@@ -941,6 +1103,13 @@ static RUBYGEMS_TABLE: OnceLock<Vec<PopularEntry>> = OnceLock::new();
 static GO_TABLE: OnceLock<Vec<PopularEntry>> = OnceLock::new();
 static PACKAGIST_TABLE: OnceLock<Vec<PopularEntry>> = OnceLock::new();
 static NUGET_TABLE: OnceLock<Vec<PopularEntry>> = OnceLock::new();
+static HACKAGE_TABLE: OnceLock<Vec<PopularEntry>> = OnceLock::new();
+static MAVEN_TABLE: OnceLock<Vec<PopularEntry>> = OnceLock::new();
+static HEX_TABLE: OnceLock<Vec<PopularEntry>> = OnceLock::new();
+static PUB_TABLE: OnceLock<Vec<PopularEntry>> = OnceLock::new();
+static CONAN_TABLE: OnceLock<Vec<PopularEntry>> = OnceLock::new();
+static VCPKG_TABLE: OnceLock<Vec<PopularEntry>> = OnceLock::new();
+static OPAM_TABLE: OnceLock<Vec<PopularEntry>> = OnceLock::new();
 
 fn table_for(
     lock: &'static OnceLock<Vec<PopularEntry>>,
@@ -969,6 +1138,13 @@ fn popular_table(ecosystem: &str) -> Option<&'static [PopularEntry]> {
             Some(table_for(&PACKAGIST_TABLE, "packagist", PACKAGIST_POPULAR))
         }
         "nuget" | "dotnet" | "csharp" => Some(table_for(&NUGET_TABLE, "nuget", NUGET_POPULAR)),
+        "hackage" => Some(table_for(&HACKAGE_TABLE, "hackage", HACKAGE_POPULAR)),
+        "maven" => Some(table_for(&MAVEN_TABLE, "maven", MAVEN_POPULAR)),
+        "hex" => Some(table_for(&HEX_TABLE, "hex", HEX_POPULAR)),
+        "pub" => Some(table_for(&PUB_TABLE, "pub", PUB_POPULAR)),
+        "conan" => Some(table_for(&CONAN_TABLE, "conan", CONAN_POPULAR)),
+        "vcpkg" => Some(table_for(&VCPKG_TABLE, "vcpkg", VCPKG_POPULAR)),
+        "opam" => Some(table_for(&OPAM_TABLE, "opam", OPAM_POPULAR)),
         _ => None,
     }
 }
@@ -1264,4 +1440,33 @@ pub fn find_typosquat_match(ecosystem: &str, package: &str) -> Option<TyposquatM
 /// Return the popular package that `package` suspiciously resembles, if any.
 pub fn find_typosquat_target(ecosystem: &str, package: &str) -> Option<&'static str> {
     find_typosquat_match(ecosystem, package).map(|m| m.target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn additional_ecosystems_detect_typos_and_accept_exact_names() {
+        for (ecosystem, typo, popular) in [
+            ("hackage", "aeosn", "aeson"),
+            ("maven", "com.google.guava:guvaa", "com.google.guava:guava"),
+            ("hex", "pheonix", "phoenix"),
+            ("pub", "rivperod", "riverpod"),
+            ("conan", "nlohman_json", "nlohmann_json"),
+            ("vcpkg", "eiegn3", "eigen3"),
+            ("opam", "yojsno", "yojson"),
+        ] {
+            assert_eq!(
+                find_typosquat_target(ecosystem, typo),
+                Some(popular),
+                "{ecosystem}"
+            );
+            assert_eq!(
+                find_typosquat_target(ecosystem, popular),
+                None,
+                "{ecosystem}"
+            );
+        }
+    }
 }

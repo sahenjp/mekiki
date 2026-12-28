@@ -2,9 +2,28 @@
 
 ## [Unreleased]
 
+## 2026.12.10
+
 ### Added
 
+- Multi-genre verification and scrutiny across scientific papers, AI models/datasets, security advisories, artifacts, and 15 OSS ecosystems (JSON output contract v1.4.0, 11 read-only MCP tools).
+- Scientific paper verification and citation snowballing (`mekiki paper` / `oss_verify_paper`): cross-checks DOI, arXiv, PMID, and title queries across Crossref, OpenAlex, arXiv, Europe PMC, and ClinicalTrials.gov v2 for retractions, withdrawals, corrections, expressions of concern, and clinical trial registry existence, plus OpenAlex backward/forward citation chains (`--refs`, `--cites`).
+- Offline deterministic forensic auditing (`mekiki scrutinize` / `oss_scrutinize_artifact` with `openWorldHint: false`): GRIM and GRIMMER consistency tests, APA test-statistic p-value recomputation (`t`, `F`, `chi2`, `r`, `z`), percentage closure, Benford advisory checks, CSV/TSV and zip-bomb-guarded `.xlsx` formula vs cached-value and linear-ramp/cloned-column detection, PDF `/XObject` image reuse, white-rectangle occlusion unmasking, incremental `%%EOF` and `/JavaScript`/`/Launch` threat checks, RNG-to-output code synthesis detection, LLM leakage scanning, identifier extraction, and SARIF 2.1.0 export.
+- AI model/dataset verification (`mekiki model` / `oss_verify_model`) via HuggingFace Hub checking unsafe pickle weight files (`.bin`, `.pkl`, `.pt`), `trust_remote_code` scripts, `.safetensors` presence, license, and retraction state of linked arXiv papers.
+- Universal security advisory verification (`mekiki advisory` / `oss_verify_advisory`) via OSV.dev across CVE, GHSA, RUSTSEC, PYSEC, GO, and HSEC identifiers.
+- Seven additional package ecosystems and 11 manifest/lockfile formats (15 ecosystems and 25 manifest formats total): Haskell (`hackage`, `*.cabal`, `cabal.project.freeze`), JVM (`maven`, `pom.xml`), Elixir (`hex`, `mix.exs`, `mix.lock`), Dart/Flutter (`pub`, `pubspec.yaml`, `pubspec.lock`), C/C++ (`conan`, `vcpkg`, `conanfile.txt`, `vcpkg.json`), OCaml (`opam`, `*.opam`), and Zig (`build.zig.zon`), with expanded typosquatting dictionaries and `mekiki hook` command recognition.
+- Native `imozuru` topic-directory corpus auditing (`mekiki scrutinize <topic_dir>`) combining verbatim quote verification across `extracts.json` and `digest.json`, per-source forensics and prompt-injection checks, and online identifier cross-verification, plus bidirectional `skills/mekiki/scripts/imozuru_bridge.py` exchange (`export` and `collect --extended`).
+- Recommended optional self-hosted companion integration for RustXNG (`MEKIKI_SEARCH_URL` / `RUSTXNG_URL`) and RustCrawl (`MEKIKI_CRAWL_URL` / `RUSTCRAWL_URL`), with `mekiki setup --stack`, `mekiki doctor` readiness probes, and `docs/RUSTXNG_RUSTCRAWL.md`.
+- Runtime-dispatched x86_64 AVX2/SSE2/inline-ASM `popcnt` and AArch64 NEON compute kernels (`src/kernels.rs`) with bit-exact scalar Rust fallbacks and optional `--features native-c` C11 kernels (`native/mekiki_kernels.{h,c}`), plus a zero-dependency Lean 4 formal verification suite (`formal/MekikiProofs/`, 54 theorems, zero `sorry`).
+- CLI `--pkg-version` and `--genre` flags on `mekiki verify` and `--crawl-url` global flag.
 - Non-clone unexpected binary detection in `inspect` / `oss_inspect`: scans the already-fetched recursive repository tree (no extra network requests or binary downloads) for committed executable/native binary paths (`.exe`, `.dll`, `.pyd`, `.so`, versioned `.so.*`, `.dylib`, `.msi`, `.jar`, `.scr`, `.vbs`), exposing additive optional `unexpected_binaries` (capped at 50), `unexpected_binaries_omitted`, and `tree_truncated` fields on `RepoInspect` and warning output in CLI text mode as an advisory review signal (issue #31).
+
+### Fixed
+
+- Hardened `mekiki hook`: bounded `eval` recursion depth (`indirection_depth_exceeded`), blocked unresolved shell expansions (`${IFS}`), scanned `pip install -e/--editable` targets, ignored trailing `#` shell comments, added missing value-taking flags (`--trusted-host` with TLS-bypass flag, `--timeout`, `--retries`, `--proxy`, `-tags`, `--tag`, `--working-dir`), and fixed cross-ecosystem target deduplication.
+- Fixed IPv6 ULA/link-local/loopback detection and `pkg@version` email false positives in `src/security/dlp.rs`, trailing-byte Base64 trimming in `src/security/prompt_guard.rs`, extensionless shebang script scanning and `.git` skip warnings in `src/skill_scan.rs`, and JSON-safe secret scrubbing in `src/cache.rs`.
+- Fixed warm cache reuse in offline mode across registries, `deps.dev`, Hacker News, RustXNG, and RustCrawl; normalized non-deps.dev ecosystems to `github` for OpenSSF Scorecard cache reuse.
+- Fixed audit classification of local `path`/`git`/`workspace:`/`file:` and virtual Composer dependencies, `Gemfile.lock` platform suffixes, PyPI all-file yank detection, Packagist multi-license preservation and path-segment validation, compound SPDX copyleft detection, HTML vs Markdown license parity, `oss_compare` single-`repo` shorthand, and `mekiki update` atomic `create_new` staging.
 
 ## 2026.12.9
 

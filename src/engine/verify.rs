@@ -3,10 +3,9 @@ use crate::cache::CacheStats;
 use crate::clients::{self, RepoInspect, registries::RegistryInfo};
 use crate::config::PrivacyProfile;
 use crate::security::{
-    SafeHttpClient, scrub_secrets, validate_query, validate_repo_file_path, validate_repo_slug,
-    validate_safe_arg,
+    scrub_secrets, validate_query, validate_repo_file_path, validate_repo_slug, validate_safe_arg,
 };
-use crate::verify::{self, VerificationInput, VerifyReport, VerifyStatus};
+use crate::verify::{self, VerificationInput, VerifyCheck, VerifyReport, VerifyStatus};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -63,12 +62,24 @@ impl Engine {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("auto");
+        validate_safe_arg(eco_raw, &self.cfg.policy.dlp)?;
         let explicit = normalize_verify_ecosystem(eco_raw).ok_or_else(|| {
             EngineError::Invalid(format!(
-                "unsupported ecosystem: {eco_raw} (expected github, crates, npm, pypi, rubygems, go, packagist, nuget, or auto)"
+                "unsupported ecosystem: {eco_raw} (expected github, crates, npm, pypi, rubygems, go, packagist, nuget, hackage, maven, hex, pub, conan, vcpkg, opam, or auto)"
             ))
         })?;
 
+        let explicit = if explicit == VerifyEcosystem::Auto
+            && params
+                .target
+                .trim()
+                .split_once('/')
+                .is_some_and(|(host, _)| !host.starts_with('@') && host.contains('.'))
+        {
+            VerifyEcosystem::Go
+        } else {
+            explicit
+        };
         let explicit_package_slash_name = matches!(
             explicit,
             VerifyEcosystem::Packagist | VerifyEcosystem::Go | VerifyEcosystem::Npm
@@ -82,6 +93,7 @@ impl Engine {
 
         let mut resolved_repo: Option<String> = None;
         if let Some(repo) = &params.repo {
+            validate_safe_arg(repo, &self.cfg.policy.dlp)?;
             validate_repo_slug(repo)
                 .map_err(|_| EngineError::Invalid(format!("invalid repository slug: {repo}")))?;
             resolved_repo = Some(repo.trim().to_owned());
@@ -183,7 +195,7 @@ impl Engine {
         let package_name = validate_safe_arg(&package_name, &self.cfg.policy.dlp)?;
 
         let registry_eco: Option<&'static str> = match explicit {
-            VerifyEcosystem::Auto => inferred.filter(|e| *e != "maven"),
+            VerifyEcosystem::Auto => inferred,
             _ => registry_eco_for_explicit(explicit),
         };
         let needs_probe = matches!(explicit, VerifyEcosystem::Auto)
@@ -193,22 +205,31 @@ impl Engine {
             matches!(kind, TargetKind::Package(_)) && resolved_repo.is_none();
 
         let (registry, eco_label, mut deps) = if needs_probe {
-            let (cr, nm, py, rb) = tokio::join!(
-                clients::registries::lookup(&self.cfg, &self.cache, "crates", &package_name),
-                clients::registries::lookup(&self.cfg, &self.cache, "npm", &package_name),
-                clients::registries::lookup(&self.cfg, &self.cache, "pypi", &package_name),
-                clients::registries::lookup(&self.cfg, &self.cache, "rubygems", &package_name),
+            let probe =
+                |eco| clients::registries::lookup(&self.cfg, &self.cache, eco, &package_name);
+            let (cr, nm, py, rb, ha, hx, pb) = tokio::join!(
+                probe("crates"),
+                probe("npm"),
+                probe("pypi"),
+                probe("rubygems"),
+                probe("hackage"),
+                probe("hex"),
+                probe("pub"),
             );
-            let oks: Vec<(&'static str, RegistryInfo)> =
-                [("crates", cr), ("npm", nm), ("pypi", py), ("rubygems", rb)]
-                    .into_iter()
-                    .filter_map(|(e, r)| r.ok().map(|i| (e, i)))
-                    .collect();
-            let picked = oks.iter().find(|(_, i)| i.exists).or_else(|| oks.first());
-            let (label, reg) = match picked {
-                Some((e, i)) => ((*e).to_owned(), Some((*i).clone())),
-                None => ("unknown".to_owned(), None),
+            let results = [cr, nm, py, rb, ha, hx, pb];
+            let all_missing = results
+                .iter()
+                .all(|r| r.as_ref().is_ok_and(|r| r.fetch_attempted && !r.exists));
+            let mut found = results.into_iter().flatten();
+            let reg = if all_missing {
+                found.next()
+            } else {
+                found.find(|r| r.exists)
             };
+            let label = reg
+                .as_ref()
+                .filter(|r| r.exists)
+                .map_or_else(|| "unknown".to_owned(), |r| r.ecosystem.clone());
             let dep = if defer_deps_for_registry_repo {
                 None
             } else {
@@ -259,23 +280,16 @@ impl Engine {
             } else {
                 tokio::join!(registry_fut, deps_fut)
             };
-            let label = match explicit {
-                VerifyEcosystem::Github => "github".to_owned(),
-                VerifyEcosystem::Crates => "crates".to_owned(),
-                VerifyEcosystem::Npm => "npm".to_owned(),
-                VerifyEcosystem::Pypi => "pypi".to_owned(),
-                VerifyEcosystem::Rubygems => "rubygems".to_owned(),
-                VerifyEcosystem::Go => "go".to_owned(),
-                VerifyEcosystem::Packagist => "packagist".to_owned(),
-                VerifyEcosystem::Nuget => "nuget".to_owned(),
-                VerifyEcosystem::Auto => inferred.map(str::to_owned).unwrap_or_else(|| {
-                    if resolved_repo.is_some() {
-                        "github".to_owned()
-                    } else {
-                        "unknown".to_owned()
-                    }
-                }),
-            };
+            let label = if deps_eco == "auto" {
+                if resolved_repo.is_some() {
+                    "github"
+                } else {
+                    "unknown"
+                }
+            } else {
+                deps_eco
+            }
+            .to_owned();
             (reg, label, dep)
         };
 
@@ -366,6 +380,9 @@ impl Engine {
             let registry_semaphore = Arc::new(tokio::sync::Semaphore::new(AUDIT_CONCURRENCY));
             let mut registry_set = tokio::task::JoinSet::new();
             for target in &validated {
+                if validate_package_name(&target.package).is_err() {
+                    continue;
+                }
                 let cfg = self.cfg.clone();
                 let cache = Arc::clone(&self.cache);
                 let ecosystem = target.ecosystem.clone();
@@ -426,20 +443,36 @@ impl Engine {
                     .expect("audit semaphore closed");
                 let result = engine
                     .verify(VerifyParams {
-                        target: target.package,
-                        ecosystem: Some(target.ecosystem),
+                        target: target.package.clone(),
+                        ecosystem: Some(target.ecosystem.clone()),
                         repo: None,
                         version: target.version,
                     })
                     .await;
-                (idx, result)
+                let report = result.unwrap_or_else(|error| {
+                    let detail = clients::clean(&error.to_string(), 512).0;
+                    VerifyReport {
+                        target: clients::clean(&target.package, 128).0,
+                        ecosystem: clients::clean(&target.ecosystem, 64).0,
+                        resolved_repo: None,
+                        status: VerifyStatus::Fail,
+                        checks: vec![VerifyCheck {
+                            name: "validation".into(),
+                            status: VerifyStatus::Fail,
+                            detail: detail.clone(),
+                        }],
+                        risk_flags: vec!["target_invalid".into()],
+                        summary: format!("Target verification failed: {detail}"),
+                    }
+                });
+                (idx, report)
             });
         }
         while let Some(joined) = set.join_next().await {
             let (idx, result) = joined.map_err(|e| {
                 EngineError::Invalid(format!("audit verification task failed: {e}"))
             })?;
-            slots[idx] = Some(result?);
+            slots[idx] = Some(result);
         }
         let results: Vec<VerifyReport> = slots.into_iter().flatten().collect();
         let passed = results
@@ -477,21 +510,10 @@ impl Engine {
             fresh_entries: 0,
         });
         let search_url_configured = self.cfg.search_url.is_some();
-        let search_url_ready =
-            if search_url_configured && self.cfg.privacy != PrivacyProfile::Offline {
-                let base = self
-                    .cfg
-                    .search_url
-                    .as_deref()
-                    .unwrap_or_default()
-                    .trim_end_matches('/');
-                match SafeHttpClient::new(self.cfg.search_url.as_deref()) {
-                    Ok(c) => Some(c.get_text(&format!("{base}/readyz"), None).await.is_ok()),
-                    Err(_) => Some(false),
-                }
-            } else {
-                None
-            };
+        let (search_url_ready, crawl_url_ready) = tokio::join!(
+            clients::rustxng::check_ready(&self.cfg),
+            clients::rustcrawl::check_ready(&self.cfg),
+        );
         DoctorReport {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             github_token_present: token_present,
@@ -502,6 +524,9 @@ impl Engine {
             },
             search_url_configured,
             search_url_ready,
+            crawl_url_configured: self.cfg.crawl_url.is_some(),
+            crawl_url_ready,
+            kernel_backend: crate::kernels::active_backend().to_owned(),
         }
     }
 }
@@ -516,6 +541,13 @@ fn registry_eco_for_explicit(explicit: VerifyEcosystem) -> Option<&'static str> 
         VerifyEcosystem::Go => Some("go"),
         VerifyEcosystem::Packagist => Some("packagist"),
         VerifyEcosystem::Nuget => Some("nuget"),
+        VerifyEcosystem::Hackage => Some("hackage"),
+        VerifyEcosystem::Maven => Some("maven"),
+        VerifyEcosystem::Hex => Some("hex"),
+        VerifyEcosystem::Pub => Some("pub"),
+        VerifyEcosystem::Conan => Some("conan"),
+        VerifyEcosystem::Vcpkg => Some("vcpkg"),
+        VerifyEcosystem::Opam => Some("opam"),
         VerifyEcosystem::Auto => None,
     }
 }
@@ -524,17 +556,13 @@ fn verify_deps_ecosystem(
     explicit: VerifyEcosystem,
     inferred: Option<&'static str>,
 ) -> &'static str {
-    match explicit {
-        VerifyEcosystem::Github => "github",
-        VerifyEcosystem::Crates => "crates",
-        VerifyEcosystem::Npm => "npm",
-        VerifyEcosystem::Pypi => "pypi",
-        VerifyEcosystem::Rubygems => "rubygems",
-        VerifyEcosystem::Go => "go",
-        VerifyEcosystem::Packagist => "packagist",
-        VerifyEcosystem::Nuget => "nuget",
-        VerifyEcosystem::Auto => inferred.unwrap_or("auto"),
-    }
+    registry_eco_for_explicit(explicit).unwrap_or_else(|| {
+        if explicit == VerifyEcosystem::Github {
+            "github"
+        } else {
+            inferred.unwrap_or("auto")
+        }
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -547,6 +575,13 @@ enum VerifyEcosystem {
     Go,
     Packagist,
     Nuget,
+    Hackage,
+    Maven,
+    Hex,
+    Pub,
+    Conan,
+    Vcpkg,
+    Opam,
     Auto,
 }
 
@@ -560,6 +595,13 @@ fn normalize_verify_ecosystem(raw: &str) -> Option<VerifyEcosystem> {
         "go" | "golang" => Some(VerifyEcosystem::Go),
         "packagist" | "php" | "composer" => Some(VerifyEcosystem::Packagist),
         "nuget" | "dotnet" | "csharp" => Some(VerifyEcosystem::Nuget),
+        "hackage" | "haskell" | "cabal" | "stack" => Some(VerifyEcosystem::Hackage),
+        "maven" | "java" | "kotlin" | "scala" => Some(VerifyEcosystem::Maven),
+        "hex" | "elixir" | "erlang" | "mix" => Some(VerifyEcosystem::Hex),
+        "pub" | "dart" | "flutter" => Some(VerifyEcosystem::Pub),
+        "conan" | "c" | "cpp" | "c++" => Some(VerifyEcosystem::Conan),
+        "vcpkg" => Some(VerifyEcosystem::Vcpkg),
+        "opam" | "ocaml" => Some(VerifyEcosystem::Opam),
         "auto" | "" => Some(VerifyEcosystem::Auto),
         _ => None,
     }
@@ -574,8 +616,11 @@ fn validate_package_name(target: &str) -> Result<(), EngineError> {
     let t = target.trim();
     let safe = !t.is_empty()
         && t.len() <= 128
+        && !t
+            .split('/')
+            .any(|segment| matches!(segment, "" | "." | ".."))
         && t.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | '@' | '/'));
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | '@' | '/' | ':'));
     if safe {
         Ok(())
     } else {

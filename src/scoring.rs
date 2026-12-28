@@ -162,7 +162,7 @@ pub(crate) fn days_old(timestamp: Option<&str>) -> Option<i64> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
     let now_nanos = i128::from(now.as_secs()) * NANOS_PER_SECOND + i128::from(now.subsec_nanos());
     let nanos_per_day = i128::from(SECONDS_PER_DAY) * NANOS_PER_SECOND;
-    Some(((now_nanos - timestamp) / nanos_per_day) as i64)
+    Some(((now_nanos - timestamp).max(0) / nanos_per_day) as i64)
 }
 
 fn tier_score(value: u64, tiers: &[(u64, f64)]) -> f64 {
@@ -356,13 +356,19 @@ pub(crate) fn effective_license<'a>(
 }
 
 pub(crate) fn license_is_copyleft(spdx: &str, copyleft: &[String]) -> bool {
-    copyleft.iter().any(|c| {
-        spdx.get(..c.len())
-            .is_some_and(|p| p.eq_ignore_ascii_case(c))
-            && spdx.get(c.len()..).is_none_or(|rest| {
-                rest.is_empty() || rest.starts_with('-') || rest.starts_with('+')
+    spdx.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | '/'))
+        .filter(|token| !token.is_empty())
+        .any(|token| {
+            let id = token.to_ascii_lowercase();
+            let base = id
+                .strip_suffix("-only")
+                .or_else(|| id.strip_suffix("-or-later"))
+                .or_else(|| id.strip_suffix('+'))
+                .unwrap_or(&id);
+            copyleft.iter().any(|configured| {
+                configured.eq_ignore_ascii_case(&id) || configured.eq_ignore_ascii_case(base)
             })
-    })
+        })
 }
 
 fn readiness_score(
@@ -425,13 +431,20 @@ pub fn score_repo(
         fit: fit_score(summary, query),
     };
     let w = policy.weights_for(profile);
-    let wsum = (w.maintenance + w.adoption + w.community + w.readiness + w.fit) as f64;
+    let denom = [w.maintenance, w.adoption, w.community, w.readiness, w.fit]
+        .into_iter()
+        .map(f64::from)
+        .sum::<f64>();
     let weighted = w.maintenance as f64 * breakdown.maintenance
         + w.adoption as f64 * breakdown.adoption
         + w.community as f64 * breakdown.community
         + w.readiness as f64 * breakdown.readiness
         + w.fit as f64 * breakdown.fit;
-    let mut total_score = (weighted / wsum * 20.0 * 100.0).round() / 100.0;
+    let mut total_score = if denom == 0.0 {
+        0.0
+    } else {
+        (weighted / denom * 20.0 * 100.0).round() / 100.0
+    };
     let minimal_deps = profile.to_ascii_lowercase().replace('-', "_") == "minimal_deps";
     if minimal_deps
         && let Some(dep_count) = deps.and_then(|d| d.transitive_deps)
@@ -451,7 +464,7 @@ pub fn score_repo(
     let mature = !summary.archived
         && summary.stars >= policy.risk.stale_days_mature_override_stars
         && summary.open_issues <= MATURE_STABLE_MAX_OPEN_ISSUES;
-    let stale = is_stale_age && summary.stars < policy.risk.stale_days_mature_override_stars;
+    let stale = is_stale_age && !mature;
 
     let mut risk_flags = Vec::new();
     if summary.archived {
@@ -505,7 +518,10 @@ pub fn score_repo(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_timestamp;
+    use super::{
+        MATURE_STABLE_MAX_OPEN_ISSUES, Policy, RepoSummary, days_old, license_is_copyleft,
+        parse_timestamp, score_repo,
+    };
 
     const NANOS_PER_SECOND: i128 = 1_000_000_000;
 
@@ -544,6 +560,68 @@ mod tests {
             "1970-01-01T00:00:00",
         ] {
             assert_eq!(parse_timestamp(value), None, "{value}");
+        }
+    }
+
+    #[test]
+    fn future_timestamps_have_zero_age() {
+        assert_eq!(days_old(Some("9999-01-01T00:00:00Z")), Some(0));
+    }
+
+    #[test]
+    fn stale_repository_with_many_open_issues_is_not_mature() {
+        let policy = Policy::default().unwrap();
+        let mut repo = RepoSummary {
+            pushed_at: Some("2000-01-01".into()),
+            stars: policy.risk.stale_days_mature_override_stars,
+            open_issues: MATURE_STABLE_MAX_OPEN_ISSUES + 1,
+            ..RepoSummary::default()
+        };
+        let scored = score_repo(&repo, None, None, None, "repo", "production_safe", &policy);
+        assert!(scored.risk_flags.iter().any(|flag| flag == "stale"));
+        repo.open_issues -= 1;
+        let scored = score_repo(&repo, None, None, None, "repo", "production_safe", &policy);
+        assert!(scored.risk_flags.iter().any(|flag| flag == "mature_stable"));
+        assert!(!scored.risk_flags.iter().any(|flag| flag == "stale"));
+    }
+
+    #[test]
+    fn score_is_zero_when_all_weights_are_zero() {
+        let mut policy = Policy::default().unwrap();
+        policy.scoring.profiles.production_safe = crate::config::ScoreWeights {
+            maintenance: 0,
+            adoption: 0,
+            community: 0,
+            readiness: 0,
+            fit: 0,
+        };
+        let scored = score_repo(
+            &RepoSummary::default(),
+            None,
+            None,
+            None,
+            "repo",
+            "production_safe",
+            &policy,
+        );
+        assert_eq!(scored.total_score, 0.0);
+    }
+
+    #[test]
+    fn copyleft_check_recognizes_identifiers_in_spdx_expressions() {
+        let policy = Policy::default().unwrap();
+        let copyleft = &policy.risk.copyleft_spdx;
+        for expression in [
+            "MIT OR GPL-3.0",
+            "Apache-2.0 AND LGPL-3.0",
+            "(MIT OR gpl-3.0-only WITH Classpath-exception-2.0)",
+            "MIT, Apache-2.0/LGPL-2.1+",
+            "AGPL-3.0-or-later",
+        ] {
+            assert!(license_is_copyleft(expression, copyleft), "{expression}");
+        }
+        for expression in ["MIT OR Apache-2.0", "GPL-3.00", "LicenseRef-GPL-3.0"] {
+            assert!(!license_is_copyleft(expression, copyleft), "{expression}");
         }
     }
 }

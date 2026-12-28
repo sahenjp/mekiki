@@ -1,5 +1,7 @@
 use crate::config::{PrivacyProfile, RuntimeConfig};
 use crate::security::{SafeHttpClient, scrub_secrets};
+#[cfg(any(unix, windows))]
+use rand::Rng;
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -43,8 +45,11 @@ pub fn parse_version_tuple(tag: &str) -> Option<(u64, u64, u64)> {
 }
 
 pub fn is_newer(current: &str, candidate: &str) -> bool {
-    match (parse_version_tuple(current), parse_version_tuple(candidate)) {
-        (Some(current), Some(candidate)) => candidate > current,
+    match (
+        parse_version_tuple(current),
+        parse_version_tuple(candidate.trim()),
+    ) {
+        (Some(current), Some(version)) => valid_release_tag(candidate.trim()) && version > current,
         _ => false,
     }
 }
@@ -75,11 +80,7 @@ fn valid_release_tag(tag: &str) -> bool {
         .strip_prefix('v')
         .or_else(|| tag.strip_prefix('V'))
         .unwrap_or(tag);
-    let parts: Vec<&str> = core.split('.').collect();
-    parts.len() == 3
-        && parts
-            .iter()
-            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    core.bytes().all(|b| b.is_ascii_digit() || b == b'.') && parse_version_tuple(core).is_some()
 }
 
 pub fn verify_sha256_manifest(
@@ -137,6 +138,10 @@ pub async fn check_latest_release(cfg: &RuntimeConfig) -> Result<ReleaseCheck, S
                 scrub_secrets(&e.to_string())
             )
         })?;
+    release_from_response(&body)
+}
+
+fn release_from_response(body: &Value) -> Result<ReleaseCheck, String> {
     let tag_name = body
         .get("tag_name")
         .and_then(Value::as_str)
@@ -153,7 +158,8 @@ pub async fn check_latest_release(cfg: &RuntimeConfig) -> Result<ReleaseCheck, S
         .to_owned();
     let current_version = env!("CARGO_PKG_VERSION").to_owned();
     let latest_version = tag_name.trim_start_matches(['v', 'V']).to_owned();
-    let update_available = is_newer(&current_version, &tag_name);
+    let update_available = body.get("prerelease").and_then(Value::as_bool) != Some(true)
+        && is_newer(&current_version, &tag_name);
     Ok(ReleaseCheck {
         current_version,
         tag_name,
@@ -397,23 +403,48 @@ fn replace_error(target: &Path, action: &str, error: std::io::Error) -> String {
     )
 }
 
+#[cfg(any(unix, windows))]
+fn stage_binary(new_binary: &Path, target: &Path) -> Result<PathBuf, String> {
+    let dir = target
+        .parent()
+        .ok_or_else(|| "current executable has no parent directory".to_owned())?;
+    let mut source =
+        fs::File::open(new_binary).map_err(|e| replace_error(target, "read update for", e))?;
+    let mut nonce = [0u8; 16];
+    rand::rng().fill_bytes(&mut nonce);
+    let path = dir.join(format!(".mekiki-update-{}", hex::encode(nonce)));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut staged = options
+        .open(&path)
+        .map_err(|e| replace_error(target, "stage update beside", e))?;
+    let result = std::io::copy(&mut source, &mut staged)
+        .map(|_| ())
+        .map_err(|e| replace_error(target, "stage update beside", e));
+    #[cfg(unix)]
+    let result = result.and_then(|()| {
+        use std::os::unix::fs::PermissionsExt;
+        staged
+            .set_permissions(fs::Permissions::from_mode(0o755))
+            .map_err(|e| replace_error(target, "mark update executable for", e))
+    });
+    drop(staged);
+    if result.is_err() {
+        let _ = fs::remove_file(&path);
+    }
+    result.map(|()| path)
+}
+
 #[cfg(unix)]
 fn replace_current_exe(new_binary: &Path) -> Result<PathBuf, String> {
     let target =
         std::env::current_exe().map_err(|e| format!("failed to locate current executable: {e}"))?;
-    let dir = target
-        .parent()
-        .ok_or_else(|| "current executable has no parent directory".to_owned())?;
-    let tmp = dir.join(format!(".mekiki-update-{}", std::process::id()));
-    fs::copy(new_binary, &tmp).map_err(|e| replace_error(&target, "stage update beside", e))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Err(e) = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)) {
-            let _ = fs::remove_file(&tmp);
-            return Err(replace_error(&target, "mark update executable for", e));
-        }
-    }
+    let tmp = stage_binary(new_binary, &target)?;
     if let Err(e) = fs::rename(&tmp, &target) {
         let _ = fs::remove_file(&tmp);
         return Err(replace_error(&target, "replace", e));
@@ -432,15 +463,23 @@ fn replace_current_exe(new_binary: &Path) -> Result<PathBuf, String> {
             .and_then(|n| n.to_str())
             .unwrap_or("mekiki.exe")
     ));
-    if old.exists() {
-        fs::remove_file(&old).map_err(|e| replace_error(&old, "remove previous backup", e))?;
+    let tmp = stage_binary(new_binary, &target)?;
+    let result = (|| {
+        if old.exists() {
+            fs::remove_file(&old).map_err(|e| replace_error(&old, "remove previous backup", e))?;
+        }
+        fs::rename(&target, &old)
+            .map_err(|e| replace_error(&target, "move current executable", e))?;
+        if let Err(e) = fs::rename(&tmp, &target) {
+            let _ = fs::rename(&old, &target);
+            return Err(replace_error(&target, "install updated executable", e));
+        }
+        Ok(target)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
     }
-    fs::rename(&target, &old).map_err(|e| replace_error(&target, "move current executable", e))?;
-    if let Err(e) = fs::copy(new_binary, &target) {
-        let _ = fs::rename(&old, &target);
-        return Err(replace_error(&target, "install updated executable", e));
-    }
-    Ok(target)
+    result
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -514,6 +553,55 @@ mod tests {
         assert!(!is_newer("2026.12.4", "2026.12.4"));
         assert!(!is_newer("2026.12.4", "2026.12.3"));
         assert!(!is_newer("bad", "2026.12.4"));
+    }
+
+    #[test]
+    fn latest_release_check_ignores_tags_that_cannot_be_applied() {
+        for tag in [
+            "v9999.1.2-rc.1",
+            "v9999.1.2+build",
+            "vv9999.1.2",
+            "v9999.1.a",
+            "v18446744073709551616.1.2",
+        ] {
+            assert!(!valid_release_tag(tag), "{tag}");
+            assert!(
+                !release_from_response(&serde_json::json!({"tag_name": tag}))
+                    .unwrap()
+                    .update_available,
+                "{tag}"
+            );
+        }
+        for prerelease in [true, false] {
+            let release = release_from_response(
+                &serde_json::json!({"tag_name": "v9999.1.2", "prerelease": prerelease}),
+            )
+            .unwrap();
+            assert_eq!(release.update_available, !prerelease);
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn stages_updates_at_distinct_paths_beside_the_executable() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("mekiki");
+        let source = dir.path().join("checked-binary");
+        let predictable = dir
+            .path()
+            .join(format!(".mekiki-update-{}", std::process::id()));
+        fs::write(&target, b"current").unwrap();
+        fs::write(&source, b"verified").unwrap();
+        fs::write(&predictable, b"sentinel").unwrap();
+        let first = stage_binary(&source, &target).unwrap();
+        let second = stage_binary(&source, &target).unwrap();
+        assert_ne!(first, second);
+        assert_ne!(first, predictable);
+        assert_eq!(first.parent(), Some(dir.path()));
+        assert_eq!(fs::read(first).unwrap(), b"verified");
+        assert_eq!(fs::read(second).unwrap(), b"verified");
+        assert_eq!(fs::read(predictable).unwrap(), b"sentinel");
+        assert_eq!(fs::read(target).unwrap(), b"current");
     }
 
     #[test]
