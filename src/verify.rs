@@ -147,7 +147,10 @@ fn established_historical_package(input: &VerificationInput<'_>) -> bool {
 fn typosquatting_check(input: &VerificationInput<'_>) -> (VerifyCheck, bool) {
     let package = typosquatting_candidate(input).trim();
     if let Some(matched) = crate::typosquat::find_typosquat_match(input.ecosystem, package) {
-        if matched.kind == crate::typosquat::TyposquatMatchKind::EditDistance
+        use crate::typosquat::TyposquatMatchKind::{Combosquat, EditDistance};
+        // Companion packages and near names are normal once long established;
+        // homoglyph, separator, and reordered names never are.
+        if matches!(matched.kind, EditDistance | Combosquat)
             && established_historical_package(input)
         {
             return (
@@ -155,7 +158,7 @@ fn typosquatting_check(input: &VerificationInput<'_>) -> (VerifyCheck, bool) {
                     "typosquatting",
                     VerifyStatus::Pass,
                     format!(
-                        "edit-distance resemblance to `{}` suppressed for established package",
+                        "resemblance to `{}` suppressed for established package",
                         matched.target
                     ),
                 ),

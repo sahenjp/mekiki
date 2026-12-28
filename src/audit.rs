@@ -1,11 +1,17 @@
-use crate::verify::{VerifyReport, VerifyStatus};
+use crate::verify::{VerifyCheck, VerifyReport, VerifyStatus};
 use regex::Regex;
+use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 const MAX_AUDIT_PACKAGES: usize = 50;
+
+/// Marker ecosystem for dependencies that no public registry can vouch for. It
+/// travels as a target so every consumer of the parsed list sees the gap.
+pub(crate) const UNVERIFIED_SOURCE_ECOSYSTEM: &str = "unverified-source";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditTarget {
@@ -15,7 +21,7 @@ pub struct AuditTarget {
     pub version: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct AuditReport {
     pub source: String,
     pub total: usize,
@@ -31,6 +37,65 @@ pub struct AuditReport {
 pub struct ParsedManifest {
     pub targets: Vec<AuditTarget>,
     pub truncated_count: usize,
+    /// `kind:name` of each dependency outside the public registries.
+    pub unverified_sources: Vec<String>,
+}
+
+/// Builds the warning shown for an `unverified-source` marker.
+pub(crate) fn unverified_report(label: &str) -> VerifyReport {
+    let detail =
+        format!("`{label}` does not resolve through a public registry and was not verified");
+    VerifyReport {
+        target: label.to_owned(),
+        ecosystem: UNVERIFIED_SOURCE_ECOSYSTEM.to_owned(),
+        resolved_repo: None,
+        status: VerifyStatus::Warn,
+        checks: vec![VerifyCheck {
+            name: "unverified_source".to_owned(),
+            status: VerifyStatus::Warn,
+            detail: detail.clone(),
+        }],
+        risk_flags: vec!["unverified_source".to_owned()],
+        summary: format!("WARN: {detail}"),
+    }
+}
+
+impl AuditReport {
+    /// Results with markers shown as warnings, plus how many changed from fail.
+    fn presented(&self) -> (Vec<Cow<'_, VerifyReport>>, usize) {
+        let mut moved = 0;
+        let results = self
+            .results
+            .iter()
+            .map(|result| {
+                if result.ecosystem != UNVERIFIED_SOURCE_ECOSYSTEM {
+                    return Cow::Borrowed(result);
+                }
+                moved += usize::from(result.status == VerifyStatus::Fail);
+                Cow::Owned(unverified_report(&result.target))
+            })
+            .collect();
+        (results, moved)
+    }
+}
+
+impl Serialize for AuditReport {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let (results, moved) = self.presented();
+        let results: Vec<&VerifyReport> = results.iter().map(AsRef::as_ref).collect();
+        let mut state = serializer.serialize_struct("AuditReport", 7)?;
+        state.serialize_field("source", &self.source)?;
+        state.serialize_field("total", &self.total)?;
+        state.serialize_field("passed", &self.passed)?;
+        state.serialize_field("warned", &(self.warned + moved))?;
+        state.serialize_field("failed", &self.failed.saturating_sub(moved))?;
+        state.serialize_field("results", &results)?;
+        state.serialize_field("truncated_count", &self.truncated_count)?;
+        state.end()
+    }
 }
 
 struct TargetCollector {
@@ -38,6 +103,7 @@ struct TargetCollector {
     seen: BTreeSet<(String, String, Option<String>)>,
     truncated_count: usize,
     max_packages: usize,
+    unverified: BTreeSet<String>,
 }
 
 impl TargetCollector {
@@ -47,7 +113,19 @@ impl TargetCollector {
             seen: BTreeSet::new(),
             truncated_count: 0,
             max_packages,
+            unverified: BTreeSet::new(),
         }
+    }
+
+    /// Records a dependency that bypasses the public registry.
+    fn unverified(&mut self, kind: &str, name: &str) {
+        // The label is validated like a package name, so keep it plain.
+        let name: String = name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@' | '/'))
+            .take(64)
+            .collect();
+        self.unverified.insert(format!("{kind}:{name}"));
     }
 
     fn push(&mut self, ecosystem: &str, package: &str, version: Option<&str>) {
@@ -82,6 +160,7 @@ impl TargetCollector {
         ParsedManifest {
             targets: self.out,
             truncated_count: self.truncated_count,
+            unverified_sources: self.unverified.into_iter().collect(),
         }
     }
 }
@@ -91,11 +170,11 @@ fn exact_semver(spec: &str) -> Option<String> {
     if let Some(stripped) = version.strip_prefix('v') {
         version = stripped;
     }
+    let core = version.split(['-', '+']).next().unwrap_or_default();
     if version.is_empty()
-        || version.chars().any(char::is_whitespace)
-        || version.contains(['^', '~', '<', '>', '=', '*', 'x', 'X', '|', ','])
+        || core.contains(['x', 'X'])
         || !version.chars().next().is_some_and(|c| c.is_ascii_digit())
-        || version.matches('.').count() < 2
+        || core.matches('.').count() < 2
         || !version
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
@@ -124,16 +203,20 @@ fn collect_cargo_dependency_table(
         let (package, version) = match spec {
             toml::Value::String(requirement) => (alias.as_str(), exact_cargo_version(requirement)),
             toml::Value::Table(meta) => {
-                if meta.contains_key("path")
-                    || meta.contains_key("git")
-                    || meta.get("workspace").and_then(toml::Value::as_bool) == Some(true)
-                {
+                if meta.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
                     continue;
                 }
                 let package = meta
                     .get("package")
                     .and_then(toml::Value::as_str)
                     .unwrap_or(alias.as_str());
+                if let Some(kind) = ["git", "path"].into_iter().find(|k| meta.contains_key(*k)) {
+                    collector.unverified(kind, package);
+                    continue;
+                }
+                if meta.contains_key("registry") {
+                    collector.unverified("custom-registry", package);
+                }
                 let version = meta
                     .get("version")
                     .and_then(toml::Value::as_str)
@@ -187,15 +270,26 @@ fn parse_cargo_lock(content: &str, max_packages: usize) -> Result<ParsedManifest
     let mut collector = TargetCollector::new(max_packages);
     if let Some(packages) = doc.get("package").and_then(toml::Value::as_array) {
         for entry in packages {
-            if entry
-                .get("source")
-                .and_then(toml::Value::as_str)
-                .is_some_and(|s| s.starts_with("registry+") || s.starts_with("sparse+"))
-                && let Some(package) = entry.get("name").and_then(toml::Value::as_str)
-            {
-                let version = entry.get("version").and_then(toml::Value::as_str);
-                collector.push("crates", package, version);
+            // Entries without a source are the workspace's own crates.
+            let (Some(source), Some(package)) = (
+                entry.get("source").and_then(toml::Value::as_str),
+                entry.get("name").and_then(toml::Value::as_str),
+            ) else {
+                continue;
+            };
+            if !(source.starts_with("registry+") || source.starts_with("sparse+")) {
+                collector.unverified("git", package);
+                continue;
             }
+            if !matches!(
+                source,
+                "registry+https://github.com/rust-lang/crates.io-index"
+                    | "sparse+https://index.crates.io/"
+            ) {
+                collector.unverified("custom-registry", package);
+            }
+            let version = entry.get("version").and_then(toml::Value::as_str);
+            collector.push("crates", package, version);
         }
     }
     Ok(collector.finish())
@@ -223,6 +317,9 @@ fn parse_package_json(content: &str, max_packages: usize) -> Result<ParsedManife
                         .unwrap_or((alias, ""))
                 } else {
                     if spec.contains([':', '/', '\\']) {
+                        if !spec.starts_with("workspace:") && !spec.starts_with("catalog:") {
+                            collector.unverified("source", package);
+                        }
                         continue;
                     }
                     (package.as_str(), spec)
@@ -234,13 +331,58 @@ fn parse_package_json(content: &str, max_packages: usize) -> Result<ParsedManife
     Ok(collector.finish())
 }
 
+fn is_public_npm_url(url: &str) -> bool {
+    url.split_once("://").is_some_and(|(_, rest)| {
+        rest.starts_with("registry.npmjs.org/") || rest.starts_with("registry.yarnpkg.com/")
+    })
+}
+
+/// Splits `npm:real@range` into the aliased package and its range.
+fn npm_alias(spec: &str) -> Option<(&str, &str)> {
+    let target = spec.strip_prefix("npm:")?;
+    match target.rfind('@') {
+        Some(at) if at > 0 => Some((&target[..at], &target[at + 1..])),
+        _ if target.starts_with('@') && target.contains('/') => Some((target, "")),
+        _ => None,
+    }
+}
+
+/// Records one locked npm entry, flagging sources outside the public registry.
+fn collect_locked_npm(
+    collector: &mut TargetCollector,
+    package: &str,
+    version: Option<&str>,
+    resolved: Option<&str>,
+) {
+    let (package, version) = match version.and_then(npm_alias) {
+        Some((real, version)) => (real, Some(version)),
+        None => (package, version),
+    };
+    let direct_source = |s: &str| {
+        ["git", "file:", "ssh:", "link:", "github:"]
+            .iter()
+            .any(|prefix| s.starts_with(prefix))
+    };
+    if version.is_some_and(|v| direct_source(v) || v.contains("://"))
+        || resolved.is_some_and(direct_source)
+    {
+        collector.unverified("source", package);
+        return;
+    }
+    if resolved.is_some_and(|url| !is_public_npm_url(url)) {
+        collector.unverified("custom-registry", package);
+    }
+    collector.push("npm", package, version);
+}
+
 fn collect_package_lock_v1_dependencies(
     deps: &serde_json::Map<String, Value>,
     collector: &mut TargetCollector,
 ) {
     for (package, meta) in deps {
         let version = meta.get("version").and_then(Value::as_str);
-        collector.push("npm", package, version);
+        let resolved = meta.get("resolved").and_then(Value::as_str);
+        collect_locked_npm(collector, package, version, resolved);
         if let Some(nested) = meta.get("dependencies").and_then(Value::as_object) {
             collect_package_lock_v1_dependencies(nested, collector);
         }
@@ -260,11 +402,27 @@ fn parse_package_lock(content: &str, max_packages: usize) -> Result<ParsedManife
         serde_json::from_str(content).map_err(|e| format!("invalid package-lock.json: {e}"))?;
     let mut collector = TargetCollector::new(max_packages);
     if let Some(packages) = doc.get("packages").and_then(Value::as_object) {
+        let workspaces = packages
+            .get("")
+            .is_some_and(|root| root.get("workspaces").is_some());
         for (key, meta) in packages {
-            if let Some(package) = package_lock_v3_name(key) {
-                let version = meta.get("version").and_then(Value::as_str);
-                collector.push("npm", package, version);
+            let Some(installed) = package_lock_v3_name(key) else {
+                continue;
+            };
+            // Aliased entries carry the real package name.
+            let package = meta
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or(installed);
+            if meta.get("link").and_then(Value::as_bool) == Some(true) {
+                if !workspaces {
+                    collector.unverified("path", package);
+                }
+                continue;
             }
+            let version = meta.get("version").and_then(Value::as_str);
+            let resolved = meta.get("resolved").and_then(Value::as_str);
+            collect_locked_npm(&mut collector, package, version, resolved);
         }
     } else if let Some(deps) = doc.get("dependencies").and_then(Value::as_object) {
         collect_package_lock_v1_dependencies(deps, &mut collector);
@@ -345,6 +503,8 @@ fn parse_pyproject(content: &str, max_packages: usize) -> Result<ParsedManifest,
         for dep in deps.iter().filter_map(toml::Value::as_str) {
             if let Some((package, version)) = requirements_line_parts(dep) {
                 collector.push("pypi", &package, version.as_deref());
+            } else if dep.contains('@') {
+                collector.unverified("url", python_package_name(dep));
             }
         }
     }
@@ -355,12 +515,15 @@ fn parse_pyproject(content: &str, max_packages: usize) -> Result<ParsedManifest,
         .and_then(toml::Value::as_table)
     {
         for (package, spec) in deps {
-            if package.eq_ignore_ascii_case("python")
-                || ["path", "git", "url", "file"]
-                    .iter()
-                    .any(|key| spec.get(key).is_some())
+            if package.eq_ignore_ascii_case("python") {
+                continue;
+            }
+            if ["path", "git", "url", "file"]
+                .iter()
+                .any(|key| spec.get(key).is_some())
                 || spec.as_str().is_some_and(|s| s.contains([':', '/']))
             {
+                collector.unverified("source", package);
                 continue;
             }
             let version = match spec {
@@ -377,30 +540,107 @@ fn parse_pyproject(content: &str, max_packages: usize) -> Result<ParsedManifest,
     Ok(collector.finish())
 }
 
+/// Removes a `#` comment that starts a line or follows any whitespace.
+fn strip_requirement_comment(line: &str) -> &str {
+    let comment = line
+        .char_indices()
+        .find(|&(i, c)| c == '#' && (i == 0 || line[..i].ends_with(char::is_whitespace)));
+    comment.map_or(line, |(i, _)| &line[..i]).trim()
+}
+
 fn requirements_line_parts(line: &str) -> Option<(String, Option<String>)> {
-    let line = line.trim();
-    if line.is_empty() || line.starts_with('#') || line.starts_with('-') {
-        return None;
-    }
-    let line = line.split(" #").next().unwrap_or(line).trim();
-    if line.is_empty()
-        || line.contains("://")
-        || line.starts_with("file:")
-        || line.starts_with("./")
-        || line.starts_with("../")
-        || line.starts_with('/')
-        || line.contains('@')
-    {
+    let line = strip_requirement_comment(line);
+    if line.is_empty() || line.starts_with('-') || requirement_source(line).is_some() {
         return None;
     }
     let (name, version) = python_requirement_parts(line);
     (!name.is_empty()).then_some((name, version))
 }
 
+/// Kind of direct source a requirement installs from, if not the registry.
+fn requirement_source(requirement: &str) -> Option<&'static str> {
+    // Environment markers may contain slashes and quotes.
+    let spec = requirement.split(';').next().unwrap_or_default();
+    let spec = spec.split(" --").next().unwrap_or_default().trim();
+    let lower = spec.to_ascii_lowercase();
+    if lower.contains("://") || lower.contains('@') || lower.starts_with("git+") {
+        Some("url")
+    } else if lower.starts_with("file:") || lower.starts_with('.') || spec.contains(['/', '\\']) {
+        Some("path")
+    } else if [".whl", ".tar.gz", ".tgz", ".zip", ".tar.bz2"]
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
+    {
+        Some("archive")
+    } else {
+        None
+    }
+}
+
+/// Splits `--flag=value`, `--flag value`, `-f value`, and attached `-fvalue`.
+fn requirement_option(line: &str) -> (&str, &str, bool) {
+    let end = line
+        .find(|c: char| c == '=' || c.is_whitespace())
+        .unwrap_or(line.len());
+    if !line.starts_with("--") && line.len() > 2 && end != 2 && line.is_char_boundary(2) {
+        return (&line[..2], line[2..].trim(), true);
+    }
+    let value = line[end..].trim_start_matches('=').trim();
+    (&line[..end], value, false)
+}
+
+fn collect_requirement_option(line: &str, collector: &mut TargetCollector) {
+    let (flag, value, attached) = requirement_option(line);
+    // pip accepts unambiguous abbreviations of long options.
+    let abbreviates = |long: &str, minimum: usize| flag.len() >= minimum && long.starts_with(flag);
+    let file = value.rsplit(['/', '\\']).next().unwrap_or(value);
+    if matches!(flag, "-i" | "-f")
+        || abbreviates("--index-url", 5)
+        || abbreviates("--extra-index-url", 5)
+        || abbreviates("--find-links", 4)
+        || abbreviates("--pypi-url", 5)
+    {
+        collector.unverified("custom-index", "requirements");
+    } else if abbreviates("--trusted-host", 4) {
+        collector.unverified("trusted-host", value);
+    } else if flag == "-r" || abbreviates("--requirement", 5) {
+        // The hook follows the spaced forms itself; audit reads one file.
+        let kind = if attached {
+            "attached-include"
+        } else {
+            "followed-include"
+        };
+        collector.unverified(kind, file);
+    } else if flag == "-e" || abbreviates("--editable", 4) {
+        let name = value.split_once("#egg=").map_or(file, |(_, egg)| egg);
+        collector.unverified(requirement_source(value).unwrap_or("path"), name);
+    }
+}
+
 fn parse_requirements(content: &str, max_packages: usize) -> ParsedManifest {
     let mut collector = TargetCollector::new(max_packages);
-    for line in content.lines() {
-        if let Some((package, version)) = requirements_line_parts(line) {
+    let mut logical = String::new();
+    for raw in content.lines().chain([""]) {
+        // Comment lines never continue onto the next line.
+        if let Some(part) = raw.strip_suffix('\\')
+            && !raw.trim_start().starts_with('#')
+        {
+            logical.push_str(part);
+            continue;
+        }
+        logical.push_str(raw);
+        let line = std::mem::take(&mut logical);
+        let line = strip_requirement_comment(&line);
+        if line.starts_with('-') {
+            collect_requirement_option(line, &mut collector);
+        } else if let Some(kind) = requirement_source(line) {
+            let spec = line.split(" --").next().unwrap_or(line).trim();
+            let name = match spec.split_once('@') {
+                Some((name, _)) if !name.trim().is_empty() && !name.contains("://") => name.trim(),
+                _ => spec.rsplit(['/', '\\']).next().unwrap_or(spec),
+            };
+            collector.unverified(kind, name);
+        } else if let Some((package, version)) = requirements_line_parts(line) {
             collector.push("pypi", &package, version.as_deref());
         }
     }
@@ -460,23 +700,29 @@ fn unquote(value: &str) -> &str {
     }
 }
 
-fn pnpm_name_version(key: &str) -> Option<(String, String)> {
+fn pnpm_key(key: &str) -> &str {
     let key = unquote(key.trim().trim_end_matches(':'));
     let key = key.split('(').next().unwrap_or(key).trim();
-    let key = key.strip_prefix('/').unwrap_or(key);
-    if let Some((name, version)) = key.rsplit_once('@')
-        && !name.is_empty()
-        && !version.is_empty()
-    {
-        return Some((name.to_owned(), version.to_owned()));
+    key.strip_prefix('/').unwrap_or(key)
+}
+
+fn pnpm_name_version(key: &str) -> Option<(String, String)> {
+    let key = pnpm_key(key);
+    // Lockfile v5: `name/1.2.3_peer@4.0.0`.
+    let name_parts = if key.starts_with('@') { 2 } else { 1 };
+    if let Some((at, _)) = key.match_indices('/').nth(name_parts - 1) {
+        let (name, rest) = (&key[..at], &key[at + 1..]);
+        let version = rest.split('_').next().unwrap_or(rest);
+        if version.starts_with(|c: char| c.is_ascii_digit())
+            && !name.get(1..).unwrap_or_default().contains('@')
+        {
+            return Some((name.to_owned(), version.to_owned()));
+        }
     }
-    if let Some((name, version)) = key.rsplit_once('/')
-        && !name.is_empty()
-        && version.chars().next().is_some_and(|c| c.is_ascii_digit())
-    {
-        return Some((name.to_owned(), version.to_owned()));
-    }
-    None
+    // Later versions: `name@version`; a URL version keeps its own `@`.
+    let at = key.get(1..)?.find('@')? + 1;
+    let (name, version) = (&key[..at], &key[at + 1..]);
+    (!version.is_empty()).then(|| (name.to_owned(), version.to_owned()))
 }
 
 fn leading_spaces(line: &str) -> usize {
@@ -496,59 +742,108 @@ fn parse_pnpm_lock(content: &str, max_packages: usize) -> ParsedManifest {
         {
             in_packages = false;
         }
-        if in_packages
-            && leading_spaces(raw) == 2
-            && trimmed.ends_with(':')
-            && let Some((name, version)) = pnpm_name_version(trimmed)
-        {
-            collector.push("npm", &name, Some(&version));
+        if in_packages && leading_spaces(raw) == 2 && trimmed.ends_with(':') {
+            match pnpm_name_version(trimmed) {
+                Some((name, version)) if version.contains(':') => {
+                    collector.unverified("source", &name);
+                }
+                Some((name, version)) => collector.push("npm", &name, Some(&version)),
+                // v5 keys git dependencies by host path.
+                None if pnpm_key(trimmed).contains('/') => {
+                    collector.unverified("source", pnpm_key(trimmed));
+                }
+                None => {}
+            }
         }
     }
     collector.finish()
 }
 
-fn yarn_descriptor_name(descriptor: &str) -> Option<String> {
+/// Package name and range of one `name@range` descriptor.
+fn yarn_descriptor(descriptor: &str) -> Option<(&str, &str)> {
     let descriptor = unquote(descriptor.trim().trim_end_matches(':'));
-    if descriptor.is_empty() {
-        return None;
+    let descriptor = descriptor.trim_matches('"');
+    // Pieces of a comma range such as `<2` carry no name.
+    let at = descriptor.get(1..)?.find('@')? + 1;
+    Some((&descriptor[..at], &descriptor[at + 1..]))
+}
+
+#[derive(Default)]
+struct YarnEntry {
+    descriptors: Vec<(String, String)>,
+    version: Option<String>,
+    resolved: Option<String>,
+}
+
+impl YarnEntry {
+    fn flush(self, collector: &mut TargetCollector) {
+        for (name, range) in self.descriptors {
+            // Workspace entries are the project's own packages.
+            if range.starts_with("workspace:") {
+                continue;
+            }
+            let (name, range) = match npm_alias(&range) {
+                Some((real, range)) => (real, range),
+                None => (name.as_str(), range.as_str()),
+            };
+            let direct = [
+                "git", "file:", "link:", "portal:", "http", "ssh:", "github:",
+            ]
+            .iter()
+            .any(|prefix| range.starts_with(prefix))
+                || range.contains("://");
+            if direct {
+                collector.unverified("source", name);
+                continue;
+            }
+            if range.starts_with("patch:") {
+                collector.unverified("patch", name);
+            }
+            if self
+                .resolved
+                .as_deref()
+                .is_some_and(|url| !is_public_npm_url(url))
+            {
+                collector.unverified("custom-registry", name);
+            }
+            if let Some(version) = &self.version {
+                collector.push("npm", name, Some(version));
+            }
+        }
     }
-    if let Some((name, _)) = descriptor.rsplit_once('@')
-        && !name.is_empty()
-    {
-        return Some(name.to_owned());
-    }
-    Some(descriptor.to_owned())
 }
 
 fn parse_yarn_lock(content: &str, max_packages: usize) -> ParsedManifest {
     let mut collector = TargetCollector::new(max_packages);
-    let mut names: Vec<String> = Vec::new();
+    let mut entry = YarnEntry::default();
     for raw in content.lines() {
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
         if !raw.starts_with(char::is_whitespace) && trimmed.ends_with(':') {
-            names = trimmed
+            std::mem::take(&mut entry).flush(&mut collector);
+            entry.descriptors = trimmed
                 .split(',')
-                .filter_map(yarn_descriptor_name)
+                .filter_map(yarn_descriptor)
+                .map(|(name, range)| (name.to_owned(), range.trim_matches('"').to_owned()))
                 .collect();
             continue;
         }
-        if !names.is_empty() && trimmed.starts_with("version") {
-            let raw_version = trimmed
-                .strip_prefix("version")
-                .unwrap_or_default()
-                .trim_start_matches([' ', ':'])
-                .trim();
-            let version = unquote(raw_version);
-            if !version.is_empty() {
-                for name in names.drain(..) {
-                    collector.push("npm", &name, Some(version));
-                }
-            }
+        let field = |key: &str| {
+            trimmed
+                .strip_prefix(key)
+                .filter(|rest| rest.starts_with([' ', ':']))
+                .map(|rest| unquote(rest.trim_start_matches([' ', ':'])).to_owned())
+                .filter(|value| !value.is_empty())
+        };
+        if let Some(version) = field("version") {
+            entry.version = Some(version);
+        } else if let Some(resolved) = field("resolved") {
+            entry.resolved = Some(resolved);
         }
     }
+    entry.flush(&mut collector);
     collector.finish()
 }
 
@@ -557,14 +852,30 @@ fn parse_uv_lock(content: &str, max_packages: usize) -> Result<ParsedManifest, S
     let mut collector = TargetCollector::new(max_packages);
     if let Some(packages) = doc.get("package").and_then(toml::Value::as_array) {
         for entry in packages {
+            let Some(package) = entry.get("name").and_then(toml::Value::as_str) else {
+                continue;
+            };
             let source = entry.get("source").and_then(toml::Value::as_table);
-            let registry_source = source.is_none_or(|s| s.contains_key("registry"));
-            if registry_source
-                && let Some(package) = entry.get("name").and_then(toml::Value::as_str)
-            {
-                let version = entry.get("version").and_then(toml::Value::as_str);
-                collector.push("pypi", package, version);
+            if let Some(source) = source {
+                match source.get("registry").and_then(toml::Value::as_str) {
+                    Some(url) if !url.starts_with("https://pypi.org/") => {
+                        collector.unverified("custom-registry", package);
+                    }
+                    Some(_) => {}
+                    None => {
+                        // The project itself is listed with its own directory.
+                        let own = ["editable", "virtual"]
+                            .iter()
+                            .any(|k| source.get(*k).and_then(toml::Value::as_str) == Some("."));
+                        if !own {
+                            collector.unverified("source", package);
+                        }
+                        continue;
+                    }
+                }
             }
+            let version = entry.get("version").and_then(toml::Value::as_str);
+            collector.push("pypi", package, version);
         }
     }
     Ok(collector.finish())
@@ -576,10 +887,20 @@ fn parse_poetry_lock(content: &str, max_packages: usize) -> Result<ParsedManifes
     let mut collector = TargetCollector::new(max_packages);
     if let Some(packages) = doc.get("package").and_then(toml::Value::as_array) {
         for entry in packages {
-            if let Some(package) = entry.get("name").and_then(toml::Value::as_str) {
-                let version = entry.get("version").and_then(toml::Value::as_str);
-                collector.push("pypi", package, version);
+            let Some(package) = entry.get("name").and_then(toml::Value::as_str) else {
+                continue;
+            };
+            let source = entry.get("source").and_then(|s| s.get("type"));
+            match source.and_then(toml::Value::as_str) {
+                Some("git" | "url" | "file" | "directory") => {
+                    collector.unverified("source", package);
+                    continue;
+                }
+                Some(_) => collector.unverified("custom-registry", package),
+                None => {}
             }
+            let version = entry.get("version").and_then(toml::Value::as_str);
+            collector.push("pypi", package, version);
         }
     }
     Ok(collector.finish())
@@ -989,7 +1310,7 @@ pub fn supported_manifest_types() -> &'static [&'static str] {
 }
 
 pub fn parse_manifest(filename: &str, content: &str) -> Result<Vec<AuditTarget>, String> {
-    Ok(parse_manifest_counted(filename, content, MAX_AUDIT_PACKAGES)?.targets)
+    Ok(parse_sources(filename, content, MAX_AUDIT_PACKAGES)?.targets)
 }
 
 pub fn parse_manifest_with_limit(
@@ -997,10 +1318,32 @@ pub fn parse_manifest_with_limit(
     content: &str,
     max_packages: usize,
 ) -> Result<Vec<AuditTarget>, String> {
-    Ok(parse_manifest_counted(filename, content, max_packages)?.targets)
+    Ok(parse_sources(filename, content, max_packages)?.targets)
 }
 
+/// Parses a manifest for auditing, appending `unverified-source` markers to the
+/// targets so that skipped dependencies cannot read as a clean pass.
 pub fn parse_manifest_counted(
+    filename: &str,
+    content: &str,
+    max_packages: usize,
+) -> Result<ParsedManifest, String> {
+    let mut parsed = parse_sources(filename, content, max_packages)?;
+    for label in &parsed.unverified_sources {
+        if parsed.targets.len() >= max_packages {
+            parsed.truncated_count += 1;
+            continue;
+        }
+        parsed.targets.push(AuditTarget {
+            ecosystem: UNVERIFIED_SOURCE_ECOSYSTEM.to_owned(),
+            package: label.clone(),
+            version: None,
+        });
+    }
+    Ok(parsed)
+}
+
+fn parse_sources(
     filename: &str,
     content: &str,
     max_packages: usize,
@@ -1048,13 +1391,14 @@ fn markdown_cell(value: &str) -> String {
 }
 
 pub fn render_audit_markdown(report: &AuditReport) -> String {
+    let (results, moved) = report.presented();
     let mut out = format!(
         "# Dependency audit: {}\n\n{} packages: {} passed, {} warned, {} failed\n\n",
         markdown_cell(&report.source),
         report.total,
         report.passed,
-        report.warned,
-        report.failed
+        report.warned + moved,
+        report.failed.saturating_sub(moved)
     );
     if report.truncated_count > 0 {
         let _ = writeln!(
@@ -1064,7 +1408,7 @@ pub fn render_audit_markdown(report: &AuditReport) -> String {
         );
     }
     out.push_str("| Status | Ecosystem | Package | Risk flags |\n|---|---|---|---|\n");
-    for result in &report.results {
+    for result in &results {
         let status = match result.status {
             VerifyStatus::Pass => "PASS",
             VerifyStatus::Warn => "WARN",
@@ -1096,10 +1440,10 @@ fn sarif_level(status: VerifyStatus) -> &'static str {
 }
 
 pub fn render_audit_sarif(report: &AuditReport) -> String {
-    let uri = report.source.replace('\\', "/").replace(' ', "%20");
+    let uri = crate::skill_scan::artifact_uri(&report.source);
     let mut rule_ids = BTreeSet::new();
-    let results: Vec<Value> = report
-        .results
+    let (presented, _) = report.presented();
+    let results: Vec<Value> = presented
         .iter()
         .filter(|r| matches!(r.status, VerifyStatus::Warn | VerifyStatus::Fail))
         .map(|r| {
@@ -1141,10 +1485,24 @@ pub fn render_audit_sarif(report: &AuditReport) -> String {
             })
         })
         .collect();
+    let mut notifications = Vec::new();
+    if report.truncated_count > 0 {
+        notifications.push(json!({
+            "level": "warning",
+            "message": {"text": format!(
+                "{} additional dependencies omitted due to limit",
+                report.truncated_count
+            )}
+        }));
+    }
     serde_json::to_string_pretty(&json!({
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
         "runs": [{
+            "invocations": [{
+                "executionSuccessful": true,
+                "toolExecutionNotifications": notifications
+            }],
             "tool": {
                 "driver": {
                     "name": "mekiki",

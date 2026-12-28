@@ -1,3 +1,4 @@
+use crate::audit::{UNVERIFIED_SOURCE_ECOSYSTEM, unverified_report};
 use crate::config::HookPolicy;
 use crate::verify::{VerifyReport, VerifyStatus};
 use serde::{Deserialize, Serialize};
@@ -64,7 +65,20 @@ fn quote_arg_for_shell(arg: &str) -> String {
             c.is_whitespace()
                 || matches!(
                     c,
-                    '\'' | '"' | ';' | '|' | '&' | '$' | '`' | '(' | ')' | '<' | '>' | '\\' | '#'
+                    '\'' | '"'
+                        | ';'
+                        | '|'
+                        | '&'
+                        | '$'
+                        | '`'
+                        | '('
+                        | ')'
+                        | '<'
+                        | '>'
+                        | '\\'
+                        | '#'
+                        | '{'
+                        | '}'
                 )
         })
     {
@@ -138,394 +152,280 @@ pub fn extract_command_from_hook_stdin(input: &str) -> Option<String> {
     parse_hook_stdin(input).ok().flatten()
 }
 
-fn matching_paren(chars: &[char], open: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut j = open;
-    while j < chars.len() {
-        let c = chars[j];
-        if in_single {
-            if c == '\'' {
-                in_single = false;
-            }
-            j += 1;
-            continue;
+/// Longest command that is parsed; the rest is flagged instead of inspected.
+const MAX_COMMAND_BYTES: usize = 64 * 1024;
+
+/// Marker ecosystem for input that could not be resolved to a package. It rides
+/// the normal target list so `evaluate_hook_reports` can apply the run mode.
+pub(crate) const UNPARSED_ECOSYSTEM: &str = "shell-parse";
+
+/// Maximum levels of shell indirection (`sh -c`, `eval`, `$(...)`, ...).
+const MAX_INDIRECTION_DEPTH: usize = 4;
+
+#[derive(Debug, Default, Clone)]
+struct Word {
+    text: String,
+    /// Holds a `$...` or backtick expansion the shell resolves at run time.
+    expanded: bool,
+    /// Holds an unquoted `{a,b}` or `{1..3}` brace expansion.
+    brace: bool,
+}
+
+#[derive(Debug, Default)]
+struct Heredoc {
+    body: String,
+    /// Unquoted delimiters let the shell run substitutions inside the body.
+    expands: bool,
+}
+
+#[derive(Debug, Default)]
+struct SimpleCommand {
+    words: Vec<Word>,
+    /// Stdin is the previous command's stdout.
+    piped: bool,
+    /// Scripts inside `$(...)`, backticks, and process substitutions.
+    subs: Vec<String>,
+    subshell: Option<String>,
+    heredocs: Vec<Heredoc>,
+    herestrings: Vec<String>,
+    stdin_redirected: bool,
+    stdout_file: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+enum Frame {
+    Paren,
+    Brace,
+    Double,
+    Backtick,
+}
+
+#[derive(Clone, Copy)]
+enum Redirect {
+    Output,
+    Input,
+    HereString,
+    Heredoc { strip_tabs: bool },
+    Discard,
+}
+
+fn is_word_boundary(c: char) -> bool {
+    matches!(
+        c,
+        ' ' | '\t' | '\r' | '\n' | ';' | '&' | '|' | '(' | ')' | '<' | '>'
+    )
+}
+
+fn find_char(chars: &[char], from: usize, needle: char) -> Option<usize> {
+    (from..chars.len()).find(|&i| chars[i] == needle)
+}
+
+fn ansi_c_end(chars: &[char], mut i: usize) -> Option<usize> {
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => i += 2,
+            '\'' => return Some(i),
+            _ => i += 1,
         }
-        match c {
-            '\'' if !in_double => in_single = true,
-            '"' => in_double = !in_double,
-            '\\' => j += 1,
-            '#' if !in_double && is_shell_comment_start(chars, j) => {
-                j = shell_comment_end(chars, j);
-                continue;
-            }
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(j);
-                }
-            }
-            _ => {}
-        }
-        j += 1;
     }
     None
 }
 
-/// `(` starts a subshell only in command position.
-fn is_command_position(chars: &[char], index: usize) -> bool {
-    index == 0
-        || matches!(
-            chars[index - 1],
-            ' ' | '\t' | '\r' | '\n' | ';' | '&' | '|' | '(' | '<' | '>'
-        )
-}
-
-/// `{ ...; }` brace groups start with a standalone `{` word in command
-/// position.
-fn is_brace_group_start(chars: &[char], index: usize) -> bool {
-    is_command_position(chars, index) && chars.get(index + 1).is_none_or(|c| c.is_whitespace())
-}
-
-fn matching_brace(chars: &[char], open: usize) -> Option<usize> {
-    let mut groups = 0usize;
-    let mut params = 0usize;
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut j = open + 1;
-    while j < chars.len() {
-        let c = chars[j];
-        if in_single {
-            if c == '\'' {
-                in_single = false;
-            }
-            j += 1;
-            continue;
-        }
-        match c {
-            '\'' if !in_double => in_single = true,
-            '"' => in_double = !in_double,
-            '\\' => j += 1,
-            '#' if !in_double && is_shell_comment_start(chars, j) => {
-                j = shell_comment_end(chars, j);
-                continue;
-            }
-            '$' if chars.get(j + 1) == Some(&'{') => params += 1,
-            '{' if is_brace_group_start(chars, j) => groups += 1,
-            '}' if params > 0 => params -= 1,
-            '}' => {
-                if groups == 0 {
-                    return Some(j);
-                }
-                groups -= 1;
-            }
-            _ => {}
-        }
-        j += 1;
-    }
-    None
-}
-
-/// Extract the inner command strings hidden behind shell indirection:
-/// command substitution `$(...)` and backticks, subshells `(...)`, and
-/// brace groups `{ ...; }`. `sh -c`/`eval` scripts are unwrapped in
-/// `parse_segment` where words are already quote-resolved.
-fn extract_shell_indirections(command: &str) -> Vec<String> {
-    let chars: Vec<char> = command.chars().collect();
-    let mut out = Vec::new();
+/// Decodes the body of a `$'...'` string.
+fn decode_ansi_c(chars: &[char]) -> String {
+    let mut out = String::new();
     let mut i = 0;
-    let mut in_single = false;
-    let mut in_double = false;
     while i < chars.len() {
-        let c = chars[i];
-        if in_single {
-            if c == '\'' {
-                in_single = false;
-            }
+        if chars[i] != '\\' || i + 1 >= chars.len() {
+            out.push(chars[i]);
             i += 1;
             continue;
         }
-        match c {
-            '\'' if !in_double => in_single = true,
-            '"' => in_double = !in_double,
-            '\\' => i += 1,
-            '#' if !in_double && is_shell_comment_start(&chars, i) => {
-                i = shell_comment_end(&chars, i);
+        let escape = chars[i + 1];
+        i += 2;
+        let (radix, max_digits) = match escape {
+            'x' => (16, 2),
+            'u' => (16, 4),
+            'U' => (16, 8),
+            '0'..='7' => {
+                i -= 1;
+                (8, 3)
+            }
+            other => {
+                out.push(match other {
+                    'n' => '\n',
+                    't' => '\t',
+                    'r' => '\r',
+                    'a' => '\x07',
+                    'b' => '\x08',
+                    'e' | 'E' => '\x1b',
+                    'f' => '\x0c',
+                    'v' => '\x0b',
+                    same => same,
+                });
                 continue;
             }
-            '`' => {
-                if let Some(end) = (i + 1..chars.len()).find(|&j| chars[j] == '`') {
-                    out.push(chars[i + 1..end].iter().collect());
-                    i = end;
-                }
-            }
-            '$' if chars.get(i + 1) == Some(&'(') => {
-                if let Some(end) = matching_paren(&chars, i + 1) {
-                    out.push(chars[i + 2..end].iter().collect());
-                    i = end;
-                } else {
-                    i += 1;
-                }
-            }
-            '(' if is_command_position(&chars, i) => {
-                if let Some(end) = matching_paren(&chars, i) {
-                    out.push(chars[i + 1..end].iter().collect());
-                    i = end;
-                }
-            }
-            '{' if is_brace_group_start(&chars, i) => {
-                if let Some(end) = matching_brace(&chars, i) {
-                    out.push(chars[i + 1..end].iter().collect());
-                    i = end;
-                }
-            }
-            _ => {}
+        };
+        let digits: String = chars[i..]
+            .iter()
+            .take(max_digits)
+            .take_while(|c| c.is_digit(radix))
+            .collect();
+        i += digits.len();
+        if let Some(c) = u32::from_str_radix(&digits, radix)
+            .ok()
+            .and_then(char::from_u32)
+        {
+            out.push(c);
         }
-        i += 1;
     }
     out
 }
 
-fn is_escaped_char(chars: &[char], index: usize) -> bool {
-    let mut backslashes = 0usize;
-    while index
-        .checked_sub(backslashes + 1)
-        .is_some_and(|p| chars[p] == '\\')
-    {
-        backslashes += 1;
+/// Returns the heredoc delimiter starting at `i` and the index after it.
+fn heredoc_delimiter(chars: &[char], mut i: usize) -> (String, usize) {
+    let mut delimiter = String::new();
+    while chars.get(i).is_some_and(|c| matches!(c, ' ' | '\t')) {
+        i += 1;
     }
-    backslashes % 2 == 1
-}
-
-fn is_shell_comment_start(chars: &[char], index: usize) -> bool {
-    index == 0
-        || (matches!(
-            chars[index - 1],
-            ' ' | '\t' | '\n' | '\r' | ';' | '&' | '|' | '(' | ')' | '<' | '>'
-        ) && !is_escaped_char(chars, index - 1))
-}
-
-fn shell_comment_end(chars: &[char], start: usize) -> usize {
-    (start + 1..chars.len())
-        .find(|&i| chars[i] == '\n')
-        .unwrap_or(chars.len())
-}
-
-fn split_shell_segments(command: &str) -> Vec<String> {
-    let chars: Vec<char> = command.chars().collect();
-    let mut out = Vec::new();
-    let mut current = String::new();
-    let mut quote: Option<char> = None;
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        match quote {
-            Some(q) => {
-                current.push(c);
-                if c == '\\' && q != '\'' {
-                    if let Some(&next) = chars.get(i + 1) {
-                        current.push(next);
-                        i += 1;
-                    }
-                } else if c == q {
-                    quote = None;
-                }
-            }
-            None => {
-                if c == '#' && is_shell_comment_start(&chars, i) {
-                    i = shell_comment_end(&chars, i);
-                    continue;
-                } else if matches!(c, '\'' | '"') {
-                    quote = Some(c);
-                    current.push(c);
-                } else if c == '\\' {
-                    current.push(c);
-                    if let Some(&next) = chars.get(i + 1) {
-                        current.push(next);
-                        i += 1;
-                    }
-                } else if c == '(' {
-                    // Copy `(...)` spans (subshells, `$(...)`, `<(...)`)
-                    // verbatim so separators inside are not treated as
-                    // belonging to the outer command.
-                    if let Some(end) = matching_paren(&chars, i) {
-                        current.extend(&chars[i..=end]);
-                        i = end;
-                    } else {
-                        current.push(c);
-                    }
-                } else if c == '`' {
-                    if let Some(end) = (i + 1..chars.len()).find(|&j| chars[j] == '`') {
-                        current.extend(&chars[i..=end]);
-                        i = end;
-                    } else {
-                        current.push(c);
-                    }
-                } else if matches!(c, '\n' | ';' | '|' | '&') {
-                    let prev = i.checked_sub(1).and_then(|p| chars.get(p)).copied();
-                    let next = chars.get(i + 1).copied();
-                    let prev_unescaped = i
-                        .checked_sub(1)
-                        .is_some_and(|p| !is_escaped_char(&chars, p));
-                    let doubled_redirection_operator = |operator: char| {
-                        i >= 2
-                            && chars.get(i - 2) == Some(&operator)
-                            && !is_escaped_char(&chars, i - 2)
-                    };
-                    let preceded_by_redirection = match prev {
-                        Some('>') => prev_unescaped && !doubled_redirection_operator('>'),
-                        Some('<') => prev_unescaped && !doubled_redirection_operator('<'),
-                        _ => false,
-                    };
-                    let followed_by_output_redirection = next == Some('>');
-                    let redirection_ampersand =
-                        c == '&' && (preceded_by_redirection || followed_by_output_redirection);
-                    let noclobber_pipe = c == '|'
-                        && prev == Some('>')
-                        && prev_unescaped
-                        && !doubled_redirection_operator('>');
-                    if redirection_ampersand || noclobber_pipe {
-                        current.push(c);
-                    } else {
-                        // consume both chars for &&, ||, and |&, only the current
-                        // char for single &, |, ;, and newline
-                        if (matches!(c, '&' | '|') && next == Some(c))
-                            || (c == '|' && next == Some('&'))
-                        {
-                            i += 1;
-                        }
-                        let segment = current.trim();
-                        if !segment.is_empty() {
-                            out.push(segment.to_owned());
-                        }
-                        current.clear();
-                    }
-                } else {
-                    current.push(c);
-                }
-            }
+    while i < chars.len() && !is_word_boundary(chars[i]) {
+        if !matches!(chars[i], '\'' | '"' | '\\') {
+            delimiter.push(chars[i]);
         }
         i += 1;
     }
-    let segment = current.trim();
-    if !segment.is_empty() {
-        out.push(segment.to_owned());
-    }
-    out
+    (delimiter, i)
 }
 
-fn redirection_operator_len(chars: &[char], index: usize) -> Option<usize> {
-    match chars.get(index) {
-        Some('<' | '>') if chars.get(index + 1) == Some(&'(') => None,
-        Some('>') => Some(match chars.get(index + 1) {
-            Some('>') | Some('|') | Some('&') => 2,
-            _ => 1,
-        }),
-        Some('<') => Some(match (chars.get(index + 1), chars.get(index + 2)) {
-            (Some('<'), Some('<')) | (Some('<'), Some('-')) => 3,
-            (Some('<'), _) | (Some('&'), _) | (Some('>'), _) => 2,
-            _ => 1,
-        }),
-        Some('&') if chars.get(index + 1) == Some(&'>') => {
-            Some(if chars.get(index + 2) == Some(&'>') {
-                3
-            } else {
-                2
-            })
-        }
-        _ => None,
-    }
-}
-
-fn is_version_constraint_operator(chars: &[char], index: usize, current: &str) -> bool {
-    matches!(chars.get(index), Some('<' | '>'))
-        && chars.get(index + 1) == Some(&'=')
-        && current.chars().last().is_some_and(|c| !c.is_ascii_digit())
-}
-
-fn is_expansion_start(chars: &[char], i: usize) -> bool {
-    chars[i] == '`'
-        || (chars[i] == '$'
-            && chars.get(i + 1).is_some_and(|c| {
-                c.is_ascii_alphanumeric()
-                    || matches!(c, '_' | '{' | '(' | '@' | '*' | '#' | '?' | '-' | '$' | '!')
-            }))
-}
-
-fn consume_quoted(chars: &[char], start: usize, current: &mut String) -> (usize, bool) {
-    let quote = chars[start];
-    let mut i = start + 1;
-    let mut expansion = false;
+/// Returns a heredoc body and the index after its terminator line.
+fn read_heredoc(
+    chars: &[char],
+    mut i: usize,
+    delimiter: &str,
+    strip_tabs: bool,
+) -> (String, usize) {
+    let mut body = String::new();
     while i < chars.len() {
-        let c = chars[i];
-        if c == quote {
-            return (i + 1, expansion);
+        let end = find_char(chars, i, '\n').unwrap_or(chars.len());
+        let line: String = chars[i..end].iter().collect();
+        i = (end + 1).min(chars.len());
+        let mut candidate = line.trim_end_matches('\r');
+        if strip_tabs {
+            candidate = candidate.trim_start_matches('\t');
         }
-        if quote == '"' && c == '\\' {
-            if let Some(next) = chars.get(i + 1) {
-                current.push(*next);
-                i += 2;
-            } else {
-                i += 1;
-            }
-        } else {
-            expansion |= quote == '"' && is_expansion_start(chars, i);
-            current.push(c);
-            i += 1;
+        if candidate == delimiter {
+            break;
         }
+        body.push_str(&line);
+        body.push('\n');
     }
-    (i, expansion)
+    (body, i)
 }
 
-fn skip_quoted(chars: &[char], start: usize) -> usize {
-    let quote = chars[start];
-    let mut i = start + 1;
-    while i < chars.len() {
-        let c = chars[i];
-        if c == quote {
-            return i + 1;
-        }
-        if quote == '"' && c == '\\' && i + 1 < chars.len() {
-            i += 2;
-        } else {
-            i += 1;
-        }
-    }
-    i
-}
-
-fn skip_shell_word(chars: &[char], start: usize) -> usize {
+/// Finds the character closing a construct opened just before `start`.
+/// A single forward pass with an explicit stack keeps this linear.
+fn find_close(chars: &[char], start: usize, outer: Frame) -> Option<usize> {
+    let mut stack = vec![outer];
+    let mut heredocs: Vec<(String, bool)> = Vec::new();
     let mut i = start;
     while i < chars.len() {
         let c = chars[i];
-        if c.is_whitespace() || redirection_operator_len(chars, i).is_some() {
-            break;
+        let next = chars.get(i + 1).copied();
+        match (*stack.last()?, c) {
+            (_, '\\') => i += 1,
+            (Frame::Double, '"')
+            | (Frame::Backtick, '`')
+            | (Frame::Paren, ')')
+            | (Frame::Brace, '}') => {
+                stack.pop();
+                if stack.is_empty() {
+                    return Some(i);
+                }
+            }
+            (Frame::Backtick, _) => {}
+            (_, '$') if next == Some('(') => {
+                stack.push(Frame::Paren);
+                i += 1;
+            }
+            (_, '$') if next == Some('{') => {
+                stack.push(Frame::Brace);
+                i += 1;
+            }
+            (_, '`') => stack.push(Frame::Backtick),
+            (Frame::Double, _) => {}
+            (_, '"') => stack.push(Frame::Double),
+            (_, '\'') => i = find_char(chars, i + 1, '\'')?,
+            (_, '$') if next == Some('\'') => i = ansi_c_end(chars, i + 2)?,
+            (Frame::Paren, '(') => stack.push(Frame::Paren),
+            (Frame::Paren, '#') if i == 0 || is_word_boundary(chars[i - 1]) => {
+                i = find_char(chars, i, '\n').unwrap_or(chars.len());
+                continue;
+            }
+            (Frame::Paren, '<') if next == Some('<') => {
+                if chars.get(i + 2) == Some(&'<') {
+                    i += 2;
+                } else {
+                    let strip = chars.get(i + 2) == Some(&'-');
+                    let (delimiter, end) = heredoc_delimiter(chars, i + 2 + usize::from(strip));
+                    // A numeric "delimiter" is an arithmetic shift.
+                    if delimiter.starts_with(|c: char| !c.is_ascii_digit()) {
+                        heredocs.push((delimiter, strip));
+                    }
+                    i = end;
+                    continue;
+                }
+            }
+            (Frame::Paren, '\n') if !heredocs.is_empty() => {
+                i += 1;
+                for (delimiter, strip) in heredocs.drain(..) {
+                    i = read_heredoc(chars, i, &delimiter, strip).1;
+                }
+                continue;
+            }
+            _ => {}
         }
-        if matches!(c, '<' | '>') && chars.get(i + 1) == Some(&'(') {
-            i = matching_paren(chars, i + 1).map_or(i + 2, |end| end + 1);
-        } else if matches!(c, '\'' | '"') {
-            i = skip_quoted(chars, i);
-        } else if c == '`' {
-            i = (i + 1..chars.len())
-                .find(|&j| chars[j] == '`')
-                .map_or(chars.len(), |end| end + 1);
-        } else if c == '$' && chars.get(i + 1) == Some(&'(') {
-            i = matching_paren(chars, i + 1).map_or(i + 2, |end| end + 1);
-        } else if c == '$' && chars.get(i + 1) == Some(&'{') {
-            i = matching_brace(chars, i + 1).map_or(i + 2, |end| end + 1);
-        } else if c == '\\' {
-            i += if i + 1 < chars.len() { 2 } else { 1 };
-        } else {
-            i += 1;
-        }
+        i += 1;
     }
-    i
+    None
 }
 
-fn push_shell_word(words: &mut Vec<String>, current: &mut String) {
-    words.push(std::mem::take(current));
+/// Whether `inner` is one parenthesized group, as in `$((...))` arithmetic.
+fn is_arithmetic(inner: &[char]) -> bool {
+    inner.first() == Some(&'(')
+        && find_close(inner, 1, Frame::Paren) == Some(inner.len().saturating_sub(1))
+}
+
+/// Collects `$(...)` and backtick scripts from text that is not a command.
+fn embedded_substitutions(chars: &[char]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let found = match chars[i] {
+            '\\' => {
+                i += 2;
+                continue;
+            }
+            // Arithmetic is not a script, but may contain substitutions.
+            '$' if chars.get(i + 1) == Some(&'(') && chars.get(i + 2) == Some(&'(') => {
+                i += 3;
+                continue;
+            }
+            '$' if chars.get(i + 1) == Some(&'(') => Some((i + 2, Frame::Paren)),
+            '`' => Some((i + 1, Frame::Backtick)),
+            _ => None,
+        };
+        if let Some((start, frame)) = found {
+            // Stop at the first unmatched opener to avoid rescanning the rest.
+            let Some(end) = find_close(chars, start, frame) else {
+                out.push(chars[start..].iter().collect());
+                break;
+            };
+            out.push(chars[start..end].iter().collect());
+            i = end;
+        }
+        i += 1;
+    }
+    out
 }
 
 fn is_redirection_fd_prefix(token: &str) -> bool {
@@ -540,101 +440,437 @@ fn is_redirection_fd_prefix(token: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn shell_words(input: &str) -> (Vec<String>, Vec<usize>) {
-    let chars: Vec<char> = input.chars().collect();
-    let mut words = Vec::new();
-    let mut expanded = Vec::new();
-    let mut current = String::new();
-    let mut active = false;
-    let mut quoted_or_escaped = false;
-    let mut skip_next_word = false;
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if c.is_whitespace() {
-            if active {
-                push_shell_word(&mut words, &mut current);
-                active = false;
-                quoted_or_escaped = false;
-            }
-            i += 1;
-            continue;
+fn is_reserved_prefix(word: &str) -> bool {
+    matches!(
+        word,
+        "if" | "then"
+            | "elif"
+            | "else"
+            | "fi"
+            | "do"
+            | "done"
+            | "while"
+            | "until"
+            | "esac"
+            | "!"
+            | "{"
+            | "}"
+    )
+}
+
+struct Lexed {
+    commands: Vec<SimpleCommand>,
+    unterminated: bool,
+}
+
+struct Lexer<'a> {
+    chars: &'a [char],
+    pos: usize,
+    commands: Vec<SimpleCommand>,
+    current: SimpleCommand,
+    word: Option<Word>,
+    quoted: bool,
+    brace: u8,
+    redirect: Option<Redirect>,
+    /// Owning command index, delimiter, strip tabs, expands.
+    pending: Vec<(usize, String, bool, bool)>,
+    unterminated: bool,
+    has_case: bool,
+}
+
+fn lex(script: &str) -> Lexed {
+    let chars: Vec<char> = script.chars().collect();
+    let mut lexer = Lexer {
+        chars: &chars,
+        pos: 0,
+        commands: Vec::new(),
+        current: SimpleCommand::default(),
+        word: None,
+        quoted: false,
+        brace: 0,
+        redirect: None,
+        pending: Vec::new(),
+        unterminated: false,
+        has_case: false,
+    };
+    lexer.run();
+    Lexed {
+        commands: lexer.commands,
+        unterminated: lexer.unterminated,
+    }
+}
+
+impl Lexer<'_> {
+    fn peek(&self, offset: usize) -> Option<char> {
+        self.chars.get(self.pos + offset).copied()
+    }
+
+    fn word(&mut self) -> &mut Word {
+        self.word.get_or_insert_with(Word::default)
+    }
+
+    fn push_range(&mut self, start: usize, end: usize) {
+        let chars = self.chars;
+        self.word().text.extend(&chars[start..end]);
+    }
+
+    fn plain(&mut self, c: char) {
+        let previous_dot = self.word.as_ref().is_some_and(|w| w.text.ends_with('.'));
+        match c {
+            '{' if self.brace == 0 => self.brace = 1,
+            ',' if self.brace == 1 => self.brace = 2,
+            '.' if self.brace == 1 && previous_dot => self.brace = 2,
+            '}' if self.brace == 2 => self.word().brace = true,
+            _ => {}
         }
-        if skip_next_word {
-            skip_next_word = false;
-            i = skip_shell_word(&chars, i);
-            continue;
+        self.word().text.push(c);
+        self.pos += 1;
+    }
+
+    fn end_word(&mut self) {
+        let quoted = std::mem::take(&mut self.quoted);
+        self.brace = 0;
+        let Some(word) = self.word.take() else {
+            return;
+        };
+        match self.redirect.take() {
+            Some(Redirect::HereString) => self.current.herestrings.push(word.text),
+            Some(Redirect::Heredoc { strip_tabs }) => {
+                self.pending
+                    .push((self.commands.len(), word.text, strip_tabs, !quoted));
+            }
+            Some(Redirect::Output) => self.current.stdout_file = Some(word.text),
+            Some(Redirect::Input) => self.current.stdin_redirected = true,
+            Some(Redirect::Discard) => {}
+            None => {
+                self.has_case |= word.text == "case";
+                self.current.words.push(word);
+            }
         }
-        if matches!(c, '\'' | '"') {
-            active = true;
-            quoted_or_escaped = true;
-            let (end, expansion) = consume_quoted(&chars, i, &mut current);
-            if expansion && expanded.last() != Some(&words.len()) {
-                expanded.push(words.len());
-            }
-            i = end;
-            continue;
-        }
-        if c == '\\' {
-            active = true;
-            quoted_or_escaped = true;
-            if let Some(next) = chars.get(i + 1) {
-                current.push(*next);
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        if let Some(operator_len) = redirection_operator_len(&chars, i) {
-            if is_version_constraint_operator(&chars, i, &current) {
-                current.push(c);
-                active = true;
-                i += 1;
-                continue;
-            }
-            if active && (quoted_or_escaped || !is_redirection_fd_prefix(&current)) {
-                push_shell_word(&mut words, &mut current);
-            } else {
-                current.clear();
-            }
-            active = false;
-            quoted_or_escaped = false;
-            i += operator_len;
-            if i < chars.len() && !chars[i].is_whitespace() {
-                if redirection_operator_len(&chars, i).is_none() {
-                    i = skip_shell_word(&chars, i);
-                }
-            } else {
-                skip_next_word = true;
-            }
-            continue;
-        }
-        if is_expansion_start(&chars, i) {
-            if expanded.last() != Some(&words.len()) {
-                expanded.push(words.len());
-            }
-            let end = match (c, chars.get(i + 1)) {
-                ('`', _) => (i + 1..chars.len()).find(|&j| chars[j] == '`'),
-                ('$', Some('(')) => matching_paren(&chars, i + 1),
-                ('$', Some('{')) => matching_brace(&chars, i + 1),
-                _ => None,
+    }
+
+    fn end_command(&mut self, pipe: bool) {
+        self.end_word();
+        self.redirect = None;
+        let current = &self.current;
+        let empty = current.words.is_empty()
+            && current.subs.is_empty()
+            && current.subshell.is_none()
+            && current.herestrings.is_empty()
+            && current.stdout_file.is_none()
+            && !self
+                .pending
+                .last()
+                .is_some_and(|p| p.0 == self.commands.len());
+        if empty {
+            self.current.piped |= pipe;
+        } else {
+            let next = SimpleCommand {
+                piped: pipe,
+                ..SimpleCommand::default()
             };
-            if let Some(end) = end {
-                current.extend(&chars[i..=end]);
-                active = true;
-                i = end + 1;
-                continue;
+            self.commands
+                .push(std::mem::replace(&mut self.current, next));
+        }
+    }
+
+    fn newline(&mut self) {
+        self.end_command(false);
+        self.pos += 1;
+        for (owner, delimiter, strip_tabs, expands) in std::mem::take(&mut self.pending) {
+            let (body, next) = read_heredoc(self.chars, self.pos, &delimiter, strip_tabs);
+            self.pos = next;
+            if let Some(command) = self.commands.get_mut(owner) {
+                command.heredocs.push(Heredoc { body, expands });
             }
         }
-        current.push(c);
-        active = true;
-        i += 1;
     }
-    if active {
-        push_shell_word(&mut words, &mut current);
+
+    /// Returns the closer of an opener; after one miss every opener is literal.
+    fn closer(&mut self, start: usize, frame: Frame) -> Option<usize> {
+        if self.unterminated {
+            return None;
+        }
+        let end = find_close(self.chars, start, frame);
+        self.unterminated = end.is_none();
+        end
     }
-    (words, expanded)
+
+    fn backtick(&mut self) {
+        let start = self.pos;
+        if let Some(end) = self.closer(start + 1, Frame::Backtick) {
+            let script = self.chars[start + 1..end].iter().collect();
+            self.current.subs.push(script);
+            self.push_range(start, end + 1);
+            self.word().expanded = true;
+            self.pos = end + 1;
+        } else {
+            self.word().text.push('`');
+            self.pos += 1;
+        }
+    }
+
+    fn dollar(&mut self, in_double: bool) {
+        let start = self.pos;
+        let chars = self.chars;
+        match self.peek(1) {
+            Some(open @ ('(' | '{')) => {
+                let frame = if open == '(' {
+                    Frame::Paren
+                } else {
+                    Frame::Brace
+                };
+                if let Some(end) = self.closer(start + 2, frame) {
+                    let inner = &chars[start + 2..end];
+                    if open == '{' || is_arithmetic(inner) {
+                        self.current.subs.extend(embedded_substitutions(inner));
+                    } else {
+                        self.current.subs.push(inner.iter().collect());
+                    }
+                    self.push_range(start, end + 1);
+                    self.word().expanded = true;
+                    self.pos = end + 1;
+                    return;
+                }
+                self.word().text.push('$');
+            }
+            Some('\'') if !in_double => {
+                if let Some(end) = ansi_c_end(chars, start + 2) {
+                    let decoded = decode_ansi_c(&chars[start + 2..end]);
+                    self.word().text.push_str(&decoded);
+                    self.quoted = true;
+                    self.pos = end + 1;
+                } else {
+                    self.unterminated = true;
+                    self.pos = chars.len();
+                }
+                return;
+            }
+            Some('"') if !in_double => {
+                self.pos += 1;
+                return;
+            }
+            Some(c) => {
+                self.word().expanded |= c.is_ascii_alphanumeric() || "_@*#?-$!".contains(c);
+                self.word().text.push('$');
+            }
+            None => self.word().text.push('$'),
+        }
+        self.pos += 1;
+    }
+
+    fn double_quoted(&mut self) {
+        self.quoted = true;
+        self.word();
+        self.pos += 1;
+        while let Some(c) = self.peek(0) {
+            match c {
+                '"' => {
+                    self.pos += 1;
+                    return;
+                }
+                '\\' => match self.peek(1) {
+                    Some('\n') => self.pos += 2,
+                    Some(next @ ('$' | '`' | '"' | '\\')) => {
+                        self.word().text.push(next);
+                        self.pos += 2;
+                    }
+                    _ => {
+                        self.word().text.push('\\');
+                        self.pos += 1;
+                    }
+                },
+                '$' => self.dollar(true),
+                '`' => self.backtick(),
+                _ => {
+                    self.word().text.push(c);
+                    self.pos += 1;
+                }
+            }
+        }
+        self.unterminated = true;
+    }
+
+    fn redirection(&mut self, c: char) {
+        let next = self.peek(1);
+        if c != '&' && next == Some('(') {
+            if let Some(end) = self.closer(self.pos + 2, Frame::Paren) {
+                let script = self.chars[self.pos + 2..end].iter().collect();
+                self.current.subs.push(script);
+                self.current.stdin_redirected |= matches!(self.redirect, Some(Redirect::Input));
+                self.push_range(self.pos, end + 1);
+                self.pos = end + 1;
+            } else {
+                self.plain(c);
+            }
+            return;
+        }
+        // Keep `pkg>=1.0` whole; `2>=x` is still a redirection.
+        if c != '&'
+            && next == Some('=')
+            && self
+                .word
+                .as_ref()
+                .and_then(|w| w.text.chars().last())
+                .is_some_and(|last| !last.is_ascii_digit())
+        {
+            self.plain(c);
+            return;
+        }
+        if !self.quoted
+            && self
+                .word
+                .as_ref()
+                .is_some_and(|w| is_redirection_fd_prefix(&w.text))
+        {
+            self.word = None;
+            self.brace = 0;
+        } else {
+            self.end_word();
+        }
+        let third = self.peek(2);
+        let (length, kind) = match c {
+            '&' => (if third == Some('>') { 3 } else { 2 }, Redirect::Output),
+            '>' => match next {
+                Some('>' | '|') => (2, Redirect::Output),
+                Some('&') => (2, Redirect::Discard),
+                _ => (1, Redirect::Output),
+            },
+            _ => match (next, third) {
+                (Some('<'), Some('<')) => (3, Redirect::HereString),
+                (Some('<'), Some('-')) => (3, Redirect::Heredoc { strip_tabs: true }),
+                (Some('<'), _) => (2, Redirect::Heredoc { strip_tabs: false }),
+                (Some('&' | '>'), _) => (2, Redirect::Discard),
+                _ => (1, Redirect::Input),
+            },
+        };
+        self.redirect = Some(kind);
+        self.pos += length;
+    }
+
+    fn open_paren(&mut self) {
+        // `name=(a b)` is an array, not a subshell.
+        if self.word.as_ref().is_some_and(|w| w.text.ends_with('='))
+            && let Some(end) = self.closer(self.pos + 1, Frame::Paren)
+        {
+            let inner = &self.chars[self.pos + 1..end];
+            self.current.subs.extend(embedded_substitutions(inner));
+            self.push_range(self.pos, end + 1);
+            self.pos = end + 1;
+            return;
+        }
+        // `((...))` evaluates arithmetic rather than running a command.
+        if self.peek(1) == Some('(')
+            && let Some(end) = self.closer(self.pos + 1, Frame::Paren)
+            && is_arithmetic(&self.chars[self.pos + 1..end])
+        {
+            let inner = &self.chars[self.pos + 1..end];
+            self.current.subs.extend(embedded_substitutions(inner));
+            self.end_word();
+            self.pos = end + 1;
+            return;
+        }
+        let mut next = self.pos + 1;
+        while self
+            .chars
+            .get(next)
+            .is_some_and(|c| matches!(c, ' ' | '\t'))
+        {
+            next += 1;
+        }
+        // `name()` declares a function; the body is parsed as ordinary commands.
+        if self.chars.get(next) == Some(&')') {
+            self.word = None;
+            self.current.words.clear();
+            self.pos = next + 1;
+            return;
+        }
+        self.end_word();
+        let command_position = self.current.subshell.is_none()
+            && self
+                .current
+                .words
+                .iter()
+                .all(|w| is_reserved_prefix(&w.text) || w.text == "time");
+        if command_position && let Some(end) = self.closer(self.pos + 1, Frame::Paren) {
+            self.current.subshell = Some(self.chars[self.pos + 1..end].iter().collect());
+            self.pos = end + 1;
+            return;
+        }
+        self.end_command(false);
+        self.pos += 1;
+    }
+
+    fn run(&mut self) {
+        while let Some(c) = self.peek(0) {
+            match c {
+                '\\' => match self.peek(1) {
+                    Some('\n') => self.pos += 2,
+                    Some('\r') if self.peek(2) == Some('\n') => self.pos += 3,
+                    Some(next) => {
+                        self.word().text.push(next);
+                        self.quoted = true;
+                        self.pos += 2;
+                    }
+                    None => self.pos += 1,
+                },
+                '\'' => {
+                    self.quoted = true;
+                    self.word();
+                    let end = find_char(self.chars, self.pos + 1, '\'');
+                    self.unterminated |= end.is_none();
+                    let end = end.unwrap_or(self.chars.len());
+                    self.push_range(self.pos + 1, end);
+                    self.pos = end + 1;
+                }
+                '"' => self.double_quoted(),
+                '$' => self.dollar(false),
+                '`' => self.backtick(),
+                ' ' | '\t' | '\r' => {
+                    self.end_word();
+                    self.pos += 1;
+                }
+                '\n' => self.newline(),
+                '#' if self.word.is_none() => {
+                    self.pos = find_char(self.chars, self.pos, '\n').unwrap_or(self.chars.len());
+                }
+                ';' => {
+                    self.end_command(false);
+                    self.pos += 1;
+                    while matches!(self.peek(0), Some(';' | '&')) {
+                        self.pos += 1;
+                    }
+                }
+                '&' if self.peek(1) == Some('>') => self.redirection(c),
+                '&' => {
+                    self.end_command(false);
+                    self.pos += if self.peek(1) == Some('&') { 2 } else { 1 };
+                }
+                '|' if self.peek(1) == Some('|') => {
+                    self.end_command(false);
+                    self.pos += 2;
+                }
+                '|' => {
+                    self.end_command(true);
+                    self.pos += if self.peek(1) == Some('&') { 2 } else { 1 };
+                }
+                '<' | '>' => self.redirection(c),
+                '(' => self.open_paren(),
+                ')' => {
+                    self.end_word();
+                    // Inside `case`, a stray `)` ends a pattern, not a command.
+                    if self.has_case {
+                        self.current.words.clear();
+                    } else {
+                        self.end_command(false);
+                    }
+                    self.pos += 1;
+                }
+                _ => self.plain(c),
+            }
+        }
+        self.end_command(false);
+    }
 }
 
 fn is_env_assignment(token: &str) -> bool {
@@ -647,128 +883,1286 @@ fn is_env_assignment(token: &str) -> bool {
 }
 
 /// Normalize a command head: strip the directory part and Windows
-/// extensions, and lowercase, so `/usr/bin/npm`, `npm.cmd`, `NPM`, and
+/// extensions, and lowercase, so `/usr/bin/npm`, `npm.cmd`, `NPM.CMD`, and
 /// `./node_modules/.bin/npm` all resolve to `npm` (version suffixes such
 /// as `pip3.12` are preserved).
 fn normalize_command_head(word: &str) -> String {
-    let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
-    let stem = name
-        .strip_suffix(".cmd")
-        .or_else(|| name.strip_suffix(".exe"))
-        .or_else(|| name.strip_suffix(".bat"))
-        .unwrap_or(name);
-    stem.to_ascii_lowercase()
+    let name = word
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(word)
+        .to_ascii_lowercase();
+    [".cmd", ".exe", ".bat", ".ps1"]
+        .iter()
+        .find_map(|suffix| name.strip_suffix(suffix))
+        .map(str::to_owned)
+        .unwrap_or(name)
 }
 
-const SUDO_WRAPPER_VALUE_OPTIONS: &[&str] = &[
-    "-u", "-g", "-h", "-p", "-C", "-T", "-R", "--user", "--group", "--host", "--prompt", "--chdir",
-    "--role", "--type",
-];
+/// pip-style heads: `pip`, `pip3`, `pip3.12`, ...
+fn is_pip_head(head: &str) -> bool {
+    head == "pip"
+        || head.strip_prefix("pip").is_some_and(|rest| {
+            !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit() || c == '.')
+        })
+}
 
-const ENV_WRAPPER_VALUE_OPTIONS: &[&str] = &["-u", "--unset", "-S", "--split-string"];
+/// python-style heads: `python`, `python3`, `python3.12`, `py`, ...
+fn is_python_head(head: &str) -> bool {
+    head == "py"
+        || head
+            .strip_prefix("python")
+            .is_some_and(|rest| rest.chars().all(|c| c.is_ascii_digit() || c == '.'))
+}
 
-const NICE_WRAPPER_VALUE_OPTIONS: &[&str] = &["-n", "--adjustment"];
+fn is_shell_head(head: &str) -> bool {
+    matches!(
+        head,
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash" | "fish"
+    )
+}
 
-const XARGS_WRAPPER_VALUE_OPTIONS: &[&str] = &[
-    "-n",
-    "--max-args",
-    "-d",
-    "--delimiter",
-    "-s",
-    "--max-chars",
-    "-E",
-    "--eof",
+/// Options of one tool that consume a value.
+#[derive(Clone, Copy)]
+struct OptionSpec {
+    long: &'static [&'static str],
+    short_values: &'static str,
+    short_flags: &'static str,
+    /// Options whose value is itself a package spec.
+    spec_values: &'static [&'static str],
+}
+
+const fn options(long: &'static [&'static str]) -> OptionSpec {
+    OptionSpec {
+        long,
+        short_values: "",
+        short_flags: "",
+        spec_values: &[],
+    }
+}
+
+const NPM_OPTIONS: OptionSpec = options(&[
+    "--registry",
+    "--prefix",
+    "--cwd",
+    "--dir",
+    "-C",
+    "--cache",
+    "--userconfig",
+    "--globalconfig",
+    "--workspace",
+    "-w",
+    "--omit",
+    "--include",
+    "--tag",
+    "--loglevel",
+    "--location",
+    "--before",
+    "--otp",
+    "--save-prefix",
+    "--install-strategy",
+    "--cache-folder",
+    "--modules-folder",
+    "--mutex",
+    "--config",
+    "-c",
+]);
+
+// pnpm `-w` is the boolean `--workspace-root`.
+const PNPM_OPTIONS: OptionSpec = options(&[
+    "--registry",
+    "--prefix",
+    "--cwd",
+    "--dir",
+    "-C",
+    "--cache",
+    "--userconfig",
+    "--globalconfig",
+    "--filter",
+    "-F",
+    "--tag",
+    "--loglevel",
+    "--reporter",
+    "--store-dir",
+    "--virtual-store-dir",
+    "--workspace-concurrency",
+]);
+
+const NPM_RUNNER_OPTIONS: OptionSpec = options(&[
+    "-p",
+    "--package",
+    "--registry",
+    "--cache",
+    "--userconfig",
+    "--prefix",
+    "--workspace",
+    "-w",
+    "--loglevel",
+    "-c",
+    "--call",
+]);
+
+const CARGO_OPTIONS: OptionSpec = OptionSpec {
+    long: &[
+        "--features",
+        "-F",
+        "--version",
+        "--vers",
+        "--target",
+        "--targets",
+        "--bin",
+        "--registry",
+        "--root",
+        "--profile",
+        "--package",
+        "-p",
+        "-j",
+        "--jobs",
+        "--target-dir",
+        "--config",
+        "--color",
+        "--message-format",
+        "--branch",
+        "--tag",
+        "--rev",
+        "--git",
+        "--path",
+        "--index",
+        "--manifest-path",
+        "--rename",
+        "--example",
+        "-Z",
+        "-C",
+        "--lockfile-path",
+        "--strategy",
+        "--disable-strategies",
+        "--pkg-url",
+        "--bin-dir",
+        "--pkg-fmt",
+        "--install-path",
+        "--log-level",
+        "--rate-limit",
+        "--root-certificates",
+        "--github-token",
+    ],
+    short_values: "FpjZ",
+    short_flags: "qvfy",
+    spec_values: &[],
+};
+
+const PYTHON_VALUE_OPTIONS: &[&str] = &[
+    "-r",
+    "--requirement",
+    "-e",
+    "--editable",
+    "-c",
+    "--constraint",
+    "--constraints",
+    "-i",
+    "--index-url",
+    "--extra-index-url",
+    "--index",
+    "--default-index",
+    "-f",
+    "--find-links",
+    "--pypi-url",
+    "-t",
+    "--target",
+    "--python",
+    "-p",
+    "--group",
+    "-G",
+    "--no-binary",
+    "--only-binary",
+    "--hash",
+    "--timeout",
+    "--retries",
+    "--proxy",
+    "--upgrade-strategy",
+    "--platform",
+    "--python-version",
+    "--implementation",
+    "--abi",
+    "--trusted-host",
+    "--allow-insecure-host",
+    "--config-settings",
+    "--config-setting",
+    "-C",
+    "--progress-bar",
+    "--cache-dir",
+    "--config-file",
+    "--directory",
+    "--project",
     "-P",
-    "--max-procs",
-    "-I",
-    "--replace",
+    "--log",
+    "--prefix",
+    "--root",
+    "--src",
+    "--report",
+    "-d",
+    "--dest",
+    "-w",
+    "--wheel-dir",
+    "--exists-action",
+    "--use-feature",
+    "--use-deprecated",
+    "--root-user-action",
+    "--cert",
+    "--client-cert",
+    "--global-option",
+    "--build-option",
+    "--install-option",
+    "--keyring-provider",
+    "--python-preference",
+    "--resolution",
+    "--prerelease",
+    "--index-strategy",
+    "--link-mode",
+    "--exclude-newer",
+    "--override",
+    "--overrides",
+    "--build-constraint",
+    "--extra",
+    "--extras",
+    "-E",
+    "--markers",
+    "--marker",
+    "-m",
+    "--optional",
+    "--bounds",
+    "--branch",
+    "--tag",
+    "--rev",
+    "--package",
+    "--script",
+    "--source",
+    "--upgrade-package",
+    "--reinstall-package",
+    "--color",
+    "-o",
+    "--output-file",
 ];
 
-/// Wrappers that run the following command unchanged: (value-taking option
-/// list, whether env assignments may follow). `{` is stripped so `{ ...;
-/// }` groups fall through to normal parsing.
-fn wrapper_spec(head: &str) -> Option<(&'static [&'static str], bool)> {
-    match head {
-        "env" => Some((ENV_WRAPPER_VALUE_OPTIONS, true)),
-        "sudo" => Some((SUDO_WRAPPER_VALUE_OPTIONS, false)),
-        "nice" => Some((NICE_WRAPPER_VALUE_OPTIONS, false)),
-        "xargs" => Some((XARGS_WRAPPER_VALUE_OPTIONS, false)),
-        "command" | "exec" | "nohup" | "time" | "corepack" | "{" => Some((&[], false)),
-        _ => None,
+const PYTHON_OPTIONS: OptionSpec = OptionSpec {
+    long: PYTHON_VALUE_OPTIONS,
+    short_values: "rceiftCdwGpmEPo",
+    short_flags: "qvUIDnhVs",
+    spec_values: &["-e", "--editable"],
+};
+
+const PYPI_RUNNER_OPTIONS: OptionSpec = OptionSpec {
+    long: &[
+        "--from",
+        "--spec",
+        "--with",
+        "--with-requirements",
+        "--with-editable",
+        "--index-url",
+        "--extra-index-url",
+        "--index",
+        "--default-index",
+        "--find-links",
+        "-f",
+        "-i",
+        "--python",
+        "-p",
+        "--constraint",
+        "--constraints",
+        "-c",
+        "--overrides",
+        "--cache-dir",
+        "--directory",
+        "--project",
+        "--env-file",
+        "--keyring-provider",
+        "--resolution",
+        "--prerelease",
+        "--exclude-newer",
+        "--link-mode",
+        "--color",
+        "--config-file",
+        "--allow-insecure-host",
+        "--trusted-host",
+        "--config-setting",
+        "-C",
+        "--refresh-package",
+        "--upgrade-package",
+        "-P",
+        "--python-preference",
+        "--pip-args",
+        "--suffix",
+        "--backend",
+        "--preinstall",
+        "--torch-backend",
+        "--extra",
+        "--group",
+        "--package",
+        "--module",
+        "-m",
+    ],
+    short_values: "ifpcCPm",
+    short_flags: "qvnU",
+    spec_values: &[],
+};
+
+const GO_OPTIONS: OptionSpec = options(&[
+    "-tags", "-o", "-mod", "-ldflags", "-gcflags", "-p", "-C", "-exec", "-modfile", "-overlay",
+]);
+
+const RUBY_OPTIONS: OptionSpec = options(&[
+    "-v",
+    "--version",
+    "--source",
+    "-s",
+    "--group",
+    "-g",
+    "--gem",
+    "-i",
+    "--install-dir",
+    "-n",
+    "--bindir",
+    "--platform",
+    "--document",
+    "--build-flags",
+    "-P",
+    "--trust-policy",
+    "--git",
+    "--github",
+    "--path",
+    "--branch",
+    "--ref",
+    "--require",
+    "--glob",
+    "-a",
+    "--add",
+    "-r",
+    "--remove",
+]);
+
+const COMPOSER_OPTIONS: OptionSpec = options(&[
+    "--working-dir",
+    "-d",
+    "--repository",
+    "--repository-url",
+    "--stability",
+    "-s",
+]);
+
+const DOTNET_OPTIONS: OptionSpec = options(&[
+    "--version",
+    "-v",
+    "--source",
+    "-s",
+    "--framework",
+    "-f",
+    "--tool-path",
+    "--add-source",
+    "--configfile",
+    "--package-directory",
+    "--arch",
+    "-a",
+    "--verbosity",
+]);
+
+const PUB_OPTIONS: OptionSpec = options(&[
+    "--git-url",
+    "--git-ref",
+    "--git-path",
+    "--hosted-url",
+    "--hosted",
+    "--path",
+    "--sdk",
+    "--source",
+    "--directory",
+    "-C",
+]);
+
+const OPAM_OPTIONS: OptionSpec = options(&[
+    "--switch",
+    "--root",
+    "--color",
+    "-j",
+    "--jobs",
+    "--criteria",
+]);
+
+const MAVEN_OPTIONS: OptionSpec = options(&[
+    "-f",
+    "--file",
+    "-s",
+    "--settings",
+    "-gs",
+    "--global-settings",
+    "-Dartifact",
+    "-l",
+    "--log-file",
+    "-pl",
+    "--projects",
+    "-P",
+    "-T",
+]);
+
+const CONAN_OPTIONS: OptionSpec = options(&[
+    "--requires",
+    "--tool-requires",
+    "-of",
+    "--output-folder",
+    "-r",
+    "--remote",
+    "-pr",
+    "--profile",
+    "-s",
+    "--settings",
+    "-o",
+    "--options",
+]);
+
+const VCPKG_OPTIONS: OptionSpec = options(&[
+    "--triplet",
+    "--host-triplet",
+    "--vcpkg-root",
+    "--overlay-ports",
+    "--overlay-triplets",
+]);
+
+const DENO_OPTIONS: OptionSpec = options(&[
+    "--root",
+    "--name",
+    "-n",
+    "--config",
+    "-c",
+    "--import-map",
+    "--log-level",
+    "-L",
+]);
+
+/// Long pip options whose unambiguous abbreviations change the package source.
+const PIP_SOURCE_OPTIONS: &[&str] = &[
+    "--index-url",
+    "--extra-index-url",
+    "--find-links",
+    "--pypi-url",
+    "--trusted-host",
+    "--requirement",
+    "--editable",
+];
+
+/// Expands pip's optparse abbreviations (`--extra-index`, `--index-u`).
+fn canonical_pip_option(name: &str) -> &str {
+    if name.len() < 4 || !name.starts_with("--") || name == "--index" {
+        return name;
+    }
+    let mut matches = PIP_SOURCE_OPTIONS
+        .iter()
+        .filter(|option| option.starts_with(name));
+    match (matches.next(), matches.next()) {
+        (Some(option), None) => option,
+        _ => name,
     }
 }
 
-fn strip_leading_wrappers<'a>(words: &'a [String], expanded: &[usize]) -> &'a [String] {
-    let mut i = 0;
-    loop {
-        while i < words.len() && is_env_assignment(&words[i]) {
-            i += 1;
-        }
-        if expanded.contains(&i) {
-            break;
-        }
-        let Some((value_options, env_style)) = words
-            .get(i)
-            .and_then(|w| wrapper_spec(&normalize_command_head(w)))
-        else {
-            break;
-        };
-        i += 1;
-        while i < words.len() {
-            let token = words[i].as_str();
-            if token == "--" {
-                i += 1;
-                break;
-            }
-            if env_style && is_env_assignment(token) {
-                i += 1;
-                continue;
-            }
-            if token.starts_with('-') {
-                i += 1;
-                if value_options.contains(&token) && i < words.len() {
-                    i += 1;
-                }
-                continue;
-            }
-            break;
-        }
+type Options = Vec<(String, Option<String>)>;
+
+#[derive(Default)]
+struct Parsed {
+    options: Options,
+    positionals: Vec<String>,
+    /// Index of the first positional, where a runner's command begins.
+    command_index: usize,
+}
+
+impl Parsed {
+    fn values(&self, names: &[&str]) -> Vec<String> {
+        option_values(&self.options, names)
     }
-    &words[i.min(words.len())..]
 }
 
-fn takes_option_value(token: &str, value_options: &[&str]) -> bool {
-    value_options.contains(&token)
+fn option_values(options: &Options, names: &[&str]) -> Vec<String> {
+    options
+        .iter()
+        .filter(|(name, _)| names.contains(&name.as_str()))
+        .filter_map(|(_, value)| value.clone())
+        .collect()
 }
 
-fn positional_args(args: &[String], value_options: &[&str]) -> Vec<String> {
-    positional_args_with_values(args, value_options, |_, _| None)
-}
-
-fn positional_args_with_values(
-    args: &[String],
-    value_options: &[&str],
-    include_value: impl Fn(&str, Option<&String>) -> Option<String>,
-) -> Vec<String> {
-    let mut out = Vec::new();
+/// Splits arguments into options and positionals. `runner` stops at the first
+/// positional because later words belong to the executed program.
+fn parse_args(args: &[String], spec: OptionSpec, pip: bool, runner: bool) -> Parsed {
+    let mut parsed = Parsed {
+        command_index: args.len(),
+        ..Parsed::default()
+    };
+    let mut index = 0;
     let mut end_options = false;
-    let mut tokens = args.iter();
-    while let Some(token) = tokens.next() {
+    while index < args.len() {
+        let token = args[index].as_str();
         if !end_options && token == "--" {
             end_options = true;
+            index += 1;
             continue;
         }
-        if !end_options && token.starts_with('-') {
-            let value = takes_option_value(token, value_options)
-                .then(|| tokens.next())
-                .flatten();
-            out.extend(include_value(token, value));
+        if end_options || !token.starts_with('-') || token == "-" {
+            if runner {
+                parsed.command_index = index;
+                parsed.positionals.extend_from_slice(&args[index..]);
+                break;
+            }
+            parsed.positionals.push(token.to_owned());
+            index += 1;
             continue;
         }
-        out.push(token.clone());
+        index += 1;
+        let (raw_name, inline) = match token.split_once('=') {
+            Some((name, value))
+                if token.starts_with("--")
+                    || token.starts_with("-D")
+                    || spec.long.contains(&name) =>
+            {
+                (name, Some(value.to_owned()))
+            }
+            _ => (token, None),
+        };
+        let mut name = if pip {
+            canonical_pip_option(raw_name)
+        } else {
+            raw_name
+        }
+        .to_owned();
+        let mut value = inline;
+        let mut takes_next = value.is_none() && spec.long.contains(&name.as_str());
+        if !takes_next && value.is_none() && !token.starts_with("--") {
+            // Short clusters such as `-qr req.txt` or `-ihttp://host`.
+            for (offset, letter) in token.char_indices().skip(1) {
+                if spec.short_values.contains(letter) {
+                    let rest = &token[offset + letter.len_utf8()..];
+                    name = format!("-{letter}");
+                    if rest.is_empty() {
+                        takes_next = true;
+                    } else {
+                        value = Some(rest.strip_prefix('=').unwrap_or(rest).to_owned());
+                    }
+                    break;
+                }
+                if !spec.short_flags.contains(letter) {
+                    break;
+                }
+            }
+        }
+        if takes_next && let Some(next) = args.get(index) {
+            value = Some(next.clone());
+            index += 1;
+        }
+        if spec.spec_values.contains(&name.as_str())
+            && let Some(value) = &value
+        {
+            parsed.positionals.push(value.clone());
+        }
+        parsed.options.push((name, value));
     }
-    out
+    parsed
 }
+
+#[derive(Default)]
+struct Install {
+    ecosystem: &'static str,
+    specs: Vec<String>,
+    manifests: Vec<String>,
+    options: Options,
+    /// Installs from a local path, so there is nothing to look up.
+    local: bool,
+    /// Blocks as `unverified_manifest_install` when no package is named.
+    needs_target: bool,
+}
+
+#[derive(Default)]
+struct Action {
+    /// The verb was understood, even if it installs nothing.
+    known: bool,
+    install: Option<Install>,
+    /// Ecosystem, key, and value of a persisted registry override.
+    poison: Option<(&'static str, String, String)>,
+    /// Index into the verb arguments where a runner invokes a package manager.
+    handoff: Option<usize>,
+    script: Option<String>,
+    unresolved: bool,
+}
+
+fn install(ecosystem: &'static str, specs: Vec<String>, options: Options) -> Action {
+    Action {
+        known: true,
+        install: Some(Install {
+            ecosystem,
+            specs,
+            options,
+            ..Install::default()
+        }),
+        ..Action::default()
+    }
+}
+
+fn known() -> Action {
+    Action {
+        known: true,
+        ..Action::default()
+    }
+}
+
+fn poisoned(ecosystem: &'static str, key: &str, value: Option<String>) -> Action {
+    Action {
+        known: true,
+        poison: value.map(|value| (ecosystem, key.to_owned(), value)),
+        ..Action::default()
+    }
+}
+
+fn is_package_manager(head: &str) -> bool {
+    is_pip_head(head)
+        || matches!(
+            head,
+            "npm"
+                | "pnpm"
+                | "yarn"
+                | "bun"
+                | "deno"
+                | "npx"
+                | "bunx"
+                | "pnpx"
+                | "pipx"
+                | "uv"
+                | "uvx"
+                | "poetry"
+                | "cargo"
+                | "cargo-binstall"
+                | "go"
+                | "gem"
+                | "bundle"
+                | "composer"
+                | "dotnet"
+                | "cabal"
+                | "stack"
+                | "mix"
+                | "dart"
+                | "flutter"
+                | "conan"
+                | "vcpkg"
+                | "opam"
+                | "mvn"
+        )
+}
+
+/// Options accepted before the verb.
+fn global_options(head: &str) -> OptionSpec {
+    match head {
+        "npm" | "yarn" | "bun" => NPM_OPTIONS,
+        "pnpm" => PNPM_OPTIONS,
+        "cargo" => CARGO_OPTIONS,
+        "go" => GO_OPTIONS,
+        "uv" | "poetry" | "pipx" => PYTHON_OPTIONS,
+        "composer" => COMPOSER_OPTIONS,
+        "opam" => OPAM_OPTIONS,
+        "mvn" => MAVEN_OPTIONS,
+        "deno" => DENO_OPTIONS,
+        h if is_pip_head(h) => PYTHON_OPTIONS,
+        _ => options(&[]),
+    }
+}
+
+/// Number of words that form the verb, for unresolved-expansion checks.
+fn verb_word_count(head: &str, args: &[String]) -> usize {
+    match (head, args.first().map(String::as_str)) {
+        (_, None) => 0,
+        ("uv", Some("pip" | "tool"))
+        | ("dart" | "flutter", Some("pub"))
+        | ("yarn", Some("global"))
+        | ("dotnet", Some("add" | "tool" | "package"))
+        | ("npm" | "pnpm" | "yarn", Some("config")) => 2,
+        (h, Some("config")) if is_pip_head(h) => 2,
+        _ => 1,
+    }
+}
+
+fn config_pair(positionals: &[String]) -> Option<(String, String)> {
+    let first = positionals.first()?;
+    if let Some((key, value)) = first.split_once('=') {
+        return Some((key.to_ascii_lowercase(), value.to_owned()));
+    }
+    Some((first.to_ascii_lowercase(), positionals.get(1)?.clone()))
+}
+
+fn config_poison(ecosystem: &'static str, positionals: &[String], markers: &[&str]) -> Action {
+    match config_pair(positionals) {
+        Some((key, value)) if markers.iter().any(|m| key.contains(m)) => {
+            poisoned(ecosystem, &key, Some(value))
+        }
+        _ => known(),
+    }
+}
+
+/// Maps `create foo` to the initializer package that gets downloaded.
+fn initializer_package(spec: &str) -> String {
+    let name = strip_npm_version(spec);
+    match name.strip_prefix('@') {
+        Some(scoped) => match scoped.split_once('/') {
+            Some((scope, rest)) => format!("@{scope}/create-{rest}"),
+            None => format!("@{scoped}/create"),
+        },
+        None => format!("create-{name}"),
+    }
+}
+
+fn npm_runner(args: &[String], globals: Options) -> Action {
+    let parsed = parse_args(args, NPM_RUNNER_OPTIONS, false, true);
+    let mut specs = parsed.values(&["-p", "--package"]);
+    let script = parsed.values(&["-c", "--call"]).into_iter().next();
+    let mut handoff = None;
+    if let Some(command) = parsed.positionals.first() {
+        if specs.is_empty() {
+            specs.push(command.clone());
+        }
+        if is_package_manager(&normalize_command_head(command)) {
+            handoff = Some(parsed.command_index);
+        }
+    }
+    let mut action = install("npm", specs, [globals, parsed.options].concat());
+    action.handoff = handoff;
+    action.script = script;
+    action
+}
+
+/// `uvx`, `uv tool run`, and `pipx run`.
+fn pypi_runner(args: &[String], globals: Options) -> Action {
+    let parsed = parse_args(args, PYPI_RUNNER_OPTIONS, false, true);
+    let mut specs = parsed.values(&["--from", "--spec"]);
+    let mut handoff = None;
+    if let Some(command) = parsed.positionals.first() {
+        if specs.is_empty() {
+            specs.push(command.clone());
+        }
+        if is_package_manager(&normalize_command_head(command)) {
+            handoff = Some(parsed.command_index);
+        }
+    }
+    specs.extend(with_values(&parsed));
+    let manifests = parsed.values(&["--with-requirements"]);
+    let mut action = install("pypi", specs, [globals, parsed.options].concat());
+    if let Some(install) = &mut action.install {
+        install.manifests = manifests;
+    }
+    action.handoff = handoff;
+    action
+}
+
+fn with_values(parsed: &Parsed) -> Vec<String> {
+    parsed
+        .values(&["--with", "--preinstall", "--with-editable"])
+        .iter()
+        .flat_map(|value| value.split(','))
+        .map(str::to_owned)
+        .collect()
+}
+
+const NPM_INSTALL_VERBS: &[&str] = &[
+    "install",
+    "i",
+    "in",
+    "ins",
+    "inst",
+    "insta",
+    "instal",
+    "isnt",
+    "isnta",
+    "isntal",
+    "isntall",
+    "add",
+    "a",
+    "it",
+    "install-test",
+    "update",
+    "up",
+    "upgrade",
+    "udpate",
+];
+
+/// Verbs whose later words belong to scripts or queries, not to an install.
+const NON_INSTALL_VERBS: &[&str] = &[
+    "run",
+    "run-script",
+    "test",
+    "t",
+    "start",
+    "exec",
+    "view",
+    "info",
+    "show",
+    "search",
+    "help",
+    "explain",
+    "why",
+    "ls",
+    "list",
+    "uninstall",
+    "remove",
+    "rm",
+    "un",
+    "build",
+    "check",
+    "publish",
+    "ci",
+];
+
+/// Re-classifies a nested verb, keeping the runner index relative to `args`.
+fn classify_js_at(head: &str, args: &[String], at: usize, globals: Options) -> Action {
+    let Some((verb, rest)) = args.get(at..).and_then(<[String]>::split_first) else {
+        return known();
+    };
+    // One level of nesting is real syntax; more would recurse without bound.
+    if matches!(verb.as_str(), "global" | "workspace" | "workspaces") {
+        return known();
+    }
+    let mut action = classify_js(head, verb, rest, globals);
+    action.handoff = action.handoff.map(|index| index + at + 1);
+    action
+}
+
+fn classify_js(head: &str, verb: &str, args: &[String], globals: Options) -> Action {
+    let spec = if head == "pnpm" {
+        PNPM_OPTIONS
+    } else {
+        NPM_OPTIONS
+    };
+    let parsed = || parse_args(args, spec, false, false);
+    match (head, verb) {
+        (_, "config" | "conf" | "c") if head != "bun" => {
+            let positionals = parsed().positionals;
+            match positionals.split_first() {
+                Some((sub, rest)) if sub == "set" => config_poison("npm", rest, &["registry"]),
+                _ => known(),
+            }
+        }
+        (_, "set") if head != "bun" => config_poison("npm", &parsed().positionals, &["registry"]),
+        ("npm", "exec" | "x") | ("pnpm" | "yarn", "dlx") | ("bun", "x") => {
+            npm_runner(args, globals)
+        }
+        (_, "init" | "create" | "innit") | ("bun", "c") => {
+            let parsed = parse_args(args, NPM_RUNNER_OPTIONS, false, true);
+            let Some(name) = parsed.positionals.first() else {
+                return known();
+            };
+            // bun and npm treat `owner/repo` templates as GitHub sources.
+            let spec = if name.contains('/') && !name.starts_with('@') {
+                format!("github:{name}")
+            } else {
+                initializer_package(name)
+            };
+            install("npm", vec![spec], globals)
+        }
+        ("yarn", "global") => classify_js_at(head, args, 0, globals),
+        ("yarn", "workspace") => classify_js_at(head, args, 1, globals),
+        ("yarn", "workspaces") => match args.iter().position(|a| a == "add" || a == "install") {
+            Some(at) => classify_js_at(head, args, at, globals),
+            None => known(),
+        },
+        _ if NPM_INSTALL_VERBS.contains(&verb) => {
+            let parsed = parsed();
+            install(
+                "npm",
+                parsed.positionals,
+                [globals, parsed.options].concat(),
+            )
+        }
+        _ if NON_INSTALL_VERBS.contains(&verb) => known(),
+        _ => Action::default(),
+    }
+}
+
+fn classify_python(args: &[String], globals: Options, manifests: bool) -> Action {
+    let parsed = parse_args(args, PYTHON_OPTIONS, true, false);
+    let files = if manifests {
+        parsed.values(&["-r", "--requirement"])
+    } else {
+        Vec::new()
+    };
+    let mut action = install(
+        "pypi",
+        parsed.positionals,
+        [globals, parsed.options].concat(),
+    );
+    if let Some(install) = &mut action.install {
+        install.manifests = files;
+    }
+    action
+}
+
+fn classify_pip(verb: &str, args: &[String], globals: Options) -> Action {
+    match verb {
+        "install" | "download" | "wheel" => classify_python(args, globals, true),
+        "config" => {
+            let positionals = parse_args(args, PYTHON_OPTIONS, true, false).positionals;
+            match positionals.split_first() {
+                Some((sub, rest)) if sub == "set" => {
+                    config_poison("pypi", rest, &["index-url", "find-links", "trusted-host"])
+                }
+                _ => known(),
+            }
+        }
+        "uninstall" | "list" | "show" | "freeze" | "check" | "search" => known(),
+        _ => Action::default(),
+    }
+}
+
+fn classify_uv(verb: &str, args: &[String], globals: Options) -> Action {
+    let (sub, rest) = match args.split_first() {
+        Some((sub, rest)) => (sub.as_str(), rest),
+        None => ("", args),
+    };
+    let mut action = match (verb, sub) {
+        ("pip", "install") => classify_python(rest, globals, true),
+        ("pip", "sync") => {
+            let parsed = parse_args(rest, PYTHON_OPTIONS, true, false);
+            let mut action = install("pypi", Vec::new(), [globals, parsed.options].concat());
+            if let Some(install) = &mut action.install {
+                install.manifests = parsed.positionals;
+            }
+            action
+        }
+        ("tool", "run") => pypi_runner(rest, globals),
+        ("tool", "install" | "upgrade") => {
+            let parsed = parse_args(rest, PYPI_RUNNER_OPTIONS, false, false);
+            let mut specs = parsed.values(&["--from"]);
+            if specs.is_empty() {
+                specs.clone_from(&parsed.positionals);
+            }
+            specs.extend(with_values(&parsed));
+            install("pypi", specs, [globals, parsed.options].concat())
+        }
+        ("add", _) => return classify_python(args, globals, true),
+        ("run", _) => {
+            let mut action = pypi_runner(args, globals);
+            // The command of `uv run` is a local program unless it is a package manager.
+            if let Some(install) = &mut action.install {
+                install.specs = with_values(&parse_args(args, PYPI_RUNNER_OPTIONS, false, true));
+            }
+            return action;
+        }
+        ("pip" | "tool" | "sync" | "lock" | "venv" | "build", _) => return known(),
+        _ => return Action::default(),
+    };
+    // `rest` starts after the sub-verb.
+    action.handoff = action.handoff.map(|index| index + 1);
+    action
+}
+
+fn classify_cargo(verb: &str, args: &[String], globals: Options) -> Action {
+    if !matches!(verb, "add" | "install" | "binstall") {
+        return if NON_INSTALL_VERBS.contains(&verb) {
+            known()
+        } else {
+            Action::default()
+        };
+    }
+    let parsed = parse_args(args, CARGO_OPTIONS, false, false);
+    let git = parsed.values(&["--git"]);
+    let local = parsed.options.iter().any(|(name, _)| name == "--path");
+    // With `--git` or `--path`, positionals name crates inside that source.
+    let specs = if !git.is_empty() {
+        git
+    } else if local {
+        Vec::new()
+    } else {
+        parsed.positionals
+    };
+    let mut action = install("crates", specs, [globals, parsed.options].concat());
+    if let Some(install) = &mut action.install {
+        install.local = local;
+    }
+    action
+}
+
+fn classify_go(verb: &str, args: &[String], globals: Options) -> Action {
+    let parsed = parse_args(args, GO_OPTIONS, false, verb == "run");
+    match verb {
+        "get" | "install" => install("go", parsed.positionals, [globals, parsed.options].concat()),
+        "run" => match parsed.positionals.first() {
+            Some(package) if package.contains('@') => install(
+                "go",
+                vec![package.clone()],
+                [globals, parsed.options].concat(),
+            ),
+            _ => known(),
+        },
+        "env" if parsed.options.iter().any(|(name, _)| name == "-w") => {
+            let pair = parsed
+                .positionals
+                .iter()
+                .filter_map(|pair| pair.split_once('='))
+                .find(|(key, _)| env_key_ecosystem(key) == Some("go"));
+            match pair {
+                Some((key, value)) => poisoned("go", key, Some(value.to_owned())),
+                None => known(),
+            }
+        }
+        "env" | "build" | "test" | "vet" | "mod" | "fmt" | "list" => known(),
+        _ => Action::default(),
+    }
+}
+
+fn classify_dotnet(verb: &str, args: &[String], globals: Options) -> Action {
+    let parsed = parse_args(args, DOTNET_OPTIONS, false, false);
+    let words = &parsed.positionals;
+    let first = words.first().map(String::as_str);
+    let specs = match (verb, first) {
+        ("add", _) => words
+            .iter()
+            .position(|w| w == "package")
+            .and_then(|at| words.get(at + 1))
+            .cloned()
+            .into_iter()
+            .collect(),
+        ("package", Some("add")) | ("tool", Some("install" | "update")) => words[1..].to_vec(),
+        ("nuget", Some("add")) => return poisoned("nuget", "source", words.get(2).cloned()),
+        ("build" | "run" | "test" | "restore" | "publish", _) => return known(),
+        _ => return Action::default(),
+    };
+    install("nuget", specs, [globals, parsed.options].concat())
+}
+
+fn classify_pub(args: &[String], globals: Options) -> Action {
+    let parsed = parse_args(args, PUB_OPTIONS, false, false);
+    let words = &parsed.positionals;
+    let mut specs: Vec<String> = match words.first().map(String::as_str) {
+        Some("add") => words[1..].to_vec(),
+        Some("global") if words.get(1).is_some_and(|w| w == "activate") => {
+            words.get(2).cloned().into_iter().collect()
+        }
+        _ => return known(),
+    };
+    specs.extend(parsed.values(&["--git-url"]));
+    let local = parsed.values(&["--source"]).iter().any(|s| s == "path")
+        || parsed
+            .options
+            .iter()
+            .any(|(name, _)| name == "--path" || name == "--sdk");
+    let specs = if local { Vec::new() } else { specs };
+    let mut action = install("pub", specs, [globals, parsed.options].concat());
+    if let Some(install) = &mut action.install {
+        install.local = local;
+    }
+    action
+}
+
+/// Installers whose bare form pulls unnamed dependencies from a manifest.
+fn manifest_installer(ecosystem: &'static str, specs: Vec<String>, options: Options) -> Action {
+    let mut action = install(ecosystem, specs, options);
+    if let Some(install) = &mut action.install {
+        install.needs_target = true;
+    }
+    action
+}
+
+/// Resolves the verb and its arguments into what the command would install.
+fn classify(head: &str, verb: &str, args: &[String], globals: Options) -> Action {
+    let parse = |spec: OptionSpec| parse_args(args, spec, false, false);
+    let with_globals = |parsed: Options| [globals.clone(), parsed].concat();
+    let first = args.first().map(String::as_str);
+    match head {
+        "npm" | "pnpm" | "yarn" | "bun" => classify_js(head, verb, args, globals),
+        h if is_pip_head(h) => classify_pip(verb, args, globals),
+        "uv" => classify_uv(verb, args, globals),
+        "cargo" => classify_cargo(verb, args, globals),
+        "go" => classify_go(verb, args, globals),
+        "deno" => {
+            let parsed = parse(DENO_OPTIONS);
+            let mut words = parsed.positionals;
+            match verb {
+                "add" | "install" | "i" => {}
+                "run" | "x" => words.truncate(1),
+                _ => return Action::default(),
+            }
+            let unresolved = words.iter().any(|w| w.starts_with("jsr:"));
+            let specs = words
+                .iter()
+                .filter_map(|w| {
+                    w.strip_prefix("npm:")
+                        .map(str::to_owned)
+                        .or_else(|| w.contains("://").then(|| w.clone()))
+                })
+                .collect();
+            let mut action = install("npm", specs, with_globals(parsed.options));
+            action.unresolved = unresolved;
+            action
+        }
+        "pipx" => match verb {
+            "install" => {
+                let parsed = parse(PYPI_RUNNER_OPTIONS);
+                let mut specs = parsed.values(&["--spec"]);
+                if specs.is_empty() {
+                    specs.clone_from(&parsed.positionals);
+                }
+                specs.extend(with_values(&parsed));
+                install("pypi", specs, with_globals(parsed.options))
+            }
+            "run" => pypi_runner(args, globals),
+            "inject" => {
+                let parsed = parse(PYPI_RUNNER_OPTIONS);
+                let specs = parsed.positionals.into_iter().skip(1).collect();
+                install("pypi", specs, with_globals(parsed.options))
+            }
+            "runpip" => match args.get(1..).and_then(<[String]>::split_first) {
+                Some((verb, rest)) => classify_pip(verb, rest, globals),
+                None => known(),
+            },
+            _ => Action::default(),
+        },
+        "poetry" => match (verb, first) {
+            ("add", _) => classify_python(args, globals, false),
+            ("source", Some("add")) => poisoned(
+                "pypi",
+                "source",
+                parse(PYTHON_OPTIONS).positionals.get(2).cloned(),
+            ),
+            _ => Action::default(),
+        },
+        "gem" => {
+            let parsed = parse_args(args, RUBY_OPTIONS, false, verb == "exec");
+            match verb {
+                "install" | "i" | "update" => {
+                    install("rubygems", parsed.positionals, with_globals(parsed.options))
+                }
+                "exec" => {
+                    let mut specs = parsed.values(&["-g", "--gem"]);
+                    if specs.is_empty() {
+                        specs.extend(parsed.positionals.first().cloned());
+                    }
+                    install("rubygems", specs, with_globals(parsed.options))
+                }
+                "sources" => poisoned(
+                    "rubygems",
+                    "source",
+                    parsed.values(&["-a", "--add"]).into_iter().next(),
+                ),
+                "build" | "list" | "uninstall" => known(),
+                _ => Action::default(),
+            }
+        }
+        "bundle" if verb == "add" => {
+            let parsed = parse(RUBY_OPTIONS);
+            let git = parsed.values(&["--git", "--github"]);
+            let local = parsed.options.iter().any(|(name, _)| name == "--path");
+            let specs = if git.is_empty() {
+                parsed.positionals
+            } else {
+                git.into_iter().map(|url| format!("git+{url}")).collect()
+            };
+            let mut action = install("rubygems", specs, with_globals(parsed.options));
+            if let Some(install) = &mut action.install {
+                install.local = local;
+            }
+            action
+        }
+        "composer" => {
+            let parsed = parse(COMPOSER_OPTIONS);
+            let words = parsed.positionals;
+            match verb {
+                "require" | "req" => install("packagist", words, with_globals(parsed.options)),
+                "create-project" => install(
+                    "packagist",
+                    words.into_iter().take(1).collect(),
+                    with_globals(parsed.options),
+                ),
+                "global" => match args.split_first() {
+                    Some((verb, rest)) if verb == "require" || verb == "req" => {
+                        classify(head, verb, rest, globals)
+                    }
+                    _ => known(),
+                },
+                "config" => {
+                    let key = words.first().filter(|key| key.starts_with("repo"));
+                    poisoned(
+                        "packagist",
+                        key.map_or("", String::as_str),
+                        key.and_then(|_| words.last().cloned()),
+                    )
+                }
+                "install" | "update" | "dump-autoload" => known(),
+                _ => Action::default(),
+            }
+        }
+        "dotnet" => classify_dotnet(verb, args, globals),
+        "dart" | "flutter" if verb == "pub" => classify_pub(args, globals),
+        "cabal" | "stack" if verb == "install" || (head == "cabal" && verb == "v2-install") => {
+            let parsed = parse(options(&[]));
+            manifest_installer("hackage", parsed.positionals, with_globals(parsed.options))
+        }
+        "mix" if verb == "deps.get" => manifest_installer("hex", Vec::new(), globals),
+        "mix" if matches!(verb, "archive.install" | "escript.install") => {
+            let parsed = parse(options(&[]));
+            let source = match parsed.positionals.as_slice() {
+                [source, package, ..] if source == "github" => Some(format!("github:{package}")),
+                [source, package, ..] if matches!(source.as_str(), "hex" | "git") => {
+                    Some(package.clone())
+                }
+                [package, ..] => Some(package.clone()),
+                [] => None,
+            };
+            let specs = source.into_iter().collect();
+            manifest_installer("hex", specs, with_globals(parsed.options))
+        }
+        "conan" if verb == "install" => {
+            let parsed = parse(CONAN_OPTIONS);
+            let mut specs = parsed.values(&["--requires", "--tool-requires"]);
+            specs.extend(
+                parsed
+                    .positionals
+                    .into_iter()
+                    .filter(|p| !p.ends_with("conanfile.txt") && !p.ends_with("conanfile.py")),
+            );
+            manifest_installer("conan", specs, with_globals(parsed.options))
+        }
+        "vcpkg" if verb == "install" => {
+            let parsed = parse(VCPKG_OPTIONS);
+            manifest_installer("vcpkg", parsed.positionals, with_globals(parsed.options))
+        }
+        "opam" => {
+            let parsed = parse(OPAM_OPTIONS);
+            match (verb, first) {
+                ("install", _) => {
+                    manifest_installer("opam", parsed.positionals, with_globals(parsed.options))
+                }
+                ("pin", Some("add")) => {
+                    let words = parsed.positionals.get(1..).unwrap_or_default();
+                    // `pin add name URL` installs from the URL, not the registry.
+                    let spec = words
+                        .iter()
+                        .find(|w| is_local_or_remote_spec(w))
+                        .or_else(|| words.first());
+                    install(
+                        "opam",
+                        spec.cloned().into_iter().collect(),
+                        with_globals(parsed.options),
+                    )
+                }
+                _ => Action::default(),
+            }
+        }
+        "mvn" if verb == "dependency:get" => {
+            let options = with_globals(parse(MAVEN_OPTIONS).options);
+            let specs = option_values(&options, &["-Dartifact"]);
+            manifest_installer("maven", specs, options)
+        }
+        _ => Action::default(),
+    }
+}
+
+const REMOTE_PREFIXES: &[&str] = &[
+    "git+",
+    "github:",
+    "gitlab:",
+    "bitbucket:",
+    "gist:",
+    "hg+",
+    "svn+",
+    "bzr+",
+];
 
 fn is_scp_git_remote(token: &str) -> bool {
     let Some((user, rest)) = token.split_once('@') else {
@@ -781,28 +2175,33 @@ fn is_scp_git_remote(token: &str) -> bool {
     !lower_rest.starts_with("npm:") && rest.contains(':') && !rest.contains(char::is_whitespace)
 }
 
-fn is_local_or_remote_spec(token: &str) -> bool {
+fn is_remote_spec(token: &str) -> bool {
     let lower = token.to_ascii_lowercase();
-    token == "."
-        || token == ".."
-        || token.starts_with("./")
-        || token.starts_with("../")
-        || token.starts_with('/')
-        || lower.starts_with("file:")
-        || lower.starts_with("git+")
-        || lower.starts_with("git://")
-        || lower.starts_with("github:")
-        || lower.starts_with("gitlab:")
-        || lower.starts_with("bitbucket:")
-        || lower.starts_with("hg+")
-        || lower.starts_with("svn+")
-        || lower.starts_with("bzr+")
-        || lower.starts_with("http://")
-        || lower.starts_with("https://")
+    lower.contains("://")
+        || REMOTE_PREFIXES.iter().any(|p| lower.starts_with(p))
         || is_scp_git_remote(token)
-        || lower.ends_with(".whl")
-        || lower.ends_with(".tar.gz")
-        || lower.ends_with(".tgz")
+}
+
+const ARCHIVE_SUFFIXES: &[&str] = &[
+    ".whl", ".tar.gz", ".tgz", ".tar.bz2", ".zip", ".crate", ".gem", ".nupkg",
+];
+
+fn is_local_archive(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    !is_remote_spec(token) && ARCHIVE_SUFFIXES.iter().any(|s| lower.ends_with(s))
+}
+
+fn is_local_path(token: &str) -> bool {
+    matches!(token, "." | "..")
+        || ["./", "../", "/", "~/", ".\\", ".["]
+            .iter()
+            .any(|prefix| token.starts_with(prefix))
+        || token.ends_with('/')
+        || token.to_ascii_lowercase().starts_with("file:")
+}
+
+fn is_local_or_remote_spec(token: &str) -> bool {
+    is_local_path(token) || is_remote_spec(token) || is_local_archive(token)
 }
 
 fn push_unique(
@@ -869,174 +2268,17 @@ fn strip_composer_version(token: &str) -> &str {
     token.split_once(':').map_or(token, |(name, _)| name)
 }
 
-const NPM_VALUE_OPTIONS: &[&str] = &[
-    "--registry",
-    "--prefix",
-    "--cwd",
-    "--cache",
-    "--userconfig",
-    "--workspace",
-    "-w",
-    "--omit",
-    "--include",
-    "--tag",
-];
-
-const CARGO_VALUE_OPTIONS: &[&str] = &[
-    "--features",
-    "-F",
-    "--version",
-    "--target",
-    "--bin",
-    "--registry",
-    "--root",
-    "--profile",
-    "--package",
-    "-p",
-];
-
-const CARGO_BINSTALL_VALUE_OPTIONS: &[&str] = &[
-    "--version",
-    "--manifest-path",
-    "--root",
-    "--registry",
-    "--target",
-    "--profile",
-    "--strategy",
-    "--bin",
-];
-
-const PYTHON_VALUE_OPTIONS: &[&str] = &[
-    "-r",
-    "--requirement",
-    "-e",
-    "--editable",
-    "-c",
-    "--constraint",
-    "-i",
-    "--index-url",
-    "--extra-index-url",
-    "-f",
-    "--find-links",
-    "-t",
-    "--target",
-    "--python",
-    "--group",
-    "-G",
-    "--no-binary",
-    "--only-binary",
-    "--hash",
-    "--timeout",
-    "--retries",
-    "--proxy",
-    "--upgrade-strategy",
-    "--platform",
-    "--python-version",
-    "--implementation",
-    "--abi",
-    "--trusted-host",
-];
-
-const GO_VALUE_OPTIONS: &[&str] = &["-tags"];
-const COMPOSER_VALUE_OPTIONS: &[&str] = &["--working-dir", "-d"];
-
-const RUBY_VALUE_OPTIONS: &[&str] = &["-v", "--version", "--source", "--group"];
-
-const NPM_RUNNER_VALUE_OPTIONS: &[&str] =
-    &["-p", "--package", "--registry", "--cache", "--userconfig"];
-
-const PYPI_RUNNER_VALUE_OPTIONS: &[&str] = &[
-    "--from",
-    "--spec",
-    "--with",
-    "--index-url",
-    "--python",
-    "-p",
-];
-
-const REGISTRY_OVERRIDE_FLAGS: &[&str] = &[
-    "--registry",
-    "--index-url",
-    "--extra-index-url",
-    "--source",
-    "--index",
-    "--default-index",
-];
-
-const PYTHON_REGISTRY_OVERRIDE_FLAGS: &[&str] = &["--find-links", "-f", "-i"];
-
-/// npm/pnpm config files that can silently redirect the registry.
-const NPM_CONFIG_FILE_FLAGS: &[&str] = &["--userconfig", "--globalconfig"];
-
-/// uv registry override flags accepted anywhere in the argument list,
-/// including before the subcommand.
-const UV_INDEX_OVERRIDE_FLAGS: &[&str] = &["--index", "--default-index"];
-
-const REGISTRY_OVERRIDE_ENV_KEYS: &[&str] = &[
-    "npm_config_registry",
-    "PIP_INDEX_URL",
-    "PIP_EXTRA_INDEX_URL",
-    "PIP_FIND_LINKS",
-    "UV_INDEX_URL",
-    "UV_DEFAULT_INDEX",
-    "GOPROXY",
-    "GOSUMDB",
-    "GOPRIVATE",
-];
-
-const UNTRUSTED_EXEC_ENV_KEYS: &[&str] = &["LD_PRELOAD", "BASH_ENV"];
-
-fn is_untrusted_exec_env_key(key: &str) -> bool {
-    UNTRUSTED_EXEC_ENV_KEYS.contains(&key)
+/// Platform requirements have no vendor prefix; `composer-x/y` is a package.
+fn is_composer_platform(package: &str) -> bool {
+    let lower = strip_composer_version(package).to_ascii_lowercase();
+    !lower.contains('/')
+        && (matches!(
+            lower.as_str(),
+            "php" | "composer" | "composer-plugin-api" | "composer-runtime-api"
+        ) || ["php-", "ext-", "lib-"]
+            .iter()
+            .any(|prefix| lower.starts_with(prefix)))
 }
-
-fn is_registry_override_env_key(key: &str) -> bool {
-    if REGISTRY_OVERRIDE_ENV_KEYS
-        .iter()
-        .any(|k| k.eq_ignore_ascii_case(key))
-    {
-        return true;
-    }
-    const CARGO_PREFIX: &str = "CARGO_REGISTRIES_";
-    key.get(..CARGO_PREFIX.len())
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(CARGO_PREFIX))
-}
-
-fn is_remote_spec(token: &str) -> bool {
-    let lower = token.to_ascii_lowercase();
-    [
-        "http://",
-        "https://",
-        "git+",
-        "git://",
-        "github:",
-        "gitlab:",
-        "bitbucket:",
-        "hg+",
-        "svn+",
-        "bzr+",
-    ]
-    .iter()
-    .any(|prefix| lower.starts_with(prefix))
-        || is_scp_git_remote(token)
-}
-
-/// Schemes that, when they appear after the `@` in a package spec, make the
-/// install an unverified remote-source install (`pkg@https://...`,
-/// `pkg@git+...`, `pkg@github:...`, `pkg@file:...`, PEP 508 `pkg @ ...`).
-const REMOTE_SOURCE_SCHEMES: &[&str] = &[
-    "https://",
-    "http://",
-    "git+",
-    "git://",
-    "github:",
-    "gitlab:",
-    "bitbucket:",
-    "file:",
-    "hg+",
-    "svn+",
-    "bzr+",
-];
 
 /// Detect a remote source smuggled into the version/spec slot of a package
 /// token. Returns the source substring (`https://evil.com/x.tgz`), so the
@@ -1049,9 +2291,15 @@ fn remote_source_in_version(token: &str) -> Option<String> {
     while let Some(at) = rest.find('@') {
         let candidate = rest[at + 1..].trim_start();
         let lower = candidate.to_ascii_lowercase();
-        if REMOTE_SOURCE_SCHEMES
-            .iter()
-            .any(|scheme| lower.starts_with(scheme))
+        let has_scheme = lower.split_once("://").is_some_and(|(scheme, _)| {
+            !scheme.is_empty()
+                && scheme
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        });
+        if has_scheme
+            || lower.starts_with("file:")
+            || REMOTE_PREFIXES.iter().any(|p| lower.starts_with(p))
         {
             return Some(candidate.trim_end().to_owned());
         }
@@ -1071,115 +2319,65 @@ fn npm_alias_target(token: &str) -> Option<&str> {
     Some(&token[index + "@npm:".len()..])
 }
 
-/// Resolves npm aliases and excludes remote sources handled by policy.
-fn npm_name_from_token(token: &str) -> Option<String> {
-    if remote_source_in_version(token).is_some() {
+fn scan_target_name(ecosystem: &str, token: &str) -> Option<String> {
+    let token = token.trim();
+    if token.is_empty()
+        || remote_source_in_version(token).is_some()
+        || is_local_or_remote_spec(token)
+    {
         return None;
     }
-    let resolved = npm_alias_target(token).unwrap_or(token);
-    Some(strip_npm_version(resolved).to_owned())
-}
-
-/// Same rule for Python requirement tokens (PEP 508 direct references).
-fn python_name_from_token(token: &str) -> Option<String> {
-    if remote_source_in_version(token).is_some() {
-        return None;
-    }
-    Some(strip_python_requirement(token).to_owned())
-}
-
-/// Resolve the value of a space- or `=`-form option (`--flag value` or
-/// `--flag=value`) if the token matches one of `flags`.
-fn flag_value(token: &str, args: &[String], index: usize, flags: &[&str]) -> Option<String> {
-    for flag in flags {
-        if token == *flag {
-            return args
-                .get(index + 1)
-                .filter(|value| !value.starts_with('-'))
-                .cloned();
-        }
-        if let Some(rest) = token.strip_prefix(*flag)
-            && rest.starts_with('=')
-        {
-            return Some(rest[1..].to_owned());
-        }
-    }
-    None
-}
-
-/// Values of options that reference a remote source (e.g. cargo `--git`).
-fn remote_flag_values(args: &[String], flags: &[&str]) -> Vec<String> {
-    args.iter()
-        .enumerate()
-        .filter_map(|(index, token)| flag_value(token, args, index, flags))
-        .collect()
-}
-
-/// Package tokens a runner can install: explicit package flags when present,
-/// otherwise the first positional command/package.
-fn runner_scan_tokens(
-    args: &[String],
-    value_options: &[&str],
-    package_flags: &[&str],
-    inline_package_prefixes: &[&str],
-) -> Vec<String> {
-    let mut flag_packages = Vec::new();
-    let mut first_positional = None;
-    let mut index = 0;
-    let mut skip_next = false;
-    let mut after_ddash = false;
-    while index < args.len() {
-        let token = &args[index];
-        if skip_next {
-            skip_next = false;
-            index += 1;
-            continue;
-        }
-        if after_ddash {
-            if flag_packages.is_empty() {
-                first_positional = Some(token.clone());
+    let name = match ecosystem {
+        "npm" => strip_npm_version(npm_alias_target(token).unwrap_or(token)).to_owned(),
+        "pypi" => strip_python_requirement(token).to_owned(),
+        "crates" => strip_cargo_version(token).to_owned(),
+        "go" => {
+            if matches!(token, "std" | "all") {
+                return None;
             }
-            break;
+            strip_go_version(token).to_owned()
         }
-        if token == "--" {
-            after_ddash = true;
-            index += 1;
-            continue;
-        }
-        let inline_package = inline_package_prefixes
-            .iter()
-            .find_map(|prefix| token.strip_prefix(prefix).map(str::to_owned));
-        if let Some(package) = inline_package {
-            flag_packages.push(package);
-            index += 1;
-            continue;
-        }
-        if package_flags.contains(&token.as_str()) {
-            if let Some(package) = args.get(index + 1) {
-                flag_packages.push(package.clone());
-                index += 2;
-                continue;
+        "rubygems" => strip_composer_version(token).to_owned(),
+        "packagist" => {
+            if is_composer_platform(token) {
+                return None;
             }
-            index += 1;
-            continue;
+            strip_composer_version(token).to_owned()
         }
-        if token.starts_with('-') {
-            if value_options.contains(&token.as_str()) {
-                skip_next = true;
-            }
-            index += 1;
-            continue;
-        }
-        if flag_packages.is_empty() {
-            first_positional = Some(token.clone());
-        }
-        break;
-    }
-    if flag_packages.is_empty() {
-        first_positional.into_iter().collect()
-    } else {
-        flag_packages
-    }
+        "hackage" | "opam" => token
+            .split_once("==")
+            .or_else(|| {
+                token.rsplit_once('-').filter(|(_, version)| {
+                    version.starts_with(|c: char| c.is_ascii_digit())
+                        && version.chars().all(|c| c.is_ascii_digit() || c == '.')
+                })
+            })
+            .map_or(token, |(name, _)| name)
+            .to_owned(),
+        "maven" => token.splitn(3, ':').take(2).collect::<Vec<_>>().join(":"),
+        "hex" => token.split(':').next().unwrap_or(token).to_owned(),
+        "pub" => token
+            .strip_prefix("dev:")
+            .or_else(|| token.strip_prefix("override:"))
+            .unwrap_or(token)
+            .split(':')
+            .next()
+            .unwrap_or(token)
+            .to_owned(),
+        "conan" => token.split('/').next().unwrap_or(token).to_owned(),
+        "vcpkg" => token.split(['[', ':']).next().unwrap_or(token).to_owned(),
+        _ => strip_redirection_suffix(token).to_owned(),
+    };
+    let name = name.trim();
+    (!name.is_empty() && !is_local_or_remote_spec(name)).then(|| name.to_owned())
+}
+
+/// Specs that name no registry package, so ignoring them is not a parse gap.
+fn is_inert_spec(ecosystem: &str, spec: &str) -> bool {
+    is_local_path(spec)
+        || is_local_archive(spec)
+        || (ecosystem == "go" && matches!(spec, "std" | "all"))
+        || (ecosystem == "packagist" && is_composer_platform(spec))
 }
 
 fn push_policy_block(
@@ -1213,67 +2411,6 @@ fn normalized_policy_package_name(ecosystem: &str, package: &str) -> String {
     } else {
         normalized
     }
-}
-
-fn scan_target_name(ecosystem: &str, token: &str) -> Option<String> {
-    let token = token.trim();
-    if token.is_empty() || is_local_or_remote_spec(token) {
-        return None;
-    }
-    let name = match ecosystem.to_ascii_lowercase().as_str() {
-        "npm" => npm_name_from_token(token)?,
-        "pypi" => python_name_from_token(token)?,
-        "crates" => {
-            if remote_source_in_version(token).is_some() {
-                return None;
-            }
-            strip_cargo_version(token).to_owned()
-        }
-        "go" => {
-            if matches!(token, "./..." | "." | "std" | "all")
-                || remote_source_in_version(token).is_some()
-            {
-                return None;
-            }
-            strip_go_version(token).to_owned()
-        }
-        "rubygems" => strip_redirection_suffix(token).to_owned(),
-        "packagist" => {
-            if token == "php"
-                || token.starts_with("ext-")
-                || token.starts_with("lib-")
-                || token.starts_with("composer-")
-            {
-                return None;
-            }
-            strip_composer_version(token).to_owned()
-        }
-        "hackage" | "opam" => token
-            .split_once("==")
-            .or_else(|| {
-                token.rsplit_once('-').filter(|(_, version)| {
-                    version.starts_with(|c: char| c.is_ascii_digit())
-                        && version.chars().all(|c| c.is_ascii_digit() || c == '.')
-                })
-            })
-            .map_or(token, |(name, _)| name)
-            .to_owned(),
-        "maven" => token.splitn(3, ':').take(2).collect::<Vec<_>>().join(":"),
-        "hex" => token.split(':').next().unwrap_or(token).to_owned(),
-        "pub" => token
-            .strip_prefix("dev:")
-            .or_else(|| token.strip_prefix("override:"))
-            .unwrap_or(token)
-            .split(':')
-            .next()
-            .unwrap_or(token)
-            .to_owned(),
-        "conan" => token.split('/').next().unwrap_or(token).to_owned(),
-        "vcpkg" => token.split(['[', ':']).next().unwrap_or(token).to_owned(),
-        _ => strip_redirection_suffix(token).to_owned(),
-    };
-    let name = name.trim();
-    (!name.is_empty()).then(|| name.to_owned())
 }
 
 fn path_matches_prefix(prefix_path: &str, candidate_path: &str) -> bool {
@@ -1328,14 +2465,14 @@ fn trusted_url_matches(url_prefix: &str, override_url: &str) -> bool {
 
 fn trusted_registries_cover_segment(
     ecosystem: &str,
-    override_urls: &[String],
-    scan_tokens: &[String],
+    override_urls: &[&str],
+    specs: &[String],
     policy: &HookPolicy,
 ) -> bool {
     if override_urls.is_empty() {
         return false;
     }
-    let target_names: Vec<String> = scan_tokens
+    let target_names: Vec<String> = specs
         .iter()
         .filter_map(|token| scan_target_name(ecosystem, token))
         .collect();
@@ -1369,686 +2506,656 @@ fn trusted_registries_cover_segment(
         .all(|target| allowed_packages.contains(&normalized_policy_package_name(ecosystem, target)))
 }
 
-fn npm_runner_scan_tokens(args: &[String]) -> Vec<String> {
-    runner_scan_tokens(
-        args,
-        NPM_RUNNER_VALUE_OPTIONS,
-        &["-p", "--package"],
-        &["--package="],
-    )
-}
+const UNTRUSTED_EXEC_ENV_KEYS: &[&str] = &["LD_PRELOAD", "BASH_ENV"];
 
-fn pypi_runner_scan_tokens(args: &[String]) -> Vec<String> {
-    runner_scan_tokens(
-        args,
-        PYPI_RUNNER_VALUE_OPTIONS,
-        &["--from", "--spec", "--with"],
-        &["--from=", "--spec=", "--with="],
-    )
-}
-
-fn python_install_tokens(args: &[String]) -> Vec<String> {
-    positional_args_with_values(args, PYTHON_VALUE_OPTIONS, |option, value| match option {
-        "-e" | "--editable" => value.cloned(),
-        _ => option
-            .strip_prefix("--editable=")
-            .or_else(|| option.strip_prefix("-e="))
-            .or_else(|| option.strip_prefix("-e"))
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned),
+/// Ecosystem whose package source an environment variable redirects.
+fn env_key_ecosystem(key: &str) -> Option<&'static str> {
+    let key = key.to_ascii_uppercase();
+    if key.starts_with("CARGO_REGISTRIES_") || key.starts_with("CARGO_SOURCE_") {
+        return Some("crates");
+    }
+    Some(match key.as_str() {
+        "CARGO_REGISTRY_DEFAULT" | "CARGO_REGISTRY_INDEX" => "crates",
+        "NPM_CONFIG_REGISTRY"
+        | "NPM_CONFIG_USERCONFIG"
+        | "NPM_CONFIG_GLOBALCONFIG"
+        | "PNPM_CONFIG_REGISTRY"
+        | "YARN_REGISTRY"
+        | "YARN_NPM_REGISTRY_SERVER"
+        | "BUN_CONFIG_REGISTRY" => "npm",
+        "PIP_INDEX_URL"
+        | "PIP_EXTRA_INDEX_URL"
+        | "PIP_FIND_LINKS"
+        | "PIP_CONFIG_FILE"
+        | "PIP_TRUSTED_HOST"
+        | "UV_INDEX"
+        | "UV_INDEX_URL"
+        | "UV_DEFAULT_INDEX"
+        | "UV_EXTRA_INDEX_URL"
+        | "UV_FIND_LINKS"
+        | "UV_CONFIG_FILE"
+        | "UV_INSECURE_HOST" => "pypi",
+        "GOPROXY" | "GOSUMDB" | "GOPRIVATE" | "GOINSECURE" | "GONOSUMDB" | "GONOPROXY" => "go",
+        "PUB_HOSTED_URL" => "pub",
+        "HEX_MIRROR" | "HEX_REPO_URL" | "HEX_API_URL" => "hex",
+        _ => return None,
     })
 }
 
-/// Flag installs that bypass the standard registry verification path: custom
-/// registry/index overrides and remote URL or VCS installs. `scan_tokens`
-/// holds the tokens that would be treated as package names.
-fn detect_policy_blocks(
-    ecosystem: &str,
-    args: &[String],
-    scan_tokens: &[String],
-    env_overrides: &[String],
-    policy: &HookPolicy,
-    blocks: &mut Vec<BlockedPackage>,
-    seen: &mut BTreeSet<(String, String)>,
-) {
-    let mut override_urls = Vec::new();
-    for token in env_overrides {
-        if let Some((_, value)) = token.split_once('=') {
-            override_urls.push(value.trim().to_owned());
-        }
-    }
-    let is_pypi = ecosystem.eq_ignore_ascii_case("pypi");
-    if is_pypi
-        && args
-            .iter()
-            .take_while(|token| *token != "--")
-            .any(|token| token == "--trusted-host" || token.starts_with("--trusted-host="))
-    {
-        push_policy_block(
-            blocks,
-            seen,
-            ecosystem,
-            "--trusted-host",
-            "insecure_tls_bypass",
-            "pip --trusted-host permits insecure connections to the selected host".to_owned(),
-        );
-    }
-    for (index, token) in args.iter().enumerate() {
-        if let Some(value) = flag_value(token, args, index, REGISTRY_OVERRIDE_FLAGS).or_else(|| {
-            is_pypi
-                .then(|| flag_value(token, args, index, PYTHON_REGISTRY_OVERRIDE_FLAGS))
-                .flatten()
-        }) {
-            override_urls.push(value.trim().to_owned());
-        }
-    }
-    let has_pypi_requirement_file = is_pypi
-        && args.iter().any(|t| {
-            t == "-r"
-                || t == "--requirement"
-                || t.starts_with("--requirement=")
-                || t.starts_with("-r=")
-                || (t.starts_with("-r") && t.len() > 2)
-        });
-    let registry_override_trusted = !has_pypi_requirement_file
-        && trusted_registries_cover_segment(ecosystem, &override_urls, scan_tokens, policy);
-
-    if !registry_override_trusted {
-        for token in env_overrides {
-            if let Some((_, value)) = token.split_once('=') {
-                push_policy_block(
-                    blocks,
-                    seen,
-                    ecosystem,
-                    value,
-                    "custom_registry_override",
-                    format!(
-                        "custom registry override `{token}` bypasses mekiki registry verification"
-                    ),
-                );
-            }
-        }
-        for (index, token) in args.iter().enumerate() {
-            if let Some(value) =
-                flag_value(token, args, index, REGISTRY_OVERRIDE_FLAGS).or_else(|| {
-                    is_pypi
-                        .then(|| flag_value(token, args, index, PYTHON_REGISTRY_OVERRIDE_FLAGS))
-                        .flatten()
-                })
-            {
-                push_policy_block(
-                    blocks,
-                    seen,
-                    ecosystem,
-                    &value,
-                    "custom_registry_override",
-                    format!(
-                        "custom registry override `{token} {value}` bypasses mekiki registry verification"
-                    ),
-                );
-            }
-        }
-    }
-    for (index, token) in args.iter().enumerate() {
-        if let Some(value) = flag_value(token, args, index, NPM_CONFIG_FILE_FLAGS) {
-            push_policy_block(
-                blocks,
-                seen,
-                ecosystem,
-                &value,
-                "custom_registry_override",
-                format!(
-                    "custom config file override `{token} {value}` bypasses mekiki registry verification"
-                ),
-            );
-        }
-    }
-    for token in scan_tokens {
-        if is_remote_spec(token) {
-            push_policy_block(
-                blocks,
-                seen,
-                ecosystem,
-                token,
-                "unverified_remote_install",
-                format!("remote URL install `{token}` bypasses mekiki registry verification"),
-            );
-        } else if let Some(source) = remote_source_in_version(token) {
-            push_policy_block(
-                blocks,
-                seen,
-                ecosystem,
-                &source,
-                "unverified_remote_install",
-                format!("remote source install `{token}` bypasses mekiki registry verification"),
-            );
-        }
-    }
-}
-
-/// Flag `<pm> config set <key> <value>` commands that persist a registry or
-/// index override (`npm config set registry ...`, `pip config set
-/// global.index-url ...`). `args` starts after `config set`.
-fn detect_config_set_poisoning(
-    ecosystem: &str,
-    args: &[String],
-    key_markers: &[&str],
-    blocks: &mut Vec<BlockedPackage>,
-    seen: &mut BTreeSet<(String, String)>,
-) {
-    let positionals: Vec<&str> = args
+fn is_insecure_env_key(key: &str) -> bool {
+    ["PIP_TRUSTED_HOST", "UV_INSECURE_HOST", "GOINSECURE"]
         .iter()
-        .map(String::as_str)
-        .filter(|t| !t.starts_with('-'))
-        .collect();
-    let key = positionals
-        .first()
-        .copied()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if let Some(value) = positionals.get(1)
-        && key_markers.iter().any(|marker| key.contains(marker))
-    {
-        push_policy_block(
-            blocks,
-            seen,
-            ecosystem,
-            value,
-            "custom_registry_override",
-            format!(
-                "`config set {key} {value}` persists a registry override that bypasses mekiki registry verification"
-            ),
-        );
-    }
+        .any(|k| k.eq_ignore_ascii_case(key))
 }
 
-fn parse_npm_like(
-    out: &mut Vec<HookPackage>,
-    seen: &mut BTreeSet<(String, String)>,
-    args: &[String],
-) {
-    for token in positional_args(args, NPM_VALUE_OPTIONS) {
-        if let Some(name) = npm_name_from_token(&token) {
-            push_unique(out, seen, "npm", &name);
-        }
-    }
+fn is_config_file_env_key(key: &str) -> bool {
+    [
+        "PIP_CONFIG_FILE",
+        "UV_CONFIG_FILE",
+        "NPM_CONFIG_USERCONFIG",
+        "NPM_CONFIG_GLOBALCONFIG",
+    ]
+    .iter()
+    .any(|k| k.eq_ignore_ascii_case(key))
 }
 
-/// Parse one-shot package runners (`npx`, `bunx`, `pnpm/yarn dlx`, `npm exec`).
-/// The package comes from the first positional (when no `-p`/`--package` was
-/// given); tokens after `--` belong to the executed command, and the first
-/// token after `--` is that command/package.
-fn parse_npm_runner(
-    out: &mut Vec<HookPackage>,
-    seen: &mut BTreeSet<(String, String)>,
-    args: &[String],
-) {
-    for token in npm_runner_scan_tokens(args) {
-        if let Some(name) = npm_name_from_token(&token) {
-            push_unique(out, seen, "npm", &name);
+fn is_registry_flag(ecosystem: &str, name: &str) -> bool {
+    let shared = matches!(
+        name,
+        "--registry" | "--index-url" | "--extra-index-url" | "--index" | "--default-index"
+    );
+    shared
+        || (name == "--source" && ecosystem != "pub")
+        || match ecosystem {
+            "npm" => name.starts_with("--@") && name.ends_with(":registry"),
+            "pypi" => matches!(name, "--find-links" | "-f" | "-i" | "--pypi-url"),
+            "nuget" => matches!(name, "-s" | "--add-source"),
+            "rubygems" => name == "-s",
+            "pub" => matches!(name, "--hosted-url" | "--hosted"),
+            "packagist" => matches!(name, "--repository" | "--repository-url"),
+            "maven" => matches!(name, "-DremoteRepositories" | "-DrepoUrl"),
+            _ => false,
         }
-    }
 }
 
-/// Parse one-shot Python runners (`pipx install/run`, `uvx`, `uv tool run/install`).
-fn parse_pypi_runner(
-    out: &mut Vec<HookPackage>,
-    seen: &mut BTreeSet<(String, String)>,
-    args: &[String],
-) {
-    for token in pypi_runner_scan_tokens(args) {
-        if let Some(name) = python_name_from_token(&token) {
-            push_unique(out, seen, "pypi", &name);
-        }
-    }
+/// Shell state carried from earlier commands in the same script.
+#[derive(Debug, Clone, Default)]
+struct Session {
+    /// Registry-related variables only.
+    env: Vec<(String, String)>,
+    cwd: Option<String>,
+    /// Files fetched from the network by this script.
+    downloads: Vec<String>,
 }
 
-/// Parse `cargo binstall <crate>[@version]`.
-fn parse_cargo_binstall(
-    out: &mut Vec<HookPackage>,
-    seen: &mut BTreeSet<(String, String)>,
-    args: &[String],
-) {
-    let mut index = 0;
-    let mut skip_next = false;
-    while index < args.len() {
-        let token = &args[index];
-        if skip_next {
-            skip_next = false;
-            index += 1;
-            continue;
-        }
-        if token == "--" {
-            index += 1;
-            continue;
-        }
-        if token.starts_with('-') {
-            if CARGO_BINSTALL_VALUE_OPTIONS.contains(&token.as_str()) {
-                skip_next = true;
-            }
-            index += 1;
-            continue;
-        }
-        if remote_source_in_version(token).is_some() {
+impl Session {
+    fn set_env(&mut self, key: &str, value: &str) {
+        if env_key_ecosystem(key).is_none() {
             return;
         }
-        push_unique(out, seen, "crates", strip_cargo_version(token));
-        break;
+        self.unset_env(key);
+        self.env.push((key.to_owned(), value.to_owned()));
     }
-}
 
-fn parse_cargo(out: &mut Vec<HookPackage>, seen: &mut BTreeSet<(String, String)>, args: &[String]) {
-    if args.iter().any(|t| {
-        t == "--path" || t == "--git" || t.starts_with("--path=") || t.starts_with("--git=")
-    }) {
-        return;
+    fn unset_env(&mut self, key: &str) {
+        self.env.retain(|(k, _)| k != key);
     }
-    for token in positional_args(args, CARGO_VALUE_OPTIONS) {
-        if remote_source_in_version(&token).is_some() {
-            continue;
-        }
-        push_unique(out, seen, "crates", strip_cargo_version(&token));
-    }
-}
 
-fn parse_python(plan: &mut PlanCollector, args: &[String], requirements: bool) {
-    if requirements {
-        let mut tokens = args.iter().map(String::as_str);
-        while let Some(token) = tokens.next() {
-            let path = match token {
-                "--" => break,
-                "-r" | "--requirement" => tokens.next(),
-                flag if takes_option_value(flag, PYTHON_VALUE_OPTIONS) => {
-                    tokens.next();
-                    continue;
-                }
-                _ => token
-                    .strip_prefix("--requirement=")
-                    .or_else(|| token.strip_prefix("-r="))
-                    .or_else(|| token.strip_prefix("-r")),
-            };
-            if let Some(path) = path.filter(|p| !p.is_empty()) {
-                plan.manifest_files.push(HookManifestRef {
-                    ecosystem: "pypi".to_owned(),
-                    path: path.to_owned(),
-                });
+    fn resolve_path(&self, path: &str) -> String {
+        match &self.cwd {
+            Some(cwd) if !is_remote_spec(path) && !path.starts_with(['/', '~']) => {
+                format!("{cwd}/{path}")
             }
-        }
-    }
-    for token in python_install_tokens(args) {
-        if let Some(name) = python_name_from_token(&token) {
-            push_unique(&mut plan.targets, &mut plan.seen, "pypi", &name);
+            _ => path.to_owned(),
         }
     }
 }
 
-fn parse_go(out: &mut Vec<HookPackage>, seen: &mut BTreeSet<(String, String)>, args: &[String]) {
-    for token in positional_args(args, GO_VALUE_OPTIONS) {
-        if matches!(token.as_str(), "./..." | "." | "std" | "all") {
-            continue;
-        }
-        if remote_source_in_version(&token).is_some() {
-            continue;
-        }
-        push_unique(out, seen, "go", strip_go_version(&token));
-    }
+struct Wrapper {
+    value_options: &'static [&'static str],
+    /// Arguments that precede the wrapped command, such as a duration.
+    positionals: usize,
 }
 
-fn parse_ruby(out: &mut Vec<HookPackage>, seen: &mut BTreeSet<(String, String)>, args: &[String]) {
-    for token in positional_args(args, RUBY_VALUE_OPTIONS) {
-        push_unique(out, seen, "rubygems", strip_redirection_suffix(&token));
-    }
-}
-
-fn parse_composer(
-    out: &mut Vec<HookPackage>,
-    seen: &mut BTreeSet<(String, String)>,
-    args: &[String],
-) {
-    for token in positional_args(args, COMPOSER_VALUE_OPTIONS) {
-        if token == "php"
-            || token.starts_with("ext-")
-            || token.starts_with("lib-")
-            || token.starts_with("composer-")
-        {
-            continue;
-        }
-        push_unique(out, seen, "packagist", strip_composer_version(&token));
-    }
-}
-
-const MAVEN_VALUE_OPTIONS: &[&str] = &[
-    "-f",
-    "--file",
-    "-s",
-    "--settings",
-    "-gs",
-    "--global-settings",
-    "-Dartifact",
-];
-const CONAN_VALUE_OPTIONS: &[&str] = &[
-    "--requires",
-    "--tool-requires",
-    "-of",
-    "--output-folder",
-    "-r",
-    "--remote",
-    "-pr",
-    "--profile",
-    "-s",
-    "--settings",
-    "-o",
-    "--options",
-];
-
-fn parse_additional_install(
-    head: &str,
-    args: &[String],
-    full_args: &[String],
-    env_overrides: &[String],
-    plan: &mut PlanCollector,
-    policy: &HookPolicy,
-) {
-    let verb = args[0].as_str();
-    let rest = &args[1..];
-    let (ecosystem, scan) = match (head, verb) {
-        ("cabal", "install" | "v2-install") | ("stack", "install") => {
-            ("hackage", positional_args(rest, &[]))
-        }
-        ("mix", "deps.get") => ("hex", Vec::new()),
-        ("mix", "archive.install" | "escript.install") => {
-            let packages = positional_args(rest, &[]);
-            let source = match packages.as_slice() {
-                [source, package, ..] if source == "github" => Some(format!("github:{package}")),
-                [source, package, ..] if matches!(source.as_str(), "hex" | "git") => {
-                    Some(package.clone())
-                }
-                [package, ..] => Some(package.clone()),
-                [] => None,
-            };
-            ("hex", source.into_iter().collect())
-        }
-        ("dart" | "flutter", "pub") if rest.first().is_some_and(|arg| arg == "add") => {
-            let rest = &rest[1..];
-            let mut scan = positional_args(rest, &["--git-url", "--git-ref", "--git-path"]);
-            scan.extend(remote_flag_values(rest, &["--git-url"]));
-            ("pub", scan)
-        }
-        ("conan", "install") => {
-            let mut scan = positional_args(rest, CONAN_VALUE_OPTIONS);
-            scan.retain(|path| !path.ends_with("conanfile.txt") && !path.ends_with("conanfile.py"));
-            scan.extend(remote_flag_values(rest, &["--requires", "--tool-requires"]));
-            ("conan", scan)
-        }
-        ("vcpkg", "install") => (
-            "vcpkg",
-            positional_args(rest, &["--triplet", "--host-triplet"]),
-        ),
-        ("opam", "install") => ("opam", positional_args(rest, &[])),
-        ("mvn", "dependency:get") => ("maven", remote_flag_values(full_args, &["-Dartifact"])),
-        _ => return,
+fn wrapper_spec(head: &str) -> Option<Wrapper> {
+    let value_options: &'static [&'static str] = match head {
+        "env" => &["-u", "--unset", "-C", "--chdir"],
+        "sudo" => &[
+            "-u",
+            "-g",
+            "-h",
+            "-p",
+            "-C",
+            "-T",
+            "-R",
+            "-D",
+            "-U",
+            "-r",
+            "-t",
+            "--user",
+            "--group",
+            "--host",
+            "--prompt",
+            "--close-from",
+            "--command-timeout",
+            "--chroot",
+            "--chdir",
+            "--other-user",
+            "--role",
+            "--type",
+        ],
+        "doas" => &["-u", "-C", "-a"],
+        "nice" => &["-n", "--adjustment"],
+        "xargs" => &[
+            "-n",
+            "--max-args",
+            "-d",
+            "--delimiter",
+            "-s",
+            "--max-chars",
+            "-E",
+            "--eof",
+            "-P",
+            "--max-procs",
+            "-I",
+            "--replace",
+            "-a",
+            "--arg-file",
+            "-L",
+            "--max-lines",
+        ],
+        "timeout" => &["-s", "--signal", "-k", "--kill-after"],
+        "stdbuf" => &["-i", "--input", "-o", "--output", "-e", "--error"],
+        "ionice" => &[
+            "-c",
+            "--class",
+            "-n",
+            "--classdata",
+            "-p",
+            "--pid",
+            "-P",
+            "--pgid",
+            "-u",
+            "--uid",
+        ],
+        "time" => &["-o", "--output", "-f", "--format"],
+        "exec" => &["-a"],
+        "command" | "nohup" | "corepack" | "setsid" | "builtin" | "coproc" | "busybox" => &[],
+        _ => return None,
     };
-    let names: Vec<_> = scan
-        .iter()
-        .filter_map(|token| scan_target_name(ecosystem, token))
-        .collect();
-    let before = plan.policy_blocks.len();
-    detect_policy_blocks(
-        ecosystem,
-        rest,
-        &scan,
-        env_overrides,
-        policy,
-        &mut plan.policy_blocks,
-        &mut plan.policy_seen,
-    );
-    if names.is_empty() && before == plan.policy_blocks.len() {
-        push_policy_block(
-            &mut plan.policy_blocks,
-            &mut plan.policy_seen,
-            ecosystem,
-            &format!("{head} {verb}"),
-            "unverified_manifest_install",
-            "install command has no explicit package target to verify".to_owned(),
-        );
-    }
-    for name in names {
-        push_unique(&mut plan.targets, &mut plan.seen, ecosystem, &name);
-    }
+    Some(Wrapper {
+        value_options,
+        positionals: usize::from(head == "timeout"),
+    })
 }
 
+/// A command with reserved words, assignments, and wrappers peeled off.
 #[derive(Default)]
-struct PlanCollector {
-    manifest_files: Vec<HookManifestRef>,
-    targets: Vec<HookPackage>,
-    seen: BTreeSet<(String, String)>,
-    policy_blocks: Vec<BlockedPackage>,
-    policy_seen: BTreeSet<(String, String)>,
-}
-
-/// Maximum levels of shell indirection (`sh -c`, `eval`, `$(...)`, ...).
-const MAX_INDIRECTION_DEPTH: usize = 4;
-
-/// pip-style heads: `pip`, `pip3`, `pip3.12`, ...
-fn is_pip_head(head: &str) -> bool {
-    head == "pip"
-        || head.strip_prefix("pip").is_some_and(|rest| {
-            !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit() || c == '.')
-        })
-}
-
-/// python-style heads: `python`, `python3`, `python3.12`, ...
-fn is_python_head(head: &str) -> bool {
-    head == "python"
-        || head
-            .strip_prefix("python")
-            .is_some_and(|rest| rest.chars().all(|c| c.is_ascii_digit() || c == '.'))
-}
-
-fn package_manager_verb_count(head: &str, args: &[String]) -> usize {
-    match (head, args.first().map(String::as_str)) {
-        (h, Some("-m")) if is_python_head(h) => 3,
-        ("uv", Some("pip" | "tool"))
-        | ("dart" | "flutter", Some("pub"))
-        | ("yarn", Some("global"))
-        | ("dotnet", Some("add"))
-        | ("npm" | "pnpm" | "yarn", Some("config")) => 2,
-        (h, Some("config")) if is_pip_head(h) => 2,
-        (
-            "npm" | "pnpm" | "yarn" | "bun" | "deno" | "npx" | "bunx" | "cargo" | "uv" | "pipx"
-            | "uvx" | "poetry" | "go" | "gem" | "bundle" | "composer" | "dotnet" | "cabal"
-            | "stack" | "mix" | "dart" | "flutter" | "conan" | "vcpkg" | "opam" | "mvn",
-            _,
-        ) => 1,
-        (h, _) if is_pip_head(h) => 1,
-        _ => 0,
-    }
-}
-
-fn leading_option_count(
-    args: &[String],
-    value_options: &[&str],
+struct Invocation {
     start: usize,
-    expanded: &[usize],
-) -> usize {
-    let mut count = 0;
-    while let Some(option) = args.get(count) {
-        if !option.starts_with('-') || expanded.contains(&(start + count)) {
+    env: Vec<(String, String)>,
+    wrapped: bool,
+    /// `xargs` appends arguments that are not visible in the command.
+    stdin_args: bool,
+    /// Script formed by `env -S`.
+    split: Option<String>,
+    chdir: Option<String>,
+}
+
+fn unwrap_invocation(words: &[Word]) -> Invocation {
+    let mut out = Invocation::default();
+    let mut i = 0;
+    while i < words.len() {
+        let token = words[i].text.as_str();
+        if is_reserved_prefix(token) {
+            i += 1;
+            continue;
+        }
+        if token == "function" {
+            i += 2;
+            continue;
+        }
+        // Loop word lists and case subjects are data, not commands.
+        if matches!(token, "for" | "select" | "case") {
+            i = words.len();
             break;
         }
-        count += 1 + usize::from(takes_option_value(option, value_options));
+        if is_env_assignment(token) {
+            if let Some((key, value)) = token.split_once('=') {
+                out.env.push((key.to_owned(), value.to_owned()));
+            }
+            i += 1;
+            continue;
+        }
+        if words[i].expanded {
+            break;
+        }
+        let head = normalize_command_head(token);
+        let Some(wrapper) = wrapper_spec(&head) else {
+            break;
+        };
+        // `command -v npm` only looks the name up.
+        if head == "command"
+            && words
+                .get(i + 1)
+                .is_some_and(|w| w.text == "-v" || w.text == "-V")
+        {
+            i = words.len();
+            break;
+        }
+        out.wrapped = true;
+        out.stdin_args |= head == "xargs";
+        i += 1;
+        while i < words.len() {
+            let option = words[i].text.as_str();
+            if option == "--" {
+                i += 1;
+                break;
+            }
+            if option == "-" {
+                i += 1;
+                continue;
+            }
+            if !option.starts_with('-') {
+                break;
+            }
+            let value = words.get(i + 1).map(|w| w.text.clone());
+            if head == "env" {
+                let split = if option == "-S" || option == "--split-string" {
+                    i += 1;
+                    value.clone()
+                } else {
+                    option
+                        .strip_prefix("--split-string=")
+                        .or_else(|| option.strip_prefix("-S"))
+                        .map(str::to_owned)
+                };
+                if let Some(mut script) = split {
+                    for word in words.get(i + 1..).unwrap_or_default() {
+                        script.push(' ');
+                        script.push_str(&quote_arg_for_shell(&word.text));
+                    }
+                    out.split = Some(script);
+                    out.start = words.len();
+                    return out;
+                }
+            }
+            if (head == "env" && matches!(option, "-C" | "--chdir"))
+                || (head == "sudo" && matches!(option, "-D" | "--chdir"))
+            {
+                out.chdir.clone_from(&value);
+            } else if let Some(dir) = option.strip_prefix("--chdir=") {
+                out.chdir = Some(dir.to_owned());
+            }
+            i += 1 + usize::from(wrapper.value_options.contains(&option));
+        }
+        i += wrapper.positionals;
+        // `coproc NAME { cmd; }`
+        if head == "coproc" && words.get(i + 1).is_some_and(|w| w.text == "{") {
+            i += 1;
+        }
     }
-    count.min(args.len())
+    out.start = i.min(words.len());
+    out
+}
+
+/// Head and arguments of a command after wrappers.
+fn command_parts(words: &[Word]) -> Option<(String, Vec<String>)> {
+    let invocation = unwrap_invocation(words);
+    let (head, args) = words.get(invocation.start..)?.split_first()?;
+    Some((
+        normalize_command_head(&head.text),
+        args.iter().map(|w| w.text.clone()).collect(),
+    ))
 }
 
 /// Matches `-c` or combined short flag clusters containing `c` (e.g. `-lc`, `-ec`),
 /// skipping values taken by common shell options such as `-o pipefail`.
 fn shell_c_script(args: &[String]) -> Option<&str> {
+    let mut command_flag = false;
     let mut i = 0;
     while i < args.len() {
-        let token = &args[i];
+        let token = args[i].as_str();
         if token == "--" {
-            return None;
+            return args.get(i + 1).filter(|_| command_flag).map(String::as_str);
         }
         if matches!(
-            token.as_str(),
+            token,
             "-o" | "-O" | "+o" | "+O" | "--rcfile" | "--init-file"
         ) {
             i += 2;
             continue;
         }
-        if token == "-c"
-            || (token.starts_with('-')
+        if token.starts_with('-') || token.starts_with('+') {
+            command_flag |= token.len() > 1
                 && !token.starts_with("--")
-                && token.len() > 1
                 && token[1..].bytes().all(|b| b.is_ascii_alphabetic())
-                && token[1..].contains('c'))
-        {
-            return args.get(i + 1).map(String::as_str);
+                && token[1..].contains('c');
+            i += 1;
+            continue;
         }
-        if !token.starts_with('-') && !token.starts_with('+') {
-            return None;
-        }
-        i += 1;
+        return command_flag.then_some(token);
     }
     None
 }
 
-fn is_stdin_exec_segment(words: &[String]) -> bool {
-    let trimmed = strip_leading_wrappers(words, &[]);
-    let Some(first) = trimmed.first() else {
-        return false;
-    };
-    let head = normalize_command_head(first);
-    if !matches!(
-        head.as_str(),
-        "sh" | "bash"
-            | "zsh"
-            | "dash"
-            | "ksh"
-            | "ash"
-            | "fish"
-            | "python"
-            | "python3"
-            | "node"
-            | "perl"
-            | "ruby"
-            | "powershell"
-            | "pwsh"
-    ) && !is_python_head(&head)
-    {
+/// Whether an interpreter would execute its standard input.
+fn reads_stdin_script(head: &str, args: &[String]) -> bool {
+    if matches!(head, "source" | ".") {
+        return args.first().is_some_and(|a| a == "/dev/stdin");
+    }
+    if matches!(head, "iex" | "invoke-expression") {
+        return true;
+    }
+    let shell = is_shell_head(head) || matches!(head, "powershell" | "pwsh");
+    if !shell && !is_python_head(head) && !matches!(head, "node" | "perl" | "ruby") {
         return false;
     }
-    let args = &trimmed[1..];
-    args.is_empty() || args == ["-"] || args == ["-s"] || args == ["-s", "--"]
-}
-
-fn is_pipe_exec_source_segment(words: &[String]) -> bool {
-    let trimmed = strip_leading_wrappers(words, &[]);
-    let Some(first) = trimmed.first() else {
-        return false;
-    };
-    let head = normalize_command_head(first);
-    let args = &trimmed[1..];
-    matches!(head.as_str(), "curl" | "wget")
-        || (head == "base64" && args.iter().any(|a| a == "-d" || a == "--decode"))
-        || (head == "xxd" && args.iter().any(|a| a == "-r"))
-}
-
-fn check_remote_pipe_exec(segments: &[String], plan: &mut PlanCollector) {
-    let parsed: Vec<Vec<String>> = segments.iter().map(|s| shell_words(s).0).collect();
-    for pair in parsed.windows(2) {
-        if is_pipe_exec_source_segment(&pair[0]) && is_stdin_exec_segment(&pair[1]) {
-            let preview = format!("{} | {}", pair[0].join(" "), pair[1].join(" "));
-            push_policy_block(
-                &mut plan.policy_blocks,
-                &mut plan.policy_seen,
-                "shell",
-                &preview,
-                "unverified_remote_exec",
-                format!(
-                    "remote script execution `{}` bypasses mekiki verification",
-                    crate::security::scrub_secrets(&preview)
-                ),
-            );
+    let mut i = 0;
+    while i < args.len() {
+        let token = args[i].as_str();
+        if token == "-" || token == "/dev/stdin" || (shell && token == "-s") {
+            return true;
         }
-    }
-    // Check `eval $(curl ...)` / `eval $(wget ...)` on parsed command heads only.
-    for words in &parsed {
-        let trimmed = strip_leading_wrappers(words, &[]);
-        if trimmed.len() >= 2
-            && normalize_command_head(&trimmed[0]) == "eval"
-            && trimmed[1..].iter().any(|w| {
-                let lower = w.to_ascii_lowercase();
-                lower.contains("$(curl") || lower.contains("$(wget")
-            })
-        {
-            let preview = trimmed.join(" ");
-            push_policy_block(
-                &mut plan.policy_blocks,
-                &mut plan.policy_seen,
-                "shell",
-                &preview,
-                "unverified_remote_exec",
-                format!(
-                    "remote script execution `{}` bypasses mekiki verification",
-                    crate::security::scrub_secrets(&preview)
-                ),
-            );
+        if shell && matches!(token, "-o" | "+o") {
+            i += 2;
+            continue;
         }
-    }
-}
-
-/// Scan a command string: parse every shell segment, then recursively scan
-/// the commands hidden behind shell indirection, up to a fixed depth. Env
-/// assignments observed in outer segments stay in scope for inner commands.
-fn scan_command(
-    command: &str,
-    depth: usize,
-    inherited_env: &[String],
-    plan: &mut PlanCollector,
-    policy: &HookPolicy,
-) {
-    let segments = split_shell_segments(command);
-    check_remote_pipe_exec(&segments, plan);
-    for segment in segments {
-        parse_segment(&segment, depth, inherited_env, plan, policy);
-    }
-    let inners = extract_shell_indirections(command);
-    if depth >= MAX_INDIRECTION_DEPTH {
-        if !inners.is_empty() {
-            push_policy_block(
-                &mut plan.policy_blocks,
-                &mut plan.policy_seen,
-                "shell",
-                "nested_indirection",
-                "indirection_depth_exceeded",
-                "shell indirection nesting exceeded maximum inspection depth".to_owned(),
-            );
+        if !token.starts_with('-') {
+            return false;
         }
-        return;
-    }
-    for inner in inners {
-        scan_command(&inner, depth + 1, inherited_env, plan, policy);
-    }
-}
-
-fn parse_segment(
-    segment: &str,
-    depth: usize,
-    inherited_env: &[String],
-    plan: &mut PlanCollector,
-    policy: &HookPolicy,
-) {
-    let (raw_words, expanded) = shell_words(segment);
-    for token in &raw_words {
-        let Some((key, _)) = token.split_once('=') else {
-            break;
+        let inline_script = if shell {
+            !token.starts_with("--") && token.contains('c')
+        } else {
+            ["-c", "-m", "-e"].iter().any(|f| token.starts_with(f))
         };
-        if is_untrusted_exec_env_key(key) {
-            push_policy_block(
-                &mut plan.policy_blocks,
-                &mut plan.policy_seen,
+        if inline_script {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn downloaded_name(path: &str) -> &str {
+    path.strip_prefix("./").unwrap_or(path)
+}
+
+/// Files a `curl` or `wget` invocation writes.
+fn download_outputs(head: &str, args: &[String]) -> Vec<String> {
+    if !matches!(head, "curl" | "wget") {
+        return Vec::new();
+    }
+    let basename = || {
+        args.iter()
+            .rfind(|a| a.contains("://"))
+            .and_then(|url| url.split(['?', '#']).next())
+            .and_then(|url| url.trim_end_matches('/').rsplit('/').next())
+            .map(str::to_owned)
+    };
+    let output_flag = if head == "curl" { 'o' } else { 'O' };
+    let mut out = Vec::new();
+    let mut explicit = false;
+    for (index, token) in args.iter().enumerate() {
+        let short = token.starts_with('-') && !token.starts_with("--");
+        let attached = token
+            .find(output_flag)
+            .filter(|_| short)
+            .map(|at| &token[at + 1..]);
+        if token == "--output" || token == "--output-document" || attached == Some("") {
+            out.extend(args.get(index + 1).cloned());
+            explicit = true;
+        } else if let Some(path) = token
+            .strip_prefix("--output=")
+            .or_else(|| token.strip_prefix("--output-document="))
+            .or(attached)
+        {
+            out.push(path.to_owned());
+            explicit = true;
+        } else if head == "curl" && (token == "--remote-name" || short && token.contains('O')) {
+            out.extend(basename());
+        }
+    }
+    if head == "wget" && !explicit {
+        out.extend(basename());
+    }
+    out.retain(|path| path != "-" && path != "/dev/null");
+    out
+}
+
+fn command_fetches(command: &SimpleCommand, session: &Session, depth: usize) -> bool {
+    if let Some((head, args)) = command_parts(&command.words) {
+        let fetch = match head.as_str() {
+            "curl" | "wget" | "fetch" | "irm" | "iwr" | "invoke-webrequest"
+            | "invoke-restmethod" => true,
+            "base64" => args.iter().any(|a| a == "-d" || a == "--decode"),
+            "xxd" => args.iter().any(|a| a == "-r"),
+            "cat" => args
+                .iter()
+                .any(|a| session.downloads.iter().any(|d| d == downloaded_name(a))),
+            _ => false,
+        };
+        if fetch {
+            return true;
+        }
+    }
+    command
+        .subs
+        .iter()
+        .chain(&command.subshell)
+        .any(|script| script_fetches(script, session, depth + 1))
+}
+
+fn script_fetches(script: &str, session: &Session, depth: usize) -> bool {
+    depth <= MAX_INDIRECTION_DEPTH
+        && lex(script)
+            .commands
+            .iter()
+            .any(|command| command_fetches(command, session, depth))
+}
+
+/// Whether a command runs content that came from the network.
+fn runs_remote_content(command: &SimpleCommand, session: &Session) -> bool {
+    let Some((head, args)) = command_parts(&command.words) else {
+        return false;
+    };
+    let fetched = || {
+        command
+            .subs
+            .iter()
+            .any(|script| script_fetches(script, session, 0))
+    };
+    let downloaded = |path: &str| session.downloads.iter().any(|d| d == downloaded_name(path));
+    let interpreter = is_shell_head(&head)
+        || is_python_head(&head)
+        || matches!(head.as_str(), "node" | "perl" | "ruby" | "source" | ".");
+    if interpreter {
+        let script = args.iter().find(|a| !a.starts_with('-'));
+        if script.is_some_and(|s| downloaded(s) || s.starts_with("<(") && fetched()) {
+            return true;
+        }
+        if is_shell_head(&head)
+            && shell_c_script(&args).is_some_and(|s| s.contains("$(") || s.contains('`'))
+            && fetched()
+        {
+            return true;
+        }
+        if reads_stdin_script(&head, &args)
+            && (command.stdin_redirected || !command.herestrings.is_empty())
+            && fetched()
+        {
+            return true;
+        }
+    }
+    if head == "eval" && fetched() {
+        return true;
+    }
+    let program = unwrap_invocation(&command.words).start;
+    command.words.get(program).is_some_and(|w| {
+        (w.text.starts_with("./") || w.text.starts_with('/')) && downloaded(&w.text)
+    })
+}
+
+fn command_text(command: &SimpleCommand) -> String {
+    let words: Vec<&str> = command.words.iter().map(|w| w.text.as_str()).collect();
+    words.join(" ")
+}
+
+/// Heads whose arguments mention package managers without running them.
+const INERT_HEADS: &[&str] = &[
+    "echo",
+    "printf",
+    "grep",
+    "egrep",
+    "fgrep",
+    "rg",
+    "ag",
+    "ack",
+    "man",
+    "which",
+    "type",
+    "whereis",
+    "ls",
+    "cat",
+    "git",
+    "gh",
+    "sed",
+    "awk",
+    "logger",
+    "help",
+    "info",
+    "read",
+    "test",
+    "[",
+    "[[",
+    "history",
+    "apropos",
+    "code",
+    "vim",
+    "vi",
+    "nvim",
+    "nano",
+    "less",
+    "more",
+    "head",
+    "tail",
+    "wc",
+    "sort",
+    "uniq",
+    "tee",
+    "diff",
+    "alias",
+    "print",
+    "notify-send",
+    "tldr",
+    "brew",
+    "apt",
+    "apt-get",
+    "pacman",
+    "dnf",
+    "yum",
+    "apk",
+    "zypper",
+    "winget",
+    "choco",
+    "scoop",
+    "mkdir",
+    "touch",
+    "rm",
+    "cp",
+    "mv",
+    "tar",
+    "pkill",
+    "pgrep",
+    "kill",
+];
+
+fn is_install_verb(verb: &str) -> bool {
+    matches!(
+        verb,
+        "install" | "i" | "add" | "get" | "require" | "binstall" | "dlx"
+    )
+}
+
+/// Whether `words` contain an install verb followed by something to install.
+fn has_install_operand(words: &[String]) -> bool {
+    words
+        .iter()
+        .position(|w| is_install_verb(w))
+        .is_some_and(|at| words[at + 1..].iter().any(|w| !w.starts_with('-')))
+}
+
+/// Spots a package-manager install behind a wrapper this parser does not know.
+fn hides_install(words: &[String]) -> bool {
+    // Walk backwards so each word is inspected once.
+    let mut operand_follows = false;
+    let mut install_follows = false;
+    for word in words.iter().rev() {
+        let hidden = match normalize_command_head(word).as_str() {
+            "npx" | "bunx" | "pnpx" | "uvx" => operand_follows,
+            head => install_follows && is_package_manager(head),
+        };
+        if hidden {
+            return true;
+        }
+        install_follows |= operand_follows && is_install_verb(word);
+        operand_follows |= !word.starts_with('-');
+    }
+    false
+}
+
+struct Scanner<'a> {
+    manifest_files: Vec<HookManifestRef>,
+    targets: Vec<HookPackage>,
+    seen: BTreeSet<(String, String)>,
+    policy_blocks: Vec<BlockedPackage>,
+    policy_seen: BTreeSet<(String, String)>,
+    policy: &'a HookPolicy,
+}
+
+impl Scanner<'_> {
+    fn block(&mut self, ecosystem: &str, package: &str, flag: &str, summary: String) {
+        push_policy_block(
+            &mut self.policy_blocks,
+            &mut self.policy_seen,
+            ecosystem,
+            package,
+            flag,
+            summary,
+        );
+    }
+
+    fn unparsed(&mut self, reason: &str) {
+        push_unique(
+            &mut self.targets,
+            &mut self.seen,
+            UNPARSED_ECOSYSTEM,
+            reason,
+        );
+    }
+
+    fn unresolved_expansion(&mut self) {
+        self.block(
+            "shell",
+            "command_or_package_manager_verb",
+            "unresolved_shell_expansion",
+            "shell expansion prevents verification of the command or package-manager verb"
+                .to_owned(),
+        );
+    }
+
+    fn depth_exceeded(&mut self) {
+        self.block(
+            "shell",
+            "nested_indirection",
+            "indirection_depth_exceeded",
+            "shell indirection nesting exceeded maximum inspection depth".to_owned(),
+        );
+    }
+
+    fn untrusted_env(&mut self, key: &str) {
+        if UNTRUSTED_EXEC_ENV_KEYS.contains(&key) {
+            self.block(
                 "shell",
                 key,
                 "untrusted_exec_env",
@@ -2056,419 +3163,506 @@ fn parse_segment(
             );
         }
     }
-    let mut env_overrides: Vec<String> = inherited_env.to_vec();
-    env_overrides.extend(
-        raw_words
-            .iter()
-            .filter(|token| {
-                token
-                    .split_once('=')
-                    .is_some_and(|(key, _)| is_registry_override_env_key(key))
-            })
-            .cloned(),
-    );
-    let words = strip_leading_wrappers(&raw_words, &expanded);
-    let Some(first) = words.first() else {
-        return;
-    };
-    let head_index = raw_words.len() - words.len();
-    let command = normalize_command_head(first);
-    let (head, full_args) = match (command.as_str(), &words[1..]) {
-        (h, [flag, module, rest @ ..]) if is_python_head(h) && flag == "-m" && module == "pip" => {
-            ("pip", rest)
-        }
-        (h, args) => (h, args),
-    };
-    let args_start = raw_words.len() - full_args.len();
-    let option_values = match head {
-        "composer" => COMPOSER_VALUE_OPTIONS,
-        "mvn" => MAVEN_VALUE_OPTIONS,
-        "npm" | "pnpm" | "yarn" | "bun" => NPM_VALUE_OPTIONS,
-        "npx" | "bunx" => NPM_RUNNER_VALUE_OPTIONS,
-        "go" => GO_VALUE_OPTIONS,
-        h if is_pip_head(h) => PYTHON_VALUE_OPTIONS,
-        _ => &[],
-    };
-    let skip = if is_python_head(head) {
-        0
-    } else {
-        leading_option_count(full_args, option_values, args_start, &expanded)
-    };
-    let verb_start = args_start + skip;
-    let verb_count = package_manager_verb_count(head, &full_args[skip..]);
-    if expanded
-        .iter()
-        .any(|i| *i == head_index || (verb_start..verb_start + verb_count).contains(i))
-    {
-        push_policy_block(
-            &mut plan.policy_blocks,
-            &mut plan.policy_seen,
-            "shell",
-            "command_or_package_manager_verb",
-            "unresolved_shell_expansion",
-            "shell expansion prevents verification of the command or package-manager verb"
-                .to_owned(),
+
+    fn remote_exec(&mut self, preview: &str) {
+        let preview: String = preview.chars().take(200).collect();
+        let summary = format!(
+            "remote script execution `{}` bypasses mekiki verification",
+            crate::security::scrub_secrets(&preview)
         );
-        return;
-    }
-    let install_after_options = full_args.get(skip).is_some_and(|verb| match head {
-        "npm" | "pnpm" | "yarn" | "bun" => matches!(verb.as_str(), "add" | "install" | "i"),
-        h if is_pip_head(h) => verb == "install",
-        _ => false,
-    });
-    let args = if matches!(head, "composer" | "mvn") || install_after_options {
-        &full_args[skip..]
-    } else {
-        full_args
-    };
-    if args.is_empty() {
-        return;
+        self.block("shell", &preview, "unverified_remote_exec", summary);
     }
 
-    // `uv --default-index <url>` / `uv --index <url>` before the subcommand
-    // hide the install target from this parser, so they always remain blocks.
-    // Flags after `pip install`/`add` are evaluated by the subcommand branch
-    // and can be covered by a scoped trusted registry entry.
-    if head == "uv" {
-        let subcommand_end = args
-            .iter()
-            .position(|token| matches!(token.as_str(), "pip" | "add" | "tool"))
-            .unwrap_or(args.len());
-        let global_args = &args[..subcommand_end];
-        for (index, token) in global_args.iter().enumerate() {
-            if let Some(value) = flag_value(token, global_args, index, UV_INDEX_OVERRIDE_FLAGS) {
-                push_policy_block(
-                    &mut plan.policy_blocks,
-                    &mut plan.policy_seen,
-                    "pypi",
-                    &value,
-                    "custom_registry_override",
-                    format!(
-                        "custom registry override `{token} {value}` bypasses mekiki registry verification"
-                    ),
-                );
-            }
+    fn override_block(&mut self, ecosystem: &str, value: &str, shown: &str) {
+        self.block(
+            ecosystem,
+            value,
+            "custom_registry_override",
+            format!("custom registry override `{shown}` bypasses mekiki registry verification"),
+        );
+    }
+
+    fn nested(&mut self, script: &str, depth: usize, session: &mut Session) {
+        if depth >= MAX_INDIRECTION_DEPTH {
+            self.depth_exceeded();
+        } else {
+            self.script(script, depth + 1, session);
         }
     }
 
-    match head {
-        "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash" | "fish"
-            if shell_c_script(args).is_some() =>
-        {
-            if let Some(script) = shell_c_script(args) {
-                if depth >= MAX_INDIRECTION_DEPTH {
-                    push_policy_block(
-                        &mut plan.policy_blocks,
-                        &mut plan.policy_seen,
-                        "shell",
-                        "nested_indirection",
-                        "indirection_depth_exceeded",
-                        "shell indirection nesting exceeded maximum inspection depth".to_owned(),
-                    );
-                } else {
-                    scan_command(script, depth + 1, &env_overrides, plan, policy);
-                }
+    fn nested_words(&mut self, words: &[Word], depth: usize, session: &mut Session) {
+        if depth >= MAX_INDIRECTION_DEPTH {
+            self.depth_exceeded();
+        } else {
+            self.words(words, depth + 1, session);
+        }
+    }
+
+    fn script(&mut self, script: &str, depth: usize, session: &mut Session) {
+        let lexed = lex(script);
+        if lexed.unterminated {
+            self.unparsed("unterminated_shell_syntax");
+        }
+        let commands = lexed.commands;
+        let stdin_shell = |command: &SimpleCommand| {
+            command_parts(&command.words).is_some_and(|(head, args)| {
+                (is_shell_head(&head) || matches!(head.as_str(), "source" | "."))
+                    && reads_stdin_script(&head, &args)
+            })
+        };
+        // Whether a command's stdout eventually reaches a shell.
+        let mut feeds_shell = vec![false; commands.len()];
+        for i in (0..commands.len().saturating_sub(1)).rev() {
+            let next = &commands[i + 1];
+            feeds_shell[i] = next.piped && (stdin_shell(next) || feeds_shell[i + 1]);
+        }
+        let mut pipeline_fetched = false;
+        let mut any_fetched = false;
+        let mut piped_text: Option<String> = None;
+        for (index, command) in commands.iter().enumerate() {
+            if !command.piped {
+                pipeline_fetched = false;
+                piped_text = None;
             }
-        }
-        "eval" => {
-            if depth >= MAX_INDIRECTION_DEPTH {
-                push_policy_block(
-                    &mut plan.policy_blocks,
-                    &mut plan.policy_seen,
-                    "shell",
-                    "nested_indirection",
-                    "indirection_depth_exceeded",
-                    "shell indirection nesting exceeded maximum inspection depth".to_owned(),
-                );
-            } else {
-                let script = args.join(" ");
-                scan_command(&script, depth + 1, &env_overrides, plan, policy);
+            for inner in command.subs.iter().chain(&command.subshell) {
+                self.nested(inner, depth, &mut session.clone());
             }
-        }
-        "npm" | "pnpm" | "yarn" if args[0] == "config" && args.len() >= 2 && args[1] == "set" => {
-            detect_config_set_poisoning(
-                "npm",
-                &args[2..],
-                &["registry"],
-                &mut plan.policy_blocks,
-                &mut plan.policy_seen,
-            );
-        }
-        h if is_pip_head(h) && args[0] == "config" && args.len() >= 2 && args[1] == "set" => {
-            detect_config_set_poisoning(
-                "pypi",
-                &args[2..],
-                &["index-url"],
-                &mut plan.policy_blocks,
-                &mut plan.policy_seen,
-            );
-        }
-        "npm" | "pnpm" | "yarn" | "bun" if matches!(args[0].as_str(), "add" | "install" | "i") => {
-            let rest = &args[1..];
-            let options = [&full_args[..skip], rest].concat();
-            detect_policy_blocks(
-                "npm",
-                &options,
-                &positional_args(rest, NPM_VALUE_OPTIONS),
-                &env_overrides,
-                policy,
-                &mut plan.policy_blocks,
-                &mut plan.policy_seen,
-            );
-            parse_npm_like(&mut plan.targets, &mut plan.seen, rest);
-        }
-        "yarn" if args[0] == "global" && args.len() >= 2 && args[1] == "add" => {
-            let rest = &args[2..];
-            detect_policy_blocks(
-                "npm",
-                rest,
-                &positional_args(rest, NPM_VALUE_OPTIONS),
-                &env_overrides,
-                policy,
-                &mut plan.policy_blocks,
-                &mut plan.policy_seen,
-            );
-            parse_npm_like(&mut plan.targets, &mut plan.seen, rest);
-        }
-        "deno" if args[0] == "add" => {
-            for token in positional_args(&args[1..], &[]) {
-                if let Some(name) = token.strip_prefix("npm:") {
-                    push_unique(
-                        &mut plan.targets,
-                        &mut plan.seen,
-                        "npm",
-                        strip_npm_version(name),
-                    );
-                }
-            }
-        }
-        "pnpm" | "yarn" if args[0] == "dlx" => {
-            let rest = &args[1..];
-            detect_policy_blocks(
-                "npm",
-                rest,
-                &npm_runner_scan_tokens(rest),
-                &env_overrides,
-                policy,
-                &mut plan.policy_blocks,
-                &mut plan.policy_seen,
-            );
-            parse_npm_runner(&mut plan.targets, &mut plan.seen, rest);
-        }
-        "npx" | "bunx" => {
-            let rest = args;
-            detect_policy_blocks(
-                "npm",
-                rest,
-                &npm_runner_scan_tokens(rest),
-                &env_overrides,
-                policy,
-                &mut plan.policy_blocks,
-                &mut plan.policy_seen,
-            );
-            parse_npm_runner(&mut plan.targets, &mut plan.seen, rest);
-        }
-        "npm" if args[0] == "exec" => {
-            let rest = &args[1..];
-            detect_policy_blocks(
-                "npm",
-                rest,
-                &npm_runner_scan_tokens(rest),
-                &env_overrides,
-                policy,
-                &mut plan.policy_blocks,
-                &mut plan.policy_seen,
-            );
-            parse_npm_runner(&mut plan.targets, &mut plan.seen, rest);
-        }
-        "cargo" if matches!(args[0].as_str(), "add" | "install") => {
-            let rest = &args[1..];
-            let mut scan = positional_args(rest, CARGO_VALUE_OPTIONS);
-            scan.extend(remote_flag_values(rest, &["--git"]));
-            detect_policy_blocks(
-                "crates",
-                rest,
-                &scan,
-                &env_overrides,
-                policy,
-                &mut plan.policy_blocks,
-                &mut plan.policy_seen,
-            );
-            parse_cargo(&mut plan.targets, &mut plan.seen, rest);
-        }
-        "cargo" if args[0] == "binstall" => {
-            let rest = &args[1..];
-            let mut scan = positional_args(rest, CARGO_BINSTALL_VALUE_OPTIONS);
-            scan.extend(remote_flag_values(rest, &["--git"]));
-            detect_policy_blocks(
-                "crates",
-                rest,
-                &scan,
-                &env_overrides,
-                policy,
-                &mut plan.policy_blocks,
-                &mut plan.policy_seen,
-            );
-            parse_cargo_binstall(&mut plan.targets, &mut plan.seen, rest);
-        }
-        h if is_pip_head(h) && args[0] == "install" => {
-            let rest = &args[1..];
-            let options = [&full_args[..skip], rest].concat();
-            detect_policy_blocks(
-                "pypi",
-                &options,
-                &python_install_tokens(rest),
-                &env_overrides,
-                policy,
-                &mut plan.policy_blocks,
-                &mut plan.policy_seen,
-            );
-            parse_python(plan, rest, true);
-        }
-        "uv" if args.len() >= 2 && args[0] == "pip" && args[1] == "install" => {
-            let rest = &args[2..];
-            detect_policy_blocks(
-                "pypi",
-                rest,
-                &python_install_tokens(rest),
-                &env_overrides,
-                policy,
-                &mut plan.policy_blocks,
-                &mut plan.policy_seen,
-            );
-            parse_python(plan, rest, true);
-        }
-        "uv" if args.len() >= 2
-            && args[0] == "tool"
-            && matches!(args[1].as_str(), "run" | "install") =>
-        {
-            let rest = &args[2..];
-            detect_policy_blocks(
-                "pypi",
-                rest,
-                &pypi_runner_scan_tokens(rest),
-                &env_overrides,
-                policy,
-                &mut plan.policy_blocks,
-                &mut plan.policy_seen,
-            );
-            parse_pypi_runner(&mut plan.targets, &mut plan.seen, rest);
-        }
-        "pipx" if matches!(args[0].as_str(), "install" | "run") => {
-            let rest = &args[1..];
-            detect_policy_blocks(
-                "pypi",
-                rest,
-                &pypi_runner_scan_tokens(rest),
-                &env_overrides,
-                policy,
-                &mut plan.policy_blocks,
-                &mut plan.policy_seen,
-            );
-            parse_pypi_runner(&mut plan.targets, &mut plan.seen, rest);
-        }
-        "uvx" => {
-            let rest = args;
-            detect_policy_blocks(
-                "pypi",
-                rest,
-                &pypi_runner_scan_tokens(rest),
-                &env_overrides,
-                policy,
-                &mut plan.policy_blocks,
-                &mut plan.policy_seen,
-            );
-            parse_pypi_runner(&mut plan.targets, &mut plan.seen, rest);
-        }
-        "uv" | "poetry" if args[0] == "add" => {
-            let rest = &args[1..];
-            detect_policy_blocks(
-                "pypi",
-                rest,
-                &python_install_tokens(rest),
-                &env_overrides,
-                policy,
-                &mut plan.policy_blocks,
-                &mut plan.policy_seen,
-            );
-            parse_python(plan, rest, head == "uv");
-        }
-        "go" if matches!(args[0].as_str(), "get" | "install") => {
-            let rest = &args[1..];
-            detect_policy_blocks(
-                "go",
-                rest,
-                &positional_args(rest, GO_VALUE_OPTIONS),
-                &env_overrides,
-                policy,
-                &mut plan.policy_blocks,
-                &mut plan.policy_seen,
-            );
-            parse_go(&mut plan.targets, &mut plan.seen, rest);
-        }
-        "gem" if args[0] == "install" => {
-            let rest = &args[1..];
-            detect_policy_blocks(
-                "rubygems",
-                rest,
-                &positional_args(rest, RUBY_VALUE_OPTIONS),
-                &env_overrides,
-                policy,
-                &mut plan.policy_blocks,
-                &mut plan.policy_seen,
-            );
-            parse_ruby(&mut plan.targets, &mut plan.seen, rest);
-        }
-        "bundle" if args[0] == "add" => {
-            let rest = &args[1..];
-            detect_policy_blocks(
-                "rubygems",
-                rest,
-                &positional_args(rest, RUBY_VALUE_OPTIONS),
-                &env_overrides,
-                policy,
-                &mut plan.policy_blocks,
-                &mut plan.policy_seen,
-            );
-            parse_ruby(&mut plan.targets, &mut plan.seen, rest);
-        }
-        "composer" if args[0] == "require" => {
-            let rest = &args[1..];
-            detect_policy_blocks(
-                "packagist",
-                rest,
-                &positional_args(rest, COMPOSER_VALUE_OPTIONS),
-                &env_overrides,
-                policy,
-                &mut plan.policy_blocks,
-                &mut plan.policy_seen,
-            );
-            parse_composer(&mut plan.targets, &mut plan.seen, rest);
-        }
-        "dotnet" if args[0] == "add" => {
-            if let Some(pos) = args.iter().position(|t| t == "package")
-                && let Some(package) = args.get(pos + 1)
-                && !package.starts_with('-')
+
+            let parts = command_parts(&command.words);
+            if command.piped
+                && pipeline_fetched
+                && parts
+                    .as_ref()
+                    .is_some_and(|(head, args)| reads_stdin_script(head, args))
             {
-                push_unique(
-                    &mut plan.targets,
-                    &mut plan.seen,
-                    "nuget",
-                    strip_redirection_suffix(package),
-                );
+                let source = index
+                    .checked_sub(1)
+                    .map_or_else(String::new, |i| command_text(&commands[i]));
+                self.remote_exec(&format!("{source} | {}", command_text(command)));
+            }
+            if runs_remote_content(command, session) {
+                self.remote_exec(&command_text(command));
+            }
+
+            // Heredocs and here-strings are scripts only when a shell reads them.
+            let is_shell = stdin_shell(command);
+            for heredoc in &command.heredocs {
+                if is_shell || feeds_shell[index] {
+                    self.nested(&heredoc.body, depth, &mut session.clone());
+                } else if heredoc.expands {
+                    let chars: Vec<char> = heredoc.body.chars().collect();
+                    for inner in embedded_substitutions(&chars) {
+                        self.nested(&inner, depth, &mut session.clone());
+                    }
+                }
+            }
+            if is_shell {
+                for text in command.herestrings.iter().chain(&piped_text) {
+                    self.nested(text, depth, &mut session.clone());
+                }
+            }
+            piped_text = parts
+                .as_ref()
+                .filter(|(head, _)| matches!(head.as_str(), "echo" | "printf"))
+                .map(|(_, args)| args.join(" "));
+
+            self.words(&command.words, depth, session);
+
+            let fetches = command_fetches(command, session, 0);
+            any_fetched |= fetches;
+            pipeline_fetched |= fetches;
+            // A group or loop closer may forward output of an earlier fetch.
+            if command
+                .words
+                .first()
+                .is_some_and(|w| matches!(w.text.as_str(), "}" | "done" | "fi" | "esac"))
+            {
+                pipeline_fetched |= any_fetched;
+            }
+            if let Some((head, args)) = &parts {
+                let written = download_outputs(head, args);
+                session
+                    .downloads
+                    .extend(written.iter().map(|p| downloaded_name(p).to_owned()));
+                if fetches && let Some(path) = &command.stdout_file {
+                    session.downloads.push(downloaded_name(path).to_owned());
+                }
             }
         }
-        _ => parse_additional_install(head, args, full_args, &env_overrides, plan, policy),
+    }
+
+    fn words(&mut self, words: &[Word], depth: usize, session: &mut Session) {
+        let invocation = unwrap_invocation(words);
+        for (key, _) in &invocation.env {
+            self.untrusted_env(key);
+        }
+        let mut scope = session.clone();
+        for (key, value) in &invocation.env {
+            scope.set_env(key, value);
+        }
+        if let Some(dir) = &invocation.chdir {
+            scope.cwd = Some(scope.resolve_path(dir));
+        }
+        if let Some(script) = &invocation.split {
+            self.nested(script, depth, &mut scope);
+            return;
+        }
+        let Some((first, args)) = words
+            .get(invocation.start..)
+            .and_then(<[Word]>::split_first)
+        else {
+            // Bare assignments stay in effect for later commands.
+            if !invocation.wrapped {
+                session.env = scope.env;
+            }
+            return;
+        };
+        if first.expanded || first.brace {
+            self.unresolved_expansion();
+            return;
+        }
+        let head = normalize_command_head(&first.text);
+        let texts: Vec<String> = args.iter().map(|w| w.text.clone()).collect();
+        match head.as_str() {
+            "export" | "declare" | "typeset" | "readonly" => {
+                for (key, value) in texts.iter().filter_map(|t| t.split_once('=')) {
+                    self.untrusted_env(key);
+                    session.set_env(key, value);
+                }
+            }
+            "unset" => {
+                for name in &texts {
+                    session.unset_env(name);
+                }
+            }
+            "cd" | "pushd" => {
+                let target = args
+                    .iter()
+                    .find(|a| a.text == "-" || !a.text.starts_with('-'));
+                session.cwd = target
+                    .filter(|a| !a.expanded && a.text != "-")
+                    .map(|a| session.resolve_path(a.text.trim_end_matches('/')));
+            }
+            h if is_shell_head(h) => {
+                if let Some(script) = shell_c_script(&texts) {
+                    self.nested(script, depth, &mut scope);
+                }
+            }
+            "eval" => {
+                self.nested(&texts.join(" "), depth, &mut scope);
+                session.env = scope.env;
+            }
+            "su" | "runuser" => {
+                let script = texts.iter().enumerate().find_map(|(i, t)| {
+                    if t == "-c" || t == "--command" {
+                        texts.get(i + 1).map(String::as_str)
+                    } else {
+                        t.strip_prefix("--command=")
+                    }
+                });
+                if let Some(script) = script {
+                    self.nested(script, depth, &mut scope);
+                } else if let Some(at) = texts.iter().position(|t| t == "--") {
+                    self.nested_words(&args[at + 1..], depth, &mut scope);
+                }
+            }
+            "find" => {
+                let mut rest = args;
+                while let Some(at) = rest
+                    .iter()
+                    .position(|a| matches!(a.text.as_str(), "-exec" | "-execdir" | "-ok"))
+                {
+                    rest = &rest[at + 1..];
+                    let end = rest
+                        .iter()
+                        .position(|a| a.text == ";" || a.text == "+")
+                        .unwrap_or(rest.len());
+                    self.nested_words(&rest[..end], depth, &mut scope);
+                    rest = &rest[end..];
+                }
+            }
+            "trap" => {
+                if let Some(script) = texts.iter().find(|t| *t != "--")
+                    && !script.starts_with('-')
+                {
+                    self.nested(script, depth, &mut scope);
+                }
+            }
+            "cmd" => {
+                if let Some(at) = texts
+                    .iter()
+                    .position(|t| t.eq_ignore_ascii_case("/c") || t.eq_ignore_ascii_case("/k"))
+                {
+                    self.nested(&texts[at + 1..].join(" "), depth, &mut scope);
+                }
+            }
+            "powershell" | "pwsh" => {
+                for (at, flag) in texts.iter().enumerate() {
+                    let flag = flag.to_ascii_lowercase();
+                    let Some(name) = flag.strip_prefix(['-', '/']) else {
+                        continue;
+                    };
+                    if !name.is_empty() && "command".starts_with(name) {
+                        self.nested(&texts[at + 1..].join(" "), depth, &mut scope);
+                        break;
+                    }
+                    if name == "e" || name.starts_with("enc") {
+                        self.unparsed("encoded_command");
+                        break;
+                    }
+                }
+            }
+            _ => self.package_command(head, args, texts, invocation.stdin_args, depth, &scope),
+        }
+    }
+
+    fn package_command(
+        &mut self,
+        mut head: String,
+        mut args: &[Word],
+        mut texts: Vec<String>,
+        stdin_args: bool,
+        depth: usize,
+        scope: &Session,
+    ) {
+        if is_python_head(&head) {
+            let mut at = 0;
+            let module = loop {
+                let Some(option) = texts.get(at) else {
+                    return;
+                };
+                if option == "-m" {
+                    at += 1;
+                    break texts.get(at).cloned();
+                }
+                if let Some(module) = option.strip_prefix("-m") {
+                    break Some(module.to_owned());
+                }
+                if !option.starts_with('-') || option == "-c" {
+                    return;
+                }
+                at += 1 + usize::from(option == "-W" || option == "-X");
+            };
+            let Some(module) = module else {
+                return;
+            };
+            if args.get(at).is_some_and(|w| w.expanded || w.brace) {
+                self.unresolved_expansion();
+                return;
+            }
+            head = module.to_ascii_lowercase();
+            if !(is_pip_head(&head) || matches!(head.as_str(), "pipx" | "uv" | "poetry")) {
+                return;
+            }
+            args = &args[at + 1..];
+            texts.drain(..=at);
+        }
+        if !is_package_manager(&head) {
+            if !INERT_HEADS.contains(&head.as_str()) && hides_install(&texts) {
+                self.unparsed("unparsed_install_command");
+            }
+            return;
+        }
+
+        // Runners take their own options where other tools take global ones.
+        let (skip, action) = if matches!(head.as_str(), "npx" | "bunx" | "pnpx" | "uvx") {
+            if args.first().is_some_and(|w| w.expanded || w.brace) {
+                self.unresolved_expansion();
+                return;
+            }
+            let action = if head == "uvx" {
+                pypi_runner(&texts, Vec::new())
+            } else {
+                npm_runner(&texts, Vec::new())
+            };
+            (0, action)
+        } else if head == "cargo-binstall" {
+            let skip = usize::from(texts.first().is_some_and(|t| t == "binstall"));
+            (skip, classify_cargo("binstall", &texts[skip..], Vec::new()))
+        } else {
+            let spec = global_options(&head);
+            let mut skip = 0;
+            while let Some(word) = args.get(skip) {
+                let toolchain = head == "cargo" && word.text.starts_with('+');
+                if !(word.text.starts_with('-') || toolchain) || word.expanded {
+                    break;
+                }
+                skip += 1 + usize::from(spec.long.contains(&word.text.as_str()));
+            }
+            let skip = skip.min(args.len());
+            let verb_end = (skip + verb_word_count(&head, &texts[skip..])).min(args.len());
+            if args[skip..verb_end].iter().any(|w| w.expanded || w.brace) {
+                self.unresolved_expansion();
+                return;
+            }
+            let globals = parse_args(&texts[..skip], spec, is_pip_head(&head), false).options;
+            let Some(verb) = texts.get(skip) else {
+                return;
+            };
+            let action = classify(&head, verb, &texts[skip + 1..], globals);
+            // An unknown global option may have shifted the real verb.
+            if !action.known
+                && skip > 0
+                && !NON_INSTALL_VERBS.contains(&verb.as_str())
+                && has_install_operand(&texts[skip..])
+            {
+                self.unparsed("unparsed_install_command");
+            }
+            (skip + 1, action)
+        };
+
+        if let Some((ecosystem, key, value)) = &action.poison {
+            self.block(
+                ecosystem,
+                value,
+                "custom_registry_override",
+                format!(
+                    "`config set {key} {value}` persists a registry override that bypasses mekiki registry verification"
+                ),
+            );
+        }
+        if action.unresolved {
+            self.unparsed("unparsed_install_command");
+        }
+        if let Some(install) = &action.install {
+            let verb = texts.get(skip.saturating_sub(1)).map_or("", String::as_str);
+            self.apply(install, &format!("{head} {verb}"), stdin_args, scope);
+        }
+        if let Some(script) = &action.script {
+            self.nested(script, depth, &mut scope.clone());
+        }
+        if let Some(at) = action.handoff {
+            let start = (skip + at).min(args.len());
+            self.nested_words(&args[start..], depth, &mut scope.clone());
+        }
+    }
+
+    /// Turns one resolved install into targets, manifests, and policy blocks.
+    fn apply(&mut self, install: &Install, label: &str, stdin_args: bool, scope: &Session) {
+        let ecosystem = install.ecosystem;
+        let blocks_before = self.policy_blocks.len();
+        let mut overrides: Vec<(&str, String)> = Vec::new();
+        for (key, value) in &scope.env {
+            if env_key_ecosystem(key) != Some(ecosystem) {
+                continue;
+            }
+            let shown = format!("{key}={value}");
+            if is_insecure_env_key(key) {
+                self.block(
+                    ecosystem,
+                    key,
+                    "insecure_tls_bypass",
+                    format!("`{shown}` permits insecure connections to the selected host"),
+                );
+            } else if is_config_file_env_key(key) {
+                self.override_block(ecosystem, value, &shown);
+            } else {
+                overrides.push((value, shown));
+            }
+        }
+        for (name, value) in &install.options {
+            if ecosystem == "pypi"
+                && matches!(name.as_str(), "--trusted-host" | "--allow-insecure-host")
+            {
+                self.block(
+                    ecosystem,
+                    name,
+                    "insecure_tls_bypass",
+                    format!("pip {name} permits insecure connections to the selected host"),
+                );
+                continue;
+            }
+            let Some(value) = value.as_deref().filter(|v| !v.starts_with('-')) else {
+                continue;
+            };
+            let shown = format!("{name} {value}");
+            if matches!(name.as_str(), "--userconfig" | "--globalconfig") {
+                self.override_block(ecosystem, value, &shown);
+            } else if is_registry_flag(ecosystem, name) {
+                overrides.push((value, shown));
+            }
+        }
+        let urls: Vec<&str> = overrides.iter().map(|(value, _)| value.trim()).collect();
+        let trusted = install.manifests.is_empty()
+            && trusted_registries_cover_segment(ecosystem, &urls, &install.specs, self.policy);
+        if !trusted {
+            for (value, shown) in &overrides {
+                self.override_block(ecosystem, value, shown);
+            }
+        }
+
+        let mut resolved = install.local || self.policy_blocks.len() > blocks_before;
+        for spec in &install.specs {
+            if let Some(source) = remote_source_in_version(spec) {
+                self.block(
+                    ecosystem,
+                    &source,
+                    "unverified_remote_install",
+                    format!("remote source install `{spec}` bypasses mekiki registry verification"),
+                );
+                resolved = true;
+            } else if is_remote_spec(spec) {
+                self.block(
+                    ecosystem,
+                    spec,
+                    "unverified_remote_install",
+                    format!("remote URL install `{spec}` bypasses mekiki registry verification"),
+                );
+                resolved = true;
+            } else if let Some(name) = scan_target_name(ecosystem, spec) {
+                push_unique(&mut self.targets, &mut self.seen, ecosystem, &name);
+                resolved = true;
+            } else if is_local_archive(spec) {
+                self.unparsed("local_archive_install");
+                resolved = true;
+            }
+        }
+        for path in install.manifests.iter().filter(|p| !p.is_empty()) {
+            self.manifest_files.push(HookManifestRef {
+                ecosystem: ecosystem.to_owned(),
+                path: scope.resolve_path(path),
+            });
+            resolved = true;
+        }
+        if resolved {
+            return;
+        }
+        if install.needs_target {
+            self.block(
+                ecosystem,
+                label,
+                "unverified_manifest_install",
+                "install command has no explicit package target to verify".to_owned(),
+            );
+        } else if install.specs.iter().any(|s| !is_inert_spec(ecosystem, s))
+            || (stdin_args && install.specs.is_empty())
+        {
+            self.unparsed("unparsed_install_command");
+        }
     }
 }
 
 pub fn extract_install_plan_with_policy(command: &str, policy: &HookPolicy) -> HookPlan {
-    let mut plan = PlanCollector::default();
-    scan_command(command, 0, &[], &mut plan, policy);
+    let mut scanner = Scanner {
+        manifest_files: Vec::new(),
+        targets: Vec::new(),
+        seen: BTreeSet::new(),
+        policy_blocks: Vec::new(),
+        policy_seen: BTreeSet::new(),
+        policy,
+    };
+    let mut end = command.len().min(MAX_COMMAND_BYTES);
+    while !command.is_char_boundary(end) {
+        end -= 1;
+    }
+    if end < command.len() {
+        scanner.unparsed("command_too_large");
+    }
+    scanner.script(&command[..end], 0, &mut Session::default());
     HookPlan {
-        targets: plan.targets,
-        manifest_files: plan.manifest_files,
-        policy_blocks: plan.policy_blocks,
+        targets: scanner.targets,
+        manifest_files: scanner.manifest_files,
+        policy_blocks: scanner.policy_blocks,
     }
 }
 
@@ -2477,7 +3671,44 @@ pub fn extract_install_plan(command: &str) -> HookPlan {
 }
 
 pub fn extract_install_targets(command: &str) -> Vec<HookPackage> {
-    extract_install_plan(command).targets
+    let mut targets = extract_install_plan(command).targets;
+    targets.retain(|target| target.ecosystem != UNPARSED_ECOSYSTEM);
+    targets
+}
+
+/// Rebuilds the report for a parse gap from its marker target.
+fn unparsed_report(reason: &str) -> VerifyReport {
+    let (reason, detail) = match reason {
+        "command_too_large" => (
+            "command_too_large",
+            "command exceeds 64 KiB; the remainder was not inspected",
+        ),
+        "unterminated_shell_syntax" => (
+            "unterminated_shell_syntax",
+            "unterminated quote or grouping; the command could not be fully parsed",
+        ),
+        "local_archive_install" => (
+            "local_archive_install",
+            "local package archive cannot be verified against a registry",
+        ),
+        "encoded_command" => (
+            "encoded_command",
+            "encoded PowerShell command cannot be inspected",
+        ),
+        _ => (
+            "unparsed_install_command",
+            "install command could not be resolved to a package",
+        ),
+    };
+    VerifyReport {
+        target: reason.to_owned(),
+        ecosystem: UNPARSED_ECOSYSTEM.to_owned(),
+        resolved_repo: None,
+        status: VerifyStatus::Warn,
+        checks: Vec::new(),
+        risk_flags: vec![reason.to_owned()],
+        summary: format!("WARN: {detail}"),
+    }
 }
 
 const SEVERE_FLAGS: &[&str] = &[
@@ -2514,6 +3745,17 @@ fn existence_unverified(report: &VerifyReport) -> bool {
 }
 
 fn should_block(report: &VerifyReport, strict: bool, fail_closed: bool) -> bool {
+    if report.ecosystem == UNPARSED_ECOSYSTEM {
+        return strict || fail_closed;
+    }
+    if report.ecosystem == UNVERIFIED_SOURCE_ECOSYSTEM {
+        // Index and TLS overrides block as they do on the command line.
+        return match report.target.split(':').next() {
+            Some("custom-index" | "trusted-host") => true,
+            Some("followed-include") => false,
+            _ => strict || fail_closed,
+        };
+    }
     if report.status == VerifyStatus::Fail || has_severe_flag(report) {
         return true;
     }
@@ -2530,6 +3772,14 @@ pub fn evaluate_hook_reports(
     strict: bool,
     fail_closed: bool,
 ) -> HookDecision {
+    let reports: Vec<VerifyReport> = reports
+        .into_iter()
+        .map(|report| match report.ecosystem.as_str() {
+            UNPARSED_ECOSYSTEM => unparsed_report(&report.target),
+            UNVERIFIED_SOURCE_ECOSYSTEM => unverified_report(&report.target),
+            _ => report,
+        })
+        .collect();
     let mut blocked = Vec::new();
     let mut warnings = Vec::new();
     for report in &reports {

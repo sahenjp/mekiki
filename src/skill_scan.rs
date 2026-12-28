@@ -1,4 +1,4 @@
-use crate::hook::extract_install_plan;
+use crate::hook::{UNPARSED_ECOSYSTEM, extract_install_plan};
 use crate::security::{
     PromptSeverity, is_bidi_control, is_invisible_char, scan_prompt_injection, scrub_secrets,
     strip_ansi_escapes,
@@ -19,14 +19,8 @@ pub const MAX_SKILL_FILES: usize = 100;
 pub const MAX_SKILL_FILE_BYTES: usize = 512 * 1024;
 pub const MAX_SKILL_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_SKILL_DEPTH: usize = 5;
-pub const SKIP_DIRS: &[&str] = &[
-    ".git",
-    "target",
-    "node_modules",
-    "__pycache__",
-    ".venv",
-    "venv",
-];
+pub const MAX_SKILL_DIRS: usize = 100;
+pub const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", ".venv", "venv"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SkillVerdict {
@@ -242,23 +236,143 @@ impl Scan {
         } else {
             ext
         };
-        self.script(&file, ext, text);
+        self.script(&file, ext, text, 0);
         match ext {
             "sh" | "bash" | "zsh" => self.commands(&file, text, false),
             "md" | "markdown" | "mdx" => self.commands(&file, text, true),
             _ => {}
         }
+        match name.as_str() {
+            "package.json" => self.lifecycle_scripts(&file, text),
+            "hooks.json" => self.hook_commands(&file, text),
+            n if n.starts_with("requirements") && n.ends_with(".txt") => {
+                self.requirements(&file, text);
+            }
+            _ => {}
+        }
     }
 
-    fn command(&mut self, file: &str, line: usize, command: &str) {
-        let plan = extract_install_plan(command);
-        if self.commands.len() >= 30 && plan.policy_blocks.is_empty() && plan.targets.is_empty() {
+    fn directory(&mut self, path: &str) {
+        let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        let (rule, severity, remediation) = if name == "__pycache__" {
+            (
+                "python_bytecode_cache",
+                PromptSeverity::High,
+                "Delete compiled bytecode; it can differ from the reviewed source.",
+            )
+        } else if name.starts_with('.') && !matches!(name, "." | "..") {
+            (
+                "unexpected_hidden_directory",
+                PromptSeverity::Medium,
+                "Review the hidden directory and remove it if unnecessary.",
+            )
+        } else {
             return;
+        };
+        let file = redacted(path);
+        self.findings.push(SkillFinding {
+            rule_id: rule.into(),
+            category: "file_layout".into(),
+            severity,
+            file: file.clone(),
+            line: 1,
+            excerpt: file,
+            remediation: remediation.into(),
+        });
+    }
+
+    /// Reports a command that a tool runs without being asked.
+    fn automatic_command(&mut self, file: &str, text: &str, rule: &str, command: &str) {
+        let line = serde_json::to_string(command)
+            .ok()
+            .and_then(|quoted| text.lines().position(|l| l.contains(&quoted)))
+            .map_or(1, |i| i + 1);
+        self.findings.push(SkillFinding {
+            rule_id: rule.into(),
+            category: "install_policy".into(),
+            severity: PromptSeverity::Medium,
+            file: file.into(),
+            line,
+            excerpt: redacted(command).chars().take(160).collect(),
+            remediation: "Review the command; it runs automatically.".into(),
+        });
+        self.command(file, line, command);
+        self.script(file, "sh", command, line - 1);
+    }
+
+    fn lifecycle_scripts(&mut self, file: &str, text: &str) {
+        let Ok(manifest) = serde_json::from_str::<serde_json::Value>(text) else {
+            return;
+        };
+        for key in ["preinstall", "install", "postinstall", "prepare"] {
+            if let Some(command) = manifest["scripts"][key].as_str() {
+                self.automatic_command(file, text, "lifecycle_install_script", command);
+            }
         }
-        let excerpt = redacted(command);
+    }
+
+    fn hook_commands(&mut self, file: &str, text: &str) {
+        let Ok(config) = serde_json::from_str::<serde_json::Value>(text) else {
+            return;
+        };
+        let mut pending = vec![&config];
+        while let Some(value) = pending.pop() {
+            match value {
+                serde_json::Value::Object(map) => {
+                    for (key, value) in map {
+                        match value.as_str() {
+                            Some(command) if key == "command" => {
+                                self.automatic_command(file, text, "bundled_hook_command", command);
+                            }
+                            _ => pending.push(value),
+                        }
+                    }
+                }
+                serde_json::Value::Array(items) => pending.extend(items),
+                _ => {}
+            }
+        }
+    }
+
+    /// Checks each requirement for typosquats and custom package sources.
+    fn requirements(&mut self, file: &str, text: &str) {
+        let mut logical = String::new();
+        let mut start = 0;
+        for (index, raw) in text.lines().chain([""]).enumerate() {
+            if logical.is_empty() {
+                start = index + 1;
+            }
+            if let Some(part) = raw.strip_suffix('\\') {
+                logical.push_str(part);
+                continue;
+            }
+            logical.push_str(raw);
+            let line = std::mem::take(&mut logical);
+            let line = strip_requirement_comment(&line);
+            if line.is_empty() {
+                continue;
+            }
+            let command = if line.starts_with('-') {
+                format!("pip install {line}")
+            } else {
+                let (spec, options) = line.split_at(line.find(" --").unwrap_or(line.len()));
+                format!("pip install '{}'{options}", spec.trim().replace('\'', ""))
+            };
+            self.inspect(file, start, &command);
+        }
+    }
+
+    /// Records an extracted command and checks what it installs.
+    fn command(&mut self, file: &str, line: usize, command: &str) {
         if self.commands.len() < 30 {
-            self.commands.push(excerpt.clone());
+            self.commands.push(redacted(command));
         }
+        self.inspect(file, line, command);
+    }
+
+    fn inspect(&mut self, file: &str, line: usize, command: &str) {
+        let plan = extract_install_plan(command);
+        let excerpt = redacted(command);
         for block in plan.policy_blocks {
             for flag in block.risk_flags {
                 self.findings.push(SkillFinding {
@@ -273,6 +387,9 @@ impl Scan {
             }
         }
         for pkg in plan.targets {
+            if pkg.ecosystem == UNPARSED_ECOSYSTEM {
+                continue;
+            }
             if let Some(hit) = find_typosquat_match(&pkg.ecosystem, &pkg.package) {
                 self.typosquats.push(TyposquatWarning {
                     ecosystem: pkg.ecosystem,
@@ -298,32 +415,25 @@ impl Scan {
     }
 
     fn commands(&mut self, file: &str, text: &str, markdown: bool) {
-        enum Fence {
-            Shell,
-            Untagged,
-            Other,
+        struct Fence<'a> {
+            marker: &'a str,
+            quote_depth: usize,
+            shell: bool,
         }
-        static INSTALL: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(concat!(
-                r"^(?:sudo\s+)?(?:curl|wget|install|npx|",
-                r"(?:(?:python[23]?\s+-m\s+|uv\s+)?pip[23]?|pipx|npm|pnpm|yarn|bun|",
-                r"uv|cargo|go|gem|bundle|composer|brew|apt(?:-get)?|deno|dotnet)",
-                r"\s+(?:install|i|add|ci|get|require|tool\s+install)|",
-                r"(?:cabal\s+(?:v2-)?install|(?:stack|conan|vcpkg|opam)\s+install|",
-                r"mix\s+(?:deps\.get|archive\.install|escript\.install)|",
-                r"(?:dart|flutter)\s+pub\s+add|mvn\s+dependency:get))\b"
-            ))
-            .unwrap()
-        });
-        let mut fence: Option<(&str, Fence)> = None;
+        let mut fence: Option<Fence> = None;
         let mut continued = String::new();
         let mut start = 0;
+        let mut after_blank = true;
+        let mut indented_block = false;
         for (index, raw) in text.lines().enumerate() {
             let mut cmd = raw.trim();
             if markdown {
-                if let Some((marker, ref language)) = fence {
-                    if let Some(rest) = cmd.strip_prefix(marker)
-                        && rest.trim_matches(marker.as_bytes()[0] as char).is_empty()
+                if let Some(open) = &fence {
+                    cmd = strip_quote_markers(raw, open.quote_depth).1.trim();
+                    if let Some(rest) = cmd.strip_prefix(open.marker)
+                        && rest
+                            .trim_matches(open.marker.as_bytes()[0] as char)
+                            .is_empty()
                     {
                         if !continued.is_empty() {
                             self.command(file, start, &continued);
@@ -332,35 +442,40 @@ impl Scan {
                         fence = None;
                         continue;
                     }
-                    if matches!(language, Fence::Other) {
-                        continue;
-                    }
-                    cmd = cmd
-                        .strip_prefix("$ ")
-                        .or_else(|| cmd.strip_prefix("% "))
-                        .unwrap_or(cmd)
-                        .trim_start();
-                    if matches!(language, Fence::Untagged)
-                        && continued.is_empty()
-                        && !INSTALL.is_match(cmd)
-                    {
-                        continue;
+                    let shell = open.shell;
+                    cmd = strip_prompt(cmd);
+                    // Other languages are only parsed from the install command on.
+                    if !shell && continued.is_empty() {
+                        let Some(found) = install_command(cmd) else {
+                            continue;
+                        };
+                        cmd = found;
                     }
                 } else {
-                    if cmd.starts_with("```") || cmd.starts_with("~~~") {
-                        let rest = cmd.trim_start_matches(cmd.as_bytes()[0] as char);
-                        let marker = &cmd[..cmd.len() - rest.len()];
-                        let lang = rest
-                            .split_whitespace()
-                            .next()
-                            .unwrap_or_default()
-                            .to_ascii_lowercase();
-                        let mode = match lang.as_str() {
-                            "sh" | "bash" | "zsh" | "shell" | "console" => Fence::Shell,
-                            "" => Fence::Untagged,
-                            _ => Fence::Other,
-                        };
-                        fence = Some((marker, mode));
+                    let (quote_depth, body) = strip_quote_markers(raw, usize::MAX);
+                    let trimmed = body.trim();
+                    if let Some((marker, info)) = fence_opener(trimmed) {
+                        fence = Some(Fence {
+                            marker,
+                            quote_depth,
+                            shell: is_shell_fence(info),
+                        });
+                        indented_block = false;
+                        continue;
+                    }
+                    let indented = body.starts_with("    ") || body.starts_with('\t');
+                    indented_block = indented && (after_blank || indented_block);
+                    after_blank = trimmed.is_empty();
+                    if indented_block && !trimmed.contains('`') {
+                        if let Some(found) = install_command(strip_prompt(trimmed)) {
+                            self.command(file, index + 1, found);
+                        }
+                    } else {
+                        for span in code_spans(trimmed) {
+                            if let Some(found) = install_command(strip_prompt(span.trim())) {
+                                self.command(file, index + 1, found);
+                            }
+                        }
                     }
                     continue;
                 }
@@ -386,11 +501,11 @@ impl Scan {
         }
     }
 
-    fn script(&mut self, file: &str, ext: &str, text: &str) {
+    fn script(&mut self, file: &str, ext: &str, text: &str, line_offset: usize) {
         let language = match ext {
-            "py" => "python",
-            "js" | "mjs" | "cjs" | "ts" => "javascript",
-            "sh" | "bash" | "zsh" | "ps1" => "shell",
+            "py" | "pyw" => "python",
+            "js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx" => "javascript",
+            "sh" | "bash" | "zsh" | "ps1" | "psm1" => "shell",
             "rb" | "pl" => "ruby_perl",
             _ => return,
         };
@@ -420,13 +535,138 @@ impl Scan {
                     category: "helper_script".into(),
                     severity: rule.severity,
                     file: file.into(),
-                    line,
+                    line: line + line_offset,
                     excerpt: redacted(excerpt.trim()).chars().take(160).collect(),
                     remediation: rule.remediation.into(),
                 });
             }
         }
     }
+}
+
+/// Finds where an install or download command starts inside a line of text.
+fn install_command(line: &str) -> Option<&str> {
+    static INSTALL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r#"(?:^|[\s(;&|`'"/:=\[])(?P<cmd>(?:sudo\s+(?:-\S+\s+)*)?(?:"#,
+            r#"(?:ba|z|da|k)?sh\s+(?:-\w+\s+)*["']?(?:<\(|\$\()\s*(?:curl|wget)\b|"#,
+            r#"(?:source|\.)\s+<\(\s*(?:curl|wget)\b|"#,
+            r"(?:curl|wget|irm|iwr|npx|bunx|pnpx|uvx)\b|",
+            r"(?:(?:python[23]?(?:\.\d+)?|py)\s+-m\s*|uv\s+)?pip[23]?(?:\.\d+)?",
+            r"\s+(?:-\S+\s+)*(?:install|download|wheel)\b|",
+            r"(?:pipx|npm|pnpm|yarn|bun|uv|cargo|go|gem|bundle|composer|brew|apt(?:-get)?|",
+            r"deno|dotnet|poetry)\s+(?:(?:[+-]\S+|global|workspace\s+\S+)\s+)*",
+            r"(?:install|i|add|ci|get|require|create|dlx|exec|inject|tool\s+(?:install|run)|",
+            r"run\s+--with)\b|",
+            r"cabal\s+(?:v2-)?install\b|(?:stack|conan|vcpkg|opam)\s+install\b|",
+            r"mix\s+(?:deps\.get|archive\.install|escript\.install)\b|",
+            r"(?:dart|flutter)\s+pub\s+(?:add|global\s+activate)\b|",
+            r"mvn\s+dependency:get\b)|^install\b)",
+        ))
+        .unwrap()
+    });
+    let start = INSTALL.captures(line)?.name("cmd")?.start();
+    Some(&line[start..])
+}
+
+/// Removes up to `limit` blockquote markers and returns how many there were.
+fn strip_quote_markers(mut line: &str, limit: usize) -> (usize, &str) {
+    let mut depth = 0;
+    while depth < limit
+        && let Some(rest) = line.trim_start().strip_prefix('>')
+    {
+        line = rest.strip_prefix(' ').unwrap_or(rest);
+        depth += 1;
+    }
+    (depth, line)
+}
+
+/// Returns the fence marker and info string of an opening fence.
+fn fence_opener(line: &str) -> Option<(&str, &str)> {
+    let marker = line.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let info = line.trim_start_matches(marker);
+    let length = line.len() - info.len();
+    // Backticks in the info string make this an inline code span.
+    (length >= 3 && !(marker == '`' && info.contains('`'))).then(|| (&line[..length], info))
+}
+
+fn is_shell_fence(info: &str) -> bool {
+    let language = info
+        .split([' ', ',', '{', '}', '\t'])
+        .find(|part| !part.is_empty())
+        .unwrap_or_default()
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+    matches!(
+        language.as_str(),
+        "sh" | "bash"
+            | "zsh"
+            | "shell"
+            | "console"
+            | "shell-session"
+            | "shellsession"
+            | "sh-session"
+            | "terminal"
+            | "fish"
+            | "ksh"
+            | "dash"
+            | "ash"
+    )
+}
+
+fn strip_prompt(line: &str) -> &str {
+    let powershell = line
+        .strip_prefix("PS")
+        .filter(|rest| rest.starts_with(['>', ' ']))
+        .and_then(|rest| rest.split_once('>'))
+        .map(|(_, command)| command);
+    powershell
+        .or_else(|| {
+            ["$ ", "% ", "> "]
+                .iter()
+                .find_map(|prompt| line.strip_prefix(prompt))
+        })
+        .unwrap_or(line)
+        .trim_start()
+}
+
+/// Contents of the inline code spans on one line.
+fn code_spans(line: &str) -> Vec<&str> {
+    let mut runs = Vec::new();
+    let mut rest = line.char_indices().peekable();
+    while let Some((start, c)) = rest.next() {
+        if c == '`' {
+            let mut end = start + 1;
+            while rest.next_if(|(_, c)| *c == '`').is_some() {
+                end += 1;
+            }
+            runs.push((start, end));
+        }
+    }
+    // A span closes at the next run of the same length.
+    let mut next_of_length = std::collections::BTreeMap::new();
+    let mut closers = vec![None; runs.len()];
+    for (index, (start, end)) in runs.iter().enumerate().rev() {
+        closers[index] = next_of_length.insert(end - start, index);
+    }
+    let mut spans = Vec::new();
+    let mut index = 0;
+    while index < runs.len() {
+        if let Some(close) = closers[index] {
+            spans.push(&line[runs[index].1..runs[close].0]);
+            index = close + 1;
+        } else {
+            index += 1;
+        }
+    }
+    spans
+}
+
+fn strip_requirement_comment(line: &str) -> &str {
+    let comment = line
+        .char_indices()
+        .find(|&(i, c)| c == '#' && (i == 0 || line[..i].ends_with(char::is_whitespace)));
+    comment.map_or(line, |(i, _)| &line[..i]).trim()
 }
 
 fn nearby_context(lines: &[&str], index: usize, context: &Regex, python: bool) -> bool {
@@ -469,7 +709,15 @@ static SCRIPT_RULES: LazyLock<Vec<ScriptRule>> = LazyLock::new(|| {
             "python",
             "python_subprocess_shell",
             High,
-            r"\bsubprocess\.\w+\s*\([^;]{0,512}?\bshell\s*=\s*True\b",
+            r"\b(?:subprocess\.\w+|run|call|check_call|check_output|Popen)\s*\([^;]{0,512}?\bshell\s*=\s*True\b",
+            None,
+            direct,
+        ),
+        (
+            "python",
+            "python_shell_argv",
+            High,
+            r#"\b(?:subprocess\.\w+|run|call|check_call|check_output|Popen)\s*\(\s*\[\s*['"](?:/bin/|/usr/bin/)?(?:ba|z|da|k)?sh['"]\s*,\s*['"]-\w*c['"]"#,
             None,
             direct,
         ),
@@ -477,7 +725,7 @@ static SCRIPT_RULES: LazyLock<Vec<ScriptRule>> = LazyLock::new(|| {
             "python",
             "python_os_shell",
             High,
-            r"\bos\.(?:system|popen)\s*\(",
+            r"\bos\.(?:system|popen)\s*\(|\bfrom\s+os\s+import\s+[^\n#]*\b(?:system|popen)\b",
             None,
             direct,
         ),
@@ -734,16 +982,30 @@ fn is_binary(ext: &str, bytes: &[u8]) -> bool {
         )
 }
 
-fn scan_bytes(source: &str, mut files: Vec<(&str, &[u8])>, inline: bool) -> SkillScanReport {
+fn scan_bytes<'a>(
+    source: &str,
+    mut files: Vec<(&'a str, &[u8])>,
+    inline: bool,
+    directories: impl IntoIterator<Item = &'a str>,
+) -> SkillScanReport {
     files.sort_unstable();
     let mut hash = Sha256::new();
     let mut scan = Scan::default();
+    let mut directories: BTreeSet<&str> = directories.into_iter().collect();
     for &(path, bytes) in &files {
         for field in [path.as_bytes(), bytes] {
             hash.update((field.len() as u64).to_be_bytes());
             hash.update(field);
         }
+        directories.extend(
+            path.match_indices(['/', '\\'])
+                .map(|(end, _)| &path[..end])
+                .filter(|parent| !parent.is_empty()),
+        );
         scan.file(path, bytes, inline);
+    }
+    for directory in directories {
+        scan.directory(directory);
     }
     scan.finish(source, hex::encode(hash.finalize()), files.len())
 }
@@ -756,12 +1018,14 @@ pub fn scan_skill_files(source: &str, files: &[SkillFileInput]) -> SkillScanRepo
             .map(|f| (f.path.as_str(), f.content.as_bytes()))
             .collect(),
         true,
+        [],
     )
 }
 
 #[derive(Default)]
 struct SkillTree {
     files: Vec<(String, Vec<u8>)>,
+    dirs: Vec<String>,
     skipped_dirs: Vec<String>,
     bytes: usize,
 }
@@ -774,14 +1038,20 @@ impl SkillTree {
             return Err(format!("Refusing symlink: {}", path.display()));
         }
         if meta.is_dir() {
+            if self.dirs.len() + self.skipped_dirs.len() >= MAX_SKILL_DIRS {
+                return Err(format!(
+                    "Skill exceeds limit of {MAX_SKILL_DIRS} directories"
+                ));
+            }
             if !relative.is_empty()
                 && let Some(dir_name) = relative.rsplit('/').next()
                 && SKIP_DIRS.contains(&dir_name)
             {
-                if dir_name != "__pycache__" {
-                    self.skipped_dirs.push(relative.to_owned());
-                }
+                self.skipped_dirs.push(relative.to_owned());
                 return Ok(());
+            }
+            if !relative.is_empty() {
+                self.dirs.push(relative.to_owned());
             }
             if depth > MAX_SKILL_DEPTH {
                 return Err(format!(
@@ -848,13 +1118,16 @@ impl SkillTree {
 
 pub fn scan_skill_path(path: &Path) -> Result<SkillScanReport, String> {
     let mut tree = SkillTree::default();
-    tree.visit(path, "", 0)?;
+    // A trailing slash would make the root check follow a symlink.
+    let root: std::path::PathBuf = path.components().collect();
+    tree.visit(&root, "", 0)?;
     let files = tree
         .files
         .iter()
         .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
         .collect();
-    let mut report = scan_bytes(&path.to_string_lossy(), files, false);
+    let dirs = tree.dirs.iter().map(String::as_str);
+    let mut report = scan_bytes(&path.to_string_lossy(), files, false, dirs);
     if tree.skipped_dirs.is_empty() {
         return Ok(report);
     }
@@ -944,9 +1217,22 @@ pub fn render_skill_scan_markdown(report: &SkillScanReport) -> String {
     out
 }
 
-fn artifact_uri(path: &str) -> String {
+/// Encodes a filesystem path as a SARIF artifact URI reference.
+pub(crate) fn artifact_uri(path: &str) -> String {
+    let normalized = path.replace('\\', "/");
+    // Windows verbatim prefixes are not part of the file name.
+    let mut rest = normalized.strip_prefix("//?/").unwrap_or(&normalized);
+    while let Some(stripped) = rest.strip_prefix("./") {
+        rest = stripped;
+    }
     let mut uri = String::new();
-    for byte in path.bytes() {
+    let bytes = rest.as_bytes();
+    if bytes.first().is_some_and(u8::is_ascii_alphabetic) && bytes.get(1..3) == Some(&b":/"[..]) {
+        uri.push_str("file:///");
+        uri.push_str(&rest[..2]);
+        rest = &rest[2..];
+    }
+    for byte in rest.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'/') {
             uri.push(byte as char);
         } else {
