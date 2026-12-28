@@ -11,6 +11,8 @@ const MIN_OLIGO: usize = 16;
 const MAX_OLIGO: usize = 60;
 const SEED: usize = 16;
 const MAX_ROWS: usize = 20_000;
+const MAX_CONTEXT: usize = 16 * 1024 * 1024;
+const MAX_SEQUENCE: usize = 64 * 1024 * 1024;
 
 struct ReagentRegexes {
     oligo: Regex,
@@ -94,22 +96,25 @@ fn oligos_in(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn collect(paragraphs: &[String], tables: &[Table]) -> Vec<OligoRow> {
+fn collect(paragraphs: &[String], tables: &[Table]) -> (Vec<OligoRow>, bool) {
+    let mut remaining = MAX_CONTEXT;
     let mut rows = Vec::new();
     for table in tables {
         let headers = table.headers.join(" ");
         let mut previous = String::new();
         for (index, cells) in table.rows.iter().enumerate() {
-            if rows.len() >= MAX_ROWS {
-                return rows;
-            }
             let text = cells.join(" | ");
+            if rows.len() >= MAX_ROWS || text.len() > remaining {
+                return (rows, true);
+            }
             let label = cells
                 .iter()
                 .map(|c| c.trim())
                 .find(|c| !c.is_empty() && oligos_in(c).is_empty())
                 .unwrap_or("")
-                .to_owned();
+                .chars()
+                .take(128)
+                .collect::<String>();
             let label = if label.is_empty() {
                 previous.clone()
             } else {
@@ -118,6 +123,11 @@ fn collect(paragraphs: &[String], tables: &[Table]) -> Vec<OligoRow> {
             previous.clone_from(&label);
             let oligos = oligos_in(&text);
             if !oligos.is_empty() {
+                let cost = headers.len() + text.len() + oligos.len() * 512;
+                if cost > remaining {
+                    return (rows, true);
+                }
+                remaining -= cost;
                 rows.push(OligoRow {
                     label: crate::clients::clean(&label, 80).0,
                     context: format!("{headers} | {text}"),
@@ -130,8 +140,16 @@ fn collect(paragraphs: &[String], tables: &[Table]) -> Vec<OligoRow> {
     for (index, paragraph) in paragraphs.iter().enumerate() {
         // One sentence rarely describes more than one reagent.
         for sentence in paragraph.split(['.', ';']) {
+            if rows.len() >= MAX_ROWS || sentence.len() > remaining {
+                return (rows, true);
+            }
             let oligos = oligos_in(sentence);
-            if !oligos.is_empty() && rows.len() < MAX_ROWS {
+            if !oligos.is_empty() {
+                let cost = sentence.len() + oligos.len() * 512;
+                if cost > remaining {
+                    return (rows, true);
+                }
+                remaining -= cost;
                 rows.push(OligoRow {
                     label: String::new(),
                     context: sentence.to_owned(),
@@ -141,7 +159,7 @@ fn collect(paragraphs: &[String], tables: &[Table]) -> Vec<OligoRow> {
             }
         }
     }
-    rows
+    (rows, false)
 }
 
 fn finding(
@@ -258,17 +276,22 @@ fn check_labels(rows: &[OligoRow]) -> Vec<ForensicFinding> {
             else {
                 continue;
             };
+            let orientation = if target.oligos.contains(oligo) {
+                "forward"
+            } else {
+                "reverse-complement"
+            };
             if seen.insert(oligo.clone()) {
                 findings.push(finding(
                     "reagent_control_targets_gene",
                     ForensicSeverity::High,
                     format!("{}, {}", row.location, target.location),
                     format!(
-                        "The control `{}` has the same sequence as `{}`.",
+                        "The control `{}` matches `{}` in the {orientation} orientation.",
                         row.label, target.label
                     ),
                     serde_json::json!({
-                        "control": row.label, "target": target.label, "sequence": oligo,
+                        "control": row.label, "target": target.label, "sequence": oligo, "orientation":orientation,
                     }),
                     "Confirm the control sequence; a control that hits the target invalidates the comparison.",
                 ));
@@ -306,26 +329,47 @@ fn check_labels(rows: &[OligoRow]) -> Vec<ForensicFinding> {
     findings
 }
 
+fn limit_finding(scope: &str) -> ForensicFinding {
+    finding(
+        "reagent_analysis_truncated",
+        ForensicSeverity::Medium,
+        scope.into(),
+        format!("The {scope} analysis reached its resource limit and is incomplete."),
+        serde_json::json!({"scope":scope}),
+        "Review the unexamined material separately.",
+    )
+}
+
 /// Checks reagents using only what the article itself prints.
 pub fn scan_reagents(paragraphs: &[String], tables: &[Table]) -> (usize, Vec<ForensicFinding>) {
-    let rows = collect(paragraphs, tables);
+    let (rows, truncated) = collect(paragraphs, tables);
     let mut findings: Vec<_> = rows.iter().filter_map(check_row).collect();
     findings.extend(check_labels(&rows));
+    if truncated {
+        findings.push(limit_finding("article"));
+    }
     let count = rows.iter().map(|r| r.oligos.len()).sum();
     (count, findings)
 }
 
 /// Compares labelled oligos with a transcript FASTA (GENCODE headers).
-///
-/// A row is reported only when its label is a symbol in the reference, no
-/// oligo matches that gene, and every oligo matches one same other gene.
 pub fn verify_targets(
     paragraphs: &[String],
     tables: &[Table],
     reference: impl Read,
 ) -> std::io::Result<Vec<ForensicFinding>> {
+    verify_with_limit(paragraphs, tables, reference, MAX_SEQUENCE)
+}
+
+fn verify_with_limit(
+    paragraphs: &[String],
+    tables: &[Table],
+    reference: impl Read,
+    limit: usize,
+) -> std::io::Result<Vec<ForensicFinding>> {
     let re = regexes();
-    let rows: Vec<(OligoRow, String)> = collect(paragraphs, tables)
+    let (collected, truncated) = collect(paragraphs, tables);
+    let rows: Vec<(OligoRow, String)> = collected
         .into_iter()
         .filter(|r| !re.control.is_match(&r.label))
         .filter_map(|row| {
@@ -351,7 +395,8 @@ pub fn verify_targets(
             }
         }
     }
-    let mut hits: Vec<BTreeSet<String>> = vec![BTreeSet::new(); oligos.len()];
+    // Two distinct labels already rule out a unique attribution.
+    let mut hits: Vec<BTreeMap<String, &str>> = vec![BTreeMap::new(); oligos.len()];
     let mut symbols: BTreeSet<String> = BTreeSet::new();
     let wanted: BTreeSet<&str> = rows.iter().map(|(_, s)| s.as_str()).collect();
     let mut gene = String::new();
@@ -363,8 +408,20 @@ pub fn verify_targets(
                 continue;
             };
             for (id, full) in candidates {
-                if sequence[start..].starts_with(full) {
-                    hits[*id].insert(gene.to_owned());
+                if !gene.is_empty() && hits[*id].len() < 2 && sequence[start..].starts_with(full) {
+                    let orientation = if full == oligos[*id].as_bytes() {
+                        "forward"
+                    } else {
+                        "reverse-complement"
+                    };
+                    hits[*id]
+                        .entry(gene.to_owned())
+                        .and_modify(|v| {
+                            if *v != orientation {
+                                *v = "both"
+                            }
+                        })
+                        .or_insert(orientation);
                 }
             }
         }
@@ -376,10 +433,13 @@ pub fn verify_targets(
         line.clear();
         // Bound one line so a non-FASTA file cannot exhaust memory.
         let read = (&mut lines)
-            .take(64 * 1024 * 1024)
+            .take(MAX_SEQUENCE as u64 + 1)
             .read_until(b'\n', &mut line)?;
         if read == 0 {
             break;
+        }
+        if line.len() > MAX_SEQUENCE {
+            return Ok(vec![limit_finding("FASTA")]);
         }
         if line.first() == Some(&b'>') {
             scan(&gene, &mut sequence);
@@ -390,49 +450,57 @@ pub fn verify_targets(
                 .unwrap_or("")
                 .trim()
                 .to_owned();
+            if gene.len() > 128 {
+                return Ok(vec![limit_finding("FASTA")]);
+            }
             if wanted.contains(gene.as_str()) {
                 symbols.insert(gene.clone());
             }
         } else {
-            sequence.extend(line.iter().filter(|b| b.is_ascii_alphabetic()));
+            let bases = line.iter().copied().filter(u8::is_ascii_alphabetic);
+            if bases.clone().count() > limit - sequence.len() {
+                return Ok(vec![limit_finding("FASTA")]);
+            }
+            sequence.extend(bases);
         }
     }
     scan(&gene, &mut sequence);
     let mut findings = Vec::new();
+    if truncated {
+        findings.push(limit_finding("article"));
+    }
     for (row, claimed) in &rows {
         if !symbols.contains(claimed) {
             continue;
         }
-        let matched: Vec<&BTreeSet<String>> = row.oligos.iter().map(|o| &hits[ids[o]]).collect();
-        if matched.iter().any(|m| m.contains(claimed)) {
+        let matched: Vec<_> = row.oligos.iter().map(|o| &hits[ids[o]]).collect();
+        let Some((gene, _)) = matched.first().and_then(|m| m.first_key_value()) else {
             continue;
-        }
-        let mut shared = matched[0].clone();
-        for other in &matched[1..] {
-            shared.retain(|g| other.contains(g));
-        }
-        // Family members share sequence, so an ambiguous match is not evidence.
-        let family = claimed.trim_end_matches(|c: char| c.is_ascii_digit());
-        if shared.is_empty()
-            || shared.len() > 3
-            || shared
+        };
+        if gene == claimed
+            || matched
                 .iter()
-                .any(|g| family.len() >= 3 && g.starts_with(family))
+                .any(|m| m.len() != 1 || !m.contains_key(gene))
         {
             continue;
         }
-        let genes: Vec<&String> = shared.iter().collect();
+        let family = claimed.trim_end_matches(|c: char| c.is_ascii_digit());
+        if family.len() >= 3 && gene.starts_with(family) {
+            continue;
+        }
+        let orientations: Vec<_> = matched.iter().map(|m| m[gene]).collect();
+        let gene = crate::clients::clean(gene, 128).0;
         findings.push(finding(
             "reagent_targets_other_gene",
             ForensicSeverity::Medium,
             row.location.clone(),
             format!(
-                "Oligos listed for {claimed} match {} and not {claimed}.",
-                shared.iter().cloned().collect::<Vec<_>>().join(", ")
+                "Sequences listed for {claimed} match only {gene} in the supplied reference (orientation: {}).",
+                orientations.join(", ")
             ),
             serde_json::json!({
                 "label": row.label, "claimed": claimed,
-                "matched": genes, "sequences": row.oligos,
+                "matched": [gene], "orientations": orientations, "sequences": row.oligos,
             }),
             "Confirm the target with BLAST; the label may be an alias or refer to another species.",
         ));
@@ -443,6 +511,36 @@ pub fn verify_targets(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn orientation_ambiguity_and_cumulative_limit() {
+        let t = table("Gene|Sequence", &[&format!("TP53|{F}")]);
+        let reference = format!(">TP53\n{X}\n>OTHER\n{}\n", complement(F));
+        let findings = verify_targets(&[], &t, reference.as_bytes()).unwrap();
+        assert_eq!(
+            findings[0].evidence["orientations"][0],
+            "reverse-complement"
+        );
+        let ambiguous = format!("{reference}>SECOND\n{F}\n");
+        assert!(
+            verify_targets(&[], &t, ambiguous.as_bytes())
+                .unwrap()
+                .is_empty()
+        );
+        let truncated = verify_with_limit(&[], &t, &b">A\nAAAA\nCCCC\n"[..], 6).unwrap();
+        assert_eq!(truncated[0].rule_id, "reagent_analysis_truncated");
+        let t = table(
+            "Gene|Sequence",
+            &[
+                &format!("TP53|{F}"),
+                &format!("Negative control|{}", complement(F)),
+            ],
+        );
+        assert_eq!(
+            scan_reagents(&[], &t).1[0].evidence["orientation"],
+            "reverse-complement"
+        );
+    }
 
     const F: &str = "ACTGGACTTAACGTACGATC";
     const R: &str = "AGCAAAGGCTATGGCACGTT";

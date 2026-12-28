@@ -45,6 +45,11 @@ impl CorpusReport {
                 *suppressed.entry(rule.clone()).or_default() += count;
             }
             findings.extend(file.findings.iter().cloned().map(|mut finding| {
+                if !finding.evidence.is_object() {
+                    finding.evidence = serde_json::json!({"value":finding.evidence});
+                }
+                finding.evidence["source_file"] = file.source.clone().into();
+                finding.evidence["source_digest"] = file.sha256.clone().into();
                 finding.location = format!("{}: {}", file.source, finding.location);
                 finding
             }));
@@ -62,6 +67,12 @@ impl CorpusReport {
         merged.recommended_action = self.recommended_action.clone();
         merged.profile = self.cross_file.profile;
         merged.suppressed_findings = suppressed;
+        let total = |field: fn(&ArtifactScrutinyReport) -> Option<usize>| {
+            self.files.iter().filter_map(field).reduce(|a, b| a + b)
+        };
+        merged.formulas_checked = total(|f| f.formulas_checked);
+        merged.reagents_checked = total(|f| f.reagents_checked);
+        merged.refresh_summary();
         merged
     }
 }
@@ -142,7 +153,21 @@ fn examine(label: &str, bytes: &[u8]) -> Result<Examined, String> {
             report
         }
         "image" => {
-            figures.push(Figure::decode(label, bytes).ok_or("undecodable or tiny image")?);
+            let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+                .with_guessed_format()
+                .map_err(|_| "unreadable image")?;
+            let mut limits = image::Limits::default();
+            limits.max_image_width = Some(20_000);
+            limits.max_image_height = Some(20_000);
+            limits.max_alloc = Some(256 * 1024 * 1024);
+            reader.limits(limits);
+            let image = reader
+                .decode()
+                .map_err(|_| "unreadable or oversized image")?;
+            if image.width().min(image.height()) < 48 {
+                return Err("small image".into());
+            }
+            figures.push(Figure::from_image(label, image).ok_or("image processing failed")?);
             super::image_report(label, bytes, Vec::new(), false)
         }
         "xlsx" => super::scrutinize_xlsx_bytes(label, bytes)?,
@@ -194,11 +219,16 @@ pub fn scrutinize_corpus(
             }
             Err(reason) => skipped.push(SkippedFile {
                 file: label,
-                reason,
+                reason: crate::clients::clean(&reason, 256).0,
             }),
         }
     }
-    if reports.is_empty() {
+    if reports.is_empty()
+        && skipped.iter().all(|s| {
+            kind_of(&s.file).is_none()
+                || matches!(s.reason.as_str(), "small image" | "not a JATS article XML")
+        })
+    {
         return Err("No supported files could be examined in this directory".to_owned());
     }
     let comparison = figures::compare(&all_figures);
@@ -250,11 +280,10 @@ pub fn scrutinize_corpus(
     // An unreadable supported file means the directory was not fully examined.
     if verdict == VerifyStatus::Pass
         && skipped.iter().any(|s| {
-            kind_of(&s.file).is_some()
-                && !matches!(
-                    s.reason.as_str(),
-                    "undecodable or tiny image" | "not a JATS article XML"
-                )
+            s.reason.starts_with("unreadable directory")
+                || s.reason.ends_with("limit")
+                || kind_of(&s.file).is_some()
+                    && !matches!(s.reason.as_str(), "small image" | "not a JATS article XML")
         })
     {
         verdict = VerifyStatus::Warn;
@@ -294,4 +323,50 @@ pub fn scrutinize_corpus(
         cross_file,
         summary,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::forensics::render_forensic_sarif;
+
+    #[test]
+    fn distinguishes_small_images_and_keeps_original_fingerprints() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path();
+        let run = || {
+            scrutinize_corpus(path, ScrutinyProfile::General, |p| {
+                std::fs::read(p).map_err(|e| e.to_string())
+            })
+            .unwrap()
+            .merged()
+        };
+        std::fs::write(
+            path.join("a.xml"),
+            "<?xml version='1.0'?><j:article><j:p>text</j:p></j:article>",
+        )
+        .unwrap();
+        image::RgbImage::new(5, 5)
+            .save(path.join("tiny.png"))
+            .unwrap();
+        assert_eq!(run().verdict, VerifyStatus::Pass);
+        std::fs::write(path.join("bad.png"), b"broken").unwrap();
+        let warning = run();
+        assert_eq!(warning.verdict, VerifyStatus::Warn);
+        assert!(warning.summary.contains("verdict=WARN"));
+        std::fs::write(path.join("a.txt"), "z=2.00, p=.90").unwrap();
+        let first = run();
+        let sarif = render_forensic_sarif(&first);
+        let result = &sarif["runs"][0]["results"][0];
+        let loc = &result["locations"][0]["physicalLocation"];
+        assert_eq!(loc["artifactLocation"]["uri"], "a.txt");
+        assert_eq!(loc["region"]["startLine"], 1);
+        std::fs::write(path.join("b.txt"), "extra").unwrap();
+        let other = run();
+        assert_ne!(first.sha256, other.sha256);
+        assert_eq!(
+            result,
+            &render_forensic_sarif(&other)["runs"][0]["results"][0]
+        );
+    }
 }

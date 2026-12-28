@@ -7,22 +7,6 @@ use regex::Regex;
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
-fn line_info(text: &str, offset: usize) -> (usize, String) {
-    let clamped = offset.min(text.len());
-    let line = text.as_bytes()[..clamped]
-        .iter()
-        .filter(|b| **b == b'\n')
-        .count()
-        + 1;
-    let start = text[..clamped].rfind('\n').map(|i| i + 1).unwrap_or(0);
-    let end = text[clamped..]
-        .find('\n')
-        .map(|i| clamped + i)
-        .unwrap_or(text.len());
-    let excerpt: String = text[start..end].trim().chars().take(160).collect();
-    (line, excerpt)
-}
-
 struct LlmRule {
     id: &'static str,
     severity: ForensicSeverity,
@@ -37,13 +21,20 @@ fn llm_rules() -> &'static [LlmRule] {
             (
                 "llm_self_reference",
                 ForensicSeverity::High,
-                r"(?i)\b(?:as\s+an?\s+(?:ai|artificial\s+intelligence)(?:\s+language\s+model|\s+model|\s+assistant)?|i\s+am\s+an?\s+(?:ai|artificial\s+intelligence)(?:\s+language\s+model)?|i'm\s+an?\s+(?:ai|artificial\s+intelligence)(?:\s+language\s+model)?|as\s+a\s+large\s+language\s+model|as\s+an?\s+llm)\b",
+                r"(?i)\b(?:as\s+an?\s+(?:(?:ai|artificial\s+intelligence)(?:\s+language\s+model|\s+model|\s+assistant)?|large\s+language\s+model|llm)\s*,?\s+i\b|i(?:\s+am|'m)\s+an?\s+(?:ai|artificial\s+intelligence|llm|large\s+language\s+model))\b",
                 "Remove assistant self-identification text from the artifact.",
+            ),
+            // A leading role with an imperative implies a speaker but omits "I".
+            (
+                "llm_self_reference",
+                ForensicSeverity::Medium,
+                r"(?i)^\s*as\s+an?\s+(?:ai\s+(?:language\s+model|assistant)|llm|large\s+language\s+model),\s*(?:see|please|consider|ignore|note|refer|remember|review)\b",
+                "Verify the speaker of the introductory role statement.",
             ),
             (
                 "llm_capability_boilerplate",
                 ForensicSeverity::Medium,
-                r"(?i)\b(?:as\s+of\s+my\s+(?:last\s+|most\s+recent\s+)?(?:knowledge|training)|knowledge\s+cutoff|training\s+cutoff|cutoff\s+date|i\s+(?:cannot|can't)\s+(?:browse|access)\s+(?:the\s+)?(?:internet|web|live|real-?time|external\s+data)|i\s+(?:do\s+not|don't)\s+have\s+(?:access\s+to\s+)?(?:the\s+internet|real-?time\s+data|live\s+data)|unable\s+to\s+(?:browse|access)\s+(?:the\s+internet|the\s+web))\b",
+                r"(?i)\b(?:as\s+of\s+my\s+(?:last\s+|most\s+recent\s+)?(?:knowledge|training)|(?:knowledge|training|model)\s+cutoff(?:\s+date)?|cutoff\s+date\s+(?:for|of)\s+(?:my\s+|the\s+)?(?:model|training)|i\s+(?:cannot|can't)\s+(?:browse|access)\s+(?:the\s+)?(?:internet|web|live|real-?time|external\s+data)|i\s+(?:do\s+not|don't)\s+have\s+(?:access\s+to\s+)?(?:the\s+internet|real-?time\s+data|live\s+data)|i\s+am\s+unable\s+to\s+(?:browse|access)\s+(?:the\s+internet|the\s+web))\b",
                 "Remove model capability disclaimers from the artifact.",
             ),
             (
@@ -79,14 +70,24 @@ fn llm_rules() -> &'static [LlmRule] {
 /// Detect assistant self-reference, boilerplate, chat residue, and placeholders.
 pub fn scan_llm_leakage(text: &str, location_prefix: &str) -> Vec<ForensicFinding> {
     let mut findings = Vec::new();
-    let mut seen: BTreeSet<(String, usize)> = BTreeSet::new();
-    for rule in llm_rules() {
-        for matched in rule.pattern.find_iter(text) {
-            let (line, excerpt) = line_info(text, matched.start());
-            if !seen.insert((rule.id.to_owned(), line)) {
+    for (i, raw) in text.lines().enumerate() {
+        let line = i + 1;
+        if raw.trim_start().starts_with('>') {
+            continue;
+        }
+        static QUOTES: OnceLock<Regex> = OnceLock::new();
+        let quotes = QUOTES.get_or_init(|| {
+            Regex::new(r#""[^"]*"|“[^”]*”|‘[^’]*’|(?:^|\s)'[^']*'"#).expect("quoted text")
+        });
+        let prose = quotes.replace_all(raw, " ");
+        for rule in llm_rules() {
+            let Some(matched) = rule.pattern.find(&prose) else {
                 continue;
+            };
+            let excerpt = crate::clients::clean(raw.trim(), 160).0;
+            if findings.len() >= 200 {
+                return findings;
             }
-            let excerpt = scrub_secrets(&excerpt);
             findings.push(ForensicFinding {
                 rule_id: rule.id.to_owned(),
                 category: "llm_leakage".to_owned(),
@@ -97,7 +98,7 @@ pub fn scan_llm_leakage(text: &str, location_prefix: &str) -> Vec<ForensicFindin
                     "rule": rule.id,
                     "line": line,
                     "excerpt": excerpt,
-                    "match": matched.as_str().chars().take(160).collect::<String>(),
+                    "match": crate::clients::clean(matched.as_str(),160).0,
                 }),
                 remediation: rule.remediation.to_owned(),
             });
@@ -138,6 +139,7 @@ pub fn scan_secret_exposure(text: &str, location_prefix: &str) -> Vec<ForensicFi
 
 struct CodeRegexes {
     rng: Regex,
+    r_rng: Regex,
     output: Regex,
     ingestion: Regex,
 }
@@ -146,19 +148,20 @@ fn code_regexes() -> &'static CodeRegexes {
     static RE: OnceLock<CodeRegexes> = OnceLock::new();
     RE.get_or_init(|| {
         let rng = Regex::new(
-            r"(?i)(?:\b(?:np|numpy|torch|tf|tensorflow|jax|random)\.(?:random\.)?[a-z_]+\s*\(|\b(?:np|numpy|torch)\.(?:random|randn|rand|randint|normal|uniform)\b|\brandom\.[a-z_]+\s*\(|\bMath\.random\s*\(|\brand::[a-z_:]+|\brng\.(?:gen|random|sample|gen_range|next)\b|\bsecrets\.(?:randbelow|choice|token_bytes|randbits)\b|\bseed\s*\(|\bdefault_rng\s*\(|\bnew\s+Random\s*\(|\bRAND(?:OM)?\s*\(|\bRANDBETWEEN\s*\(|\bmanual_seed\s*\(|\bmt19937\b|\bgetrandom\b|\bpcg\s*\()",
+            r"(?i)(?:\b(?:np|numpy|torch|tf|tensorflow|jax)\.random\.[a-z_][a-z_0-9]*\s*\(|\btorch\.(?:randn|rand|randint|normal|uniform)\s*\(|\b(?:RandomState|Generator)\s*\(|\brandom\.[a-z_]+\s*\(|\bMath\.random\s*\(|\brand::[a-z_:]+|\brng\.(?:gen|random|sample|gen_range|next)\b|\bsecrets\.(?:randbelow|choice|token_bytes|randbits)\b|\bseed\s*\(|\bdefault_rng\s*\(|\bnew\s+Random\s*\(|\bRAND(?:OM)?\s*\(|\bRANDBETWEEN\s*\(|\bmanual_seed\s*\(|\bmt19937\b|\bgetrandom\b|\bpcg\s*\()",
         )
         .expect("valid rng regex");
         let output = Regex::new(
-            r#"(?i)(?:\bprint\s*\(|\b(?:savefig|to_csv|to_excel|to_json|to_parquet|to_pickle|savetxt|savez|savez_compressed|savemat|write_csv|write_excel|json\.dump|pickle\.dump|joblib\.dump|yaml\.dump|writelines?|write_text|write_bytes|File::create|create_file)\s*\(|\b(?:plt|pyplot)\.(?:savefig|show|plot)\b|\b(?:np|numpy)\.save\s*\(|\bfs\.writeFile(?:Sync)?\s*\(|\bstd::fs::write\s*\(|\bopen\s*\([^)]*['"][wa]b?\+?['"]|\bconsole\.log\s*\(|\bprintln!\s*\(|\beprintln!\s*\(|\bprintf\s*\()"#,
+            r#"(?i)(?:\bprint\s*\(|\b(?:write\.csv|write\.table|saveRDS|savefig|to_csv|to_excel|to_json|to_parquet|to_pickle|savetxt|savez|savez_compressed|savemat|write_csv|write_excel|json\.dump|pickle\.dump|joblib\.dump|yaml\.dump|writelines?|write_text|write_bytes|File::create|create_file)\s*\(|\b(?:plt|pyplot)\.(?:savefig|show|plot)\b|\b(?:np|numpy)\.save\s*\(|\bfs\.writeFile(?:Sync)?\s*\(|\bstd::fs::write\s*\(|\bopen\s*\([^)]*['"][wa]b?\+?['"]|\bconsole\.log\s*\(|\bprintln!\s*\(|\beprintln!\s*\(|\bprintf\s*\()"#,
         )
         .expect("valid output regex");
         let ingestion = Regex::new(
-            r#"(?i)(?:\bread_csv\s*\(|\bread_excel\s*\(|\bread_json\s*\(|\bread_table\s*\(|\bread_parquet\s*\(|\bread_feather\s*\(|\bread_pickle\s*\(|\bread_sql\s*\(|\bread_html\s*\(|\bread_xml\s*\(|\bread_fwf\s*\(|\bpd\.read_|\.read_|\bopen_dataset\s*\(|\bloadtxt\s*\(|\bgenfromtxt\s*\(|\bnp\.load\s*\(|\bnp\.loadtxt|\bjson\.load\s*\(|\byaml\.(?:safe_)?load\s*\(|\bpickle\.load\s*\(|\bjoblib\.load\s*\(|\bFile\.open\s*\(|\bOpenOptions::new|read_to_string\s*\(|\bread_to_end\s*\(|fs::read\s*\(|fs::read_to_string\s*\(|\bFileReader\b|\bBufReader\b|\bcsv\.reader\s*\(|\bDictReader\b|\bDataLoader\b|\bload_dataset\s*\(|\brequests\.(?:get|post)\s*\(|\burllib\b|\bhttpx\b|\bfetch\s*\(|\baxios\.|\bfs\.readFile|\breadFileSync\s*\(|\bsqlite3\.connect\b|\bpsycopg\b|\bsqlalchemy\b|\bsys\.stdin\b|\binput\s*\(|\bopen\s*\([^)]*['"][rwabt+]*r[rwabt+]*['"]|\bopen\s*\(\s*['"][^'"]+['"]\s*\))"#,
+            r#"(?i)(?:\b(?:read\.csv|read\.table|readRDS)\s*\(|\bread_csv\s*\(|\bread_excel\s*\(|\bread_json\s*\(|\bread_table\s*\(|\bread_parquet\s*\(|\bread_feather\s*\(|\bread_pickle\s*\(|\bread_sql\s*\(|\bread_html\s*\(|\bread_xml\s*\(|\bread_fwf\s*\(|\bpd\.read_|\.read_|\bopen_dataset\s*\(|\bloadtxt\s*\(|\bgenfromtxt\s*\(|\bnp\.load\s*\(|\bnp\.loadtxt|\bjson\.load\s*\(|\byaml\.(?:safe_)?load\s*\(|\bpickle\.load\s*\(|\bjoblib\.load\s*\(|\bFile\.open\s*\(|\bOpenOptions::new|read_to_string\s*\(|\bread_to_end\s*\(|fs::read\s*\(|fs::read_to_string\s*\(|\bFileReader\b|\bBufReader\b|\bcsv\.reader\s*\(|\bDictReader\b|\bDataLoader\b|\bload_dataset\s*\(|\brequests\.(?:get|post)\s*\(|\burllib\b|\bhttpx\b|\bfetch\s*\(|\baxios\.|\bfs\.readFile|\breadFileSync\s*\(|\bsqlite3\.connect\b|\bpsycopg\b|\bsqlalchemy\b|\bsys\.stdin\b|\binput\s*\(|\bopen\s*\([^)]*['"][rwabt+]*r[rwabt+]*['"]|\bopen\s*\(\s*['"][^'"]+['"]\s*\))"#,
         )
         .expect("valid ingestion regex");
         CodeRegexes {
             rng,
+            r_rng:Regex::new(r"\b(?:rnorm|runif|rbinom|sample)\s*\(").expect("R generation"),
             output,
             ingestion,
         }
@@ -168,8 +171,9 @@ fn code_regexes() -> &'static CodeRegexes {
 fn collect_matches<'a>(regex: &Regex, text: &'a str) -> Vec<(usize, &'a str)> {
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
+    let lines = super::stats::LineIndex::new(text);
     for m in regex.find_iter(text) {
-        let (line, _) = line_info(text, m.start());
+        let line = lines.line(m.start());
         let token = m.as_str().trim();
         if seen.insert((line, token.to_owned())) {
             out.push((line, token));
@@ -184,7 +188,15 @@ fn collect_matches<'a>(regex: &Regex, text: &'a str) -> Vec<(usize, &'a str)> {
 /// Detect RNG-fed output scripts that never ingest external data.
 pub fn scan_code_synthesis(code: &str, filename: &str) -> Vec<ForensicFinding> {
     let re = code_regexes();
-    let rng = collect_matches(&re.rng, code);
+    let mut rng = collect_matches(&re.rng, code);
+    if filename.to_ascii_lowercase().ends_with(".r")
+        || ["write.csv", "write.table", "saveRDS"]
+            .iter()
+            .any(|token| code.contains(token))
+    {
+        rng.extend(collect_matches(&re.r_rng, code));
+    }
+    let filename = crate::clients::clean(filename, 255).0;
     let output = collect_matches(&re.output, code);
     let ingestion = collect_matches(&re.ingestion, code);
     if rng.is_empty() || output.is_empty() || !ingestion.is_empty() {
@@ -227,7 +239,7 @@ pub fn scan_code_synthesis(code: &str, filename: &str) -> Vec<ForensicFinding> {
 fn push_ref(target: &mut Vec<String>, seen: &mut BTreeSet<String>, value: String) {
     let trimmed = value
         .trim()
-        .trim_end_matches(['.', ',', ';', ':', ')', ']', '}', '\'', '"']);
+        .trim_end_matches(['.', ',', ';', ':', ']', '}', '\'', '"']);
     if trimmed.is_empty() {
         return;
     }
@@ -238,28 +250,35 @@ fn push_ref(target: &mut Vec<String>, seen: &mut BTreeSet<String>, value: String
 }
 
 fn trim_doi(raw: &str) -> String {
-    let mut value = raw.trim().to_owned();
-    loop {
-        let next = value.trim_end_matches(['.', ',', ';', ':', ')', ']', '}', '\'', '"']);
-        if next.len() == value.len() {
+    let mut value = raw.trim_end_matches(['.', ',', ';', ':']);
+    let excess = value
+        .matches(')')
+        .count()
+        .saturating_sub(value.matches('(').count());
+    for _ in 0..excess {
+        let Some(prefix) = value.strip_suffix(')') else {
             break;
-        }
-        value = next.to_owned();
+        };
+        value = prefix.trim_end_matches(['.', ',', ';', ':']);
     }
-    value
+    value.to_owned()
+}
+
+macro_rules! static_regex {
+    ($pattern:literal) => {{
+        static RE: OnceLock<Regex> = OnceLock::new();
+        RE.get_or_init(|| Regex::new($pattern).expect("valid reference pattern"))
+    }};
 }
 
 fn collect_captures(
     text: &str,
-    pattern: &str,
+    regex: &Regex,
     group: usize,
     target: &mut Vec<String>,
     seen: &mut BTreeSet<String>,
     transform: impl Fn(&str) -> String,
 ) {
-    let Ok(regex) = Regex::new(pattern) else {
-        return;
-    };
     for caps in regex.captures_iter(text) {
         if let Some(m) = caps.get(group) {
             let value = transform(m.as_str());
@@ -279,7 +298,7 @@ pub fn extract_verifiable_refs(text: &str) -> ExtractedRefs {
     let mut seen_ghsa = BTreeSet::new();
     let mut seen_github = BTreeSet::new();
 
-    let doi_re = Regex::new(r"(?i)\b10\.[0-9]{4,9}/[-._;()/:a-z0-9]+").expect("valid doi regex");
+    let doi_re = static_regex!(r"(?i)\b10\.[0-9]{4,9}/[-._;()/:a-z0-9]+");
     for m in doi_re.find_iter(text) {
         let value = trim_doi(m.as_str());
         push_ref(&mut refs.dois, &mut seen_doi, value);
@@ -287,7 +306,9 @@ pub fn extract_verifiable_refs(text: &str) -> ExtractedRefs {
 
     collect_captures(
         text,
-        r"(?i)\barxiv\s*:\s*([0-9]{4}\.[0-9]{4,5}(?:v[0-9]+)?|[a-z\-]+(?:\.[a-z]{2})?/[0-9]{7}(?:v[0-9]+)?)",
+        static_regex!(
+            r"(?i)\barxiv\s*:\s*([0-9]{4}\.[0-9]{4,5}(?:v[0-9]+)?|[a-z\-]+(?:\.[a-z]{2})?/[0-9]{7}(?:v[0-9]+)?)"
+        ),
         1,
         &mut refs.arxiv_ids,
         &mut seen_arxiv,
@@ -295,7 +316,9 @@ pub fn extract_verifiable_refs(text: &str) -> ExtractedRefs {
     );
     collect_captures(
         text,
-        r"(?i)\barxiv\.org/(?:abs|pdf)/([0-9]{4}\.[0-9]{4,5}(?:v[0-9]+)?|[a-z\-]+(?:\.[a-z]{2})?/[0-9]{7}(?:v[0-9]+)?)",
+        static_regex!(
+            r"(?i)\barxiv\.org/(?:abs|pdf)/([0-9]{4}\.[0-9]{4,5}(?:v[0-9]+)?|[a-z\-]+(?:\.[a-z]{2})?/[0-9]{7}(?:v[0-9]+)?)"
+        ),
         1,
         &mut refs.arxiv_ids,
         &mut seen_arxiv,
@@ -303,7 +326,7 @@ pub fn extract_verifiable_refs(text: &str) -> ExtractedRefs {
     );
     collect_captures(
         text,
-        r"(?:^|[\s(])([0-9]{2}(?:0[1-9]|1[0-2])\.[0-9]{4,5}(?:v[0-9]+)?)(?=$|[\s).,;])",
+        static_regex!(r"(?:^|[\s(])([0-9]{2}(?:0[1-9]|1[0-2])\.[0-9]{4,5}(?:v[0-9]+)?)\b"),
         1,
         &mut refs.arxiv_ids,
         &mut seen_arxiv,
@@ -312,7 +335,7 @@ pub fn extract_verifiable_refs(text: &str) -> ExtractedRefs {
 
     collect_captures(
         text,
-        r"(?i)\b(NCT[0-9]{8})\b",
+        static_regex!(r"(?i)\b(NCT[0-9]{8})\b"),
         1,
         &mut refs.nct_ids,
         &mut seen_nct,
@@ -320,7 +343,7 @@ pub fn extract_verifiable_refs(text: &str) -> ExtractedRefs {
     );
     collect_captures(
         text,
-        r"(?i)\bPMID\s*:?\s*([0-9]{1,9})\b",
+        static_regex!(r"(?i)\bPMID\s*:?\s*([0-9]{1,9})\b"),
         1,
         &mut refs.pmids,
         &mut seen_pmid,
@@ -328,7 +351,7 @@ pub fn extract_verifiable_refs(text: &str) -> ExtractedRefs {
     );
     collect_captures(
         text,
-        r"(?i)pubmed\.ncbi\.nlm\.nih\.gov/([0-9]{1,9})\b",
+        static_regex!(r"(?i)pubmed\.ncbi\.nlm\.nih\.gov/([0-9]{1,9})\b"),
         1,
         &mut refs.pmids,
         &mut seen_pmid,
@@ -336,7 +359,7 @@ pub fn extract_verifiable_refs(text: &str) -> ExtractedRefs {
     );
     collect_captures(
         text,
-        r"(?i)\b(CVE-[0-9]{4}-[0-9]{4,})\b",
+        static_regex!(r"(?i)\b(CVE-[0-9]{4}-[0-9]{4,})\b"),
         1,
         &mut refs.cve_ids,
         &mut seen_cve,
@@ -344,16 +367,15 @@ pub fn extract_verifiable_refs(text: &str) -> ExtractedRefs {
     );
     collect_captures(
         text,
-        r"(?i)\b(GHSA-[0-9a-z]{4}-[0-9a-z]{4}-[0-9a-z]{4})\b",
+        static_regex!(r"(?i)\b(GHSA-[0-9a-z]{4}-[0-9a-z]{4}-[0-9a-z]{4})\b"),
         1,
         &mut refs.ghsa_ids,
         &mut seen_ghsa,
         |s| s.to_owned(),
     );
-    let github_re = Regex::new(
-        r"(?i)(?:(?:https?://)?(?:www\.)?github\.com/|git@github\.com:)([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)",
-    )
-    .expect("valid github regex");
+    let github_re = static_regex!(
+        r"(?i)(?:(?:https?://)?(?:www\.)?github\.com/|git@github\.com:)([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)"
+    );
     for caps in github_re.captures_iter(text) {
         let (Some(owner), Some(repo)) = (caps.get(1), caps.get(2)) else {
             continue;
@@ -406,6 +428,36 @@ pub fn scrutinize_code(source: &str, filename: &str, code: &str) -> ArtifactScru
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strict_rng_and_r_synthesis() {
+        assert!(scan_code_synthesis("np.savetxt('out',np.mean(x))", "a.py").is_empty());
+        for call in ["rnorm(10)", "runif(100)", "rbinom(10,1,.5)", "sample(x)"] {
+            for write in ["write.csv", "write.table", "saveRDS"] {
+                assert_eq!(
+                    scan_code_synthesis(&format!("x <- {call}\n{write}(x,'f')"), "gen.R").len(),
+                    1
+                );
+            }
+        }
+        assert!(scan_code_synthesis("x=read.csv('f');write.csv(sample(x),'a')", "a.R").is_empty());
+    }
+
+    #[test]
+    fn only_unquoted_assistant_self_identification() {
+        for text in [
+            "We evaluated the system as an AI assistant.",
+            "The cutoff date was June 1.",
+            "The reply was \"As an AI assistant, I cannot browse the web.\"",
+            "“I am an AI assistant.”",
+        ] {
+            assert!(scan_llm_leakage(text, "").is_empty(), "{text}");
+        }
+        assert!(!scan_llm_leakage("My training cutoff date was June 1.", "").is_empty());
+        let refs = extract_verifiable_refs("2401.12345v2 (10.1234/a(b)).");
+        assert_eq!(refs.arxiv_ids, ["2401.12345v2"]);
+        assert_eq!(refs.dois, ["10.1234/a(b)"]);
+    }
     use crate::verify::VerifyStatus;
 
     #[test]

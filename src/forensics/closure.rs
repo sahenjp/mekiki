@@ -19,7 +19,7 @@ fn regexes() -> &'static ClosureRegexes {
     static RE: OnceLock<ClosureRegexes> = OnceLock::new();
     RE.get_or_init(|| {
         let ci = format!(
-            r"\s*(?:[=:,]|of|was|were)?\s*({POS})\s*[,;(\[]*\s*95\s*%\s*(?:CI|confidence\s+interval)\s*[,:=]?\s*[(\[]?\s*({POS})\s*(?:-|to|,|;|\x{{2013}}|\x{{2014}}|\x{{2026}}|\x{{2212}})\s*({POS})"
+            r"\s*(?:[=:,]|of|was|were)?\s*({POS})\s*[,;(\[]*\s*([0-9]+(?:\.[0-9]+)?)\s*%\s*(?:CI|confidence\s+interval)\s*[,:=]?\s*[(\[]?\s*({POS})\s*(?:-|to|,|;|\x{{2013}}|\x{{2014}}|\x{{2026}}|\x{{2212}})\s*({POS})"
         );
         let ratio = Regex::new(&format!(
             r"(?i)\b((?:odds|hazard|risk|rate)\s+ratios?|(?-i:a?OR|a?HR|a?RR|IRR))\b(?:\s*[(\[](?-i:a?OR|a?HR|a?RR|IRR)[)\]])?{ci}\s*[)\]]*(?:\s*[,;]?\s*p\s*(<=|>=|=|<|>|\x{{2264}}|\x{{2265}})\s*({POS}))?"
@@ -34,11 +34,11 @@ fn regexes() -> &'static ClosureRegexes {
         let eq = r"\s*(?:=|:|of)?\s*";
         let sep = r"[,;\s]*(?:and\s+)?(?:an?\s+)?";
         let f1 = Regex::new(&format!(
-            r"(?i)\bprecision{eq}({POS})\s*%?{sep}recall{eq}({POS})\s*%?{sep}F1(?:[-\s]score)?{eq}({POS})\b"
+            r"(?i)\bprecision{eq}({POS})(\s*%)?{sep}recall{eq}({POS})(\s*%)?{sep}F1(?:[-\s]score)?{eq}({POS})\b(\s*%)?"
         ))
         .expect("valid F1 regex");
         let averaged =
-            Regex::new(r"(?i)macro|weighted|average|mean").expect("valid averaging regex");
+            Regex::new(r"(?i)\b(?:macro|micro|weighted|averaged?)\b|\bmean\s*$").expect("valid averaging regex");
         ClosureRegexes {
             ratio,
             auc,
@@ -60,12 +60,28 @@ pub(crate) struct Reported {
 impl Reported {
     pub(crate) fn parse(raw: &str) -> Option<Self> {
         let value: f64 = raw.parse().ok().filter(|v: &f64| v.is_finite())?;
-        let half = rounding_delta(raw) + 1e-9;
+        let half = rounding_delta(raw);
         Some(Self {
             value,
-            lo: (value - half).max(0.0),
+            lo: value - half,
             hi: value + half,
         })
+    }
+
+    pub(crate) fn non_negative(self) -> Self {
+        Self {
+            lo: self.lo.max(0.0),
+            hi: self.hi.max(0.0),
+            ..self
+        }
+    }
+
+    pub(crate) fn probability(self) -> Self {
+        Self {
+            lo: self.lo.clamp(0.0, 1.0),
+            hi: self.hi.clamp(0.0, 1.0),
+            ..self
+        }
     }
 
     fn capture(caps: &Captures<'_>, index: usize) -> Option<Self> {
@@ -108,7 +124,19 @@ fn log_asymmetry(point: Reported, low: Reported, high: Reported) -> f64 {
 }
 
 /// Returns the Wald p-value range implied by a ratio and its 95% CI.
-fn implied_p_range(point: Reported, low: Reported, high: Reported) -> Option<(f64, f64)> {
+pub(super) fn critical(level: f64) -> Option<f64> {
+    match level {
+        80.0 => Some(1.281_551_565_545),
+        90.0 => Some(1.644_853_626_951),
+        95.0 => Some(1.959_963_984_540),
+        98.0 => Some(2.326_347_874_041),
+        99.0 => Some(2.575_829_303_549),
+        99.9 => Some(3.290_526_731_492),
+        _ => None,
+    }
+}
+
+fn implied_p_range(z: f64, point: Reported, low: Reported, high: Reported) -> Option<(f64, f64)> {
     let narrow = (high.lo / low.hi).ln();
     let wide = (high.hi / low.lo).ln();
     if !(narrow > 0.0 && wide.is_finite()) {
@@ -121,7 +149,7 @@ fn implied_p_range(point: Reported, low: Reported, high: Reported) -> Option<(f6
         a.abs().min(b.abs())
     };
     let far = a.abs().max(b.abs());
-    let full_width = 2.0 * 1.959_964;
+    let full_width = 2.0 * z;
     Some((
         p_value_z(far * full_width / narrow)?,
         p_value_z(near * full_width / wide)?,
@@ -130,6 +158,15 @@ fn implied_p_range(point: Reported, low: Reported, high: Reported) -> Option<(f6
 
 /// Checks whether a reported p crosses 0.05 and differs at least twofold.
 fn p_contradicts(op: &str, p: Reported, implied: (f64, f64)) -> bool {
+    let p = if op == "=" {
+        p.probability()
+    } else {
+        Reported {
+            lo: p.value,
+            hi: p.value,
+            ..p
+        }
+    };
     let too_small = implied.0 > 0.05 && implied.0 > 2.0 * p.hi && p.hi <= 0.051;
     let too_large = implied.1 < 0.05 && 2.0 * implied.1 < p.lo && p.lo >= 0.049;
     match op {
@@ -145,16 +182,19 @@ type Check = Option<Option<ForensicFinding>>;
 fn check_ratio(caps: &Captures<'_>, line: usize) -> Check {
     let metric = caps.get(1)?.as_str();
     let point = Reported::capture(caps, 2)?;
-    let low = Reported::capture(caps, 3)?;
-    let high = Reported::capture(caps, 4)?;
+    let level = caps.get(3)?.as_str().parse().ok()?;
+    let z = critical(level)?;
+    let low = Reported::capture(caps, 4)?.non_negative();
+    let high = Reported::capture(caps, 5)?.non_negative();
     let mut evidence = serde_json::json!({
         "metric": metric,
+        "confidence_percent": level,
         "point": point.value,
         "ci_low": low.value,
         "ci_high": high.value,
     });
     let shown = format!(
-        "{metric} {} (95% CI {} to {})",
+        "{metric} {} ({level}% CI {} to {})",
         point.value, low.value, high.value
     );
     if outside_interval(point, low, high) {
@@ -185,8 +225,8 @@ fn check_ratio(caps: &Captures<'_>, line: usize) -> Check {
             "Check for transcription errors; exact, bootstrap, and Bayesian intervals can be asymmetric.",
         )));
     }
-    if let (Some(op), Some(p)) = (caps.get(5), Reported::capture(caps, 6))
-        && let Some(implied) = implied_p_range(point, low, high)
+    if let (Some(op), Some(p)) = (caps.get(6), Reported::capture(caps, 7))
+        && let Some(implied) = implied_p_range(z, point, low, high)
         && p_contradicts(op.as_str(), p, implied)
     {
         evidence["reported_p"] = format!("{}{}", op.as_str(), p.value).into();
@@ -212,10 +252,11 @@ fn check_ratio(caps: &Captures<'_>, line: usize) -> Check {
 
 fn check_auc(caps: &Captures<'_>, line: usize) -> Check {
     let metric = caps.get(1)?.as_str();
-    let point = Reported::capture(caps, 2)?;
-    let low = Reported::capture(caps, 3)?;
-    let high = Reported::capture(caps, 4)?;
-    // Values above 1 are percentages or pharmacokinetic exposure, not ROC areas.
+    let point = Reported::capture(caps, 2)?.probability();
+    let level = caps.get(3)?.as_str().parse().ok()?;
+    critical(level)?;
+    let low = Reported::capture(caps, 4)?.non_negative();
+    let high = Reported::capture(caps, 5)?.non_negative();
     if point.value > 1.0 {
         return None;
     }
@@ -239,11 +280,12 @@ fn check_auc(caps: &Captures<'_>, line: usize) -> Check {
         severity,
         line,
         format!(
-            "{metric} {} (95% CI {} to {}): {reason}.",
+            "{metric} {} ({level}% CI {} to {}): {reason}.",
             point.value, low.value, high.value
         ),
         serde_json::json!({
             "metric": metric,
+        "confidence_percent": level,
             "point": point.value,
             "ci_low": low.value,
             "ci_high": high.value,
@@ -271,7 +313,7 @@ fn check_heterogeneity(caps: &Captures<'_>, line: usize) -> Check {
         }
     };
     let (min, max) = (i2(q.lo), i2(q.hi));
-    if reported.hi + 0.5 >= min && reported.lo - 0.5 <= max {
+    if reported.hi >= min && reported.lo <= max {
         return Some(None);
     }
     Some(Some(finding(
@@ -296,14 +338,23 @@ fn check_heterogeneity(caps: &Captures<'_>, line: usize) -> Check {
 }
 
 fn check_f1(caps: &Captures<'_>, line: usize) -> Check {
-    let p = Reported::capture(caps, 1)?;
-    let r = Reported::capture(caps, 2)?;
-    let f = Reported::capture(caps, 3)?;
-    let percent = [p, r, f].iter().filter(|v| v.value > 1.0).count();
-    if (percent != 0 && percent != 3) || p.value <= 0.0 || r.value <= 0.0 {
-        return None;
-    }
-    let harmonic = |p: f64, r: f64| 2.0 * p * r / (p + r);
+    let rate = |i| {
+        let mut v = Reported::capture(caps, i)?;
+        if caps.get(i + 1).is_some() || v.value > 1.0 {
+            v.value /= 100.0;
+            v.lo /= 100.0;
+            v.hi /= 100.0;
+        }
+        (v.value <= 1.0).then_some(v.probability())
+    };
+    let (p, r, f) = (rate(1)?, rate(3)?, rate(5)?);
+    let harmonic = |p: f64, r: f64| {
+        if p + r == 0.0 {
+            0.0
+        } else {
+            2.0 * p * r / (p + r)
+        }
+    };
     let (min, max) = (harmonic(p.lo, r.lo), harmonic(p.hi, r.hi));
     if !min.is_finite() || (f.hi >= min && f.lo <= max) {
         return Some(None);
@@ -355,12 +406,12 @@ pub(crate) fn scan_closure_claims(text: &str, lines: &LineIndex) -> (usize, Vec<
     for caps in re.f1.captures_iter(text) {
         // Averaged metrics are not bound by the harmonic-mean identity.
         let before = &text[..start(&caps)];
-        let context = before
-            .char_indices()
-            .rev()
-            .nth(59)
-            .map_or(before, |(i, _)| &before[i..]);
-        if !re.averaged.is_match(context) {
+        let after = &text[caps[0].len() + start(&caps)..];
+        let boundary = |c: &char| !matches!(c, '.' | ';' | '!' | '?' | '\n');
+        let left: Vec<_> = before.chars().rev().take(48).take_while(boundary).collect();
+        let left: String = left.into_iter().rev().collect();
+        let right: String = after.chars().take(48).take_while(boundary).collect();
+        if !re.averaged.is_match(&left) && !re.averaged.is_match(&right) {
             collect(check_f1(&caps, line(&caps)));
         }
     }
@@ -370,6 +421,30 @@ pub(crate) fn scan_closure_claims(text: &str, lines: &LineIndex) -> (usize, Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn respects_local_averaging_units_and_bound_precision() {
+        let scan = |text: &str| scan_closure_claims(text, &LineIndex::new(text));
+        for text in [
+            "precision 100%, recall 80%, F1 88.9%",
+            "precision 0.50%, recall 0.50%, F1 0.50%",
+        ] {
+            assert_eq!(scan(text), (1, vec![]));
+        }
+        for text in [
+            "micro precision 100%, recall 80%, F1 10%",
+            "precision 0.50%, recall 0.50%, F1 0.50 (weighted)",
+        ] {
+            assert_eq!(scan(text).0, 0);
+        }
+        for text in [
+            "mean weight. precision 0.50%, recall 0.50%, F1 0.50",
+            "Q=10.000, df=5, I2=50.20%",
+            "OR 1.10 (95% CI 0.80-1.51), p < .05",
+            "OR 1.10 (95% CI 0.80-1.51), p < .050",
+        ] {
+            assert_eq!(scan(text).1.len(), 1, "{text}");
+        }
+    }
 
     #[test]
     fn detects_each_inconsistent_claim() {

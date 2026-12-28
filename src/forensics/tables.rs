@@ -33,7 +33,7 @@ fn regexes() -> &'static TableRegexes {
                 r"(?i:\b(?:odds|hazard|risk|rate)\s+ratios?\b)|\b(?:a?OR|a?HR|a?RR|IRR|[Aa]dj(?:usted)?\.?\s*(?:OR|HR|RR))s?\b",
             ),
             numbers: new(r"[0-9]+(?:\.[0-9]+)?|\.[0-9]+"),
-            level: new(r"(?i)95\s*%\s*(?:ci|confidence\s+intervals?)?"),
+            level: new(r"(?i)([0-9]+(?:\.[0-9]+)?)\s*%\s*(?:ci|confidence\s+intervals?)?"),
             p_header: new(r"(?i)^\s*p[\s-]*(?:values?)?\s*$"),
             p_cell: new(r"^\s*(?i:p\s*)?(<=|>=|=|<|>|\x{2264}|\x{2265})?\s*([0-9]*\.[0-9]+)\s*\*{0,3}\s*$"),
             group_n: new(r"(?i)\bn\s*=\s*([0-9][0-9,]*)"),
@@ -102,7 +102,9 @@ impl Row<'_> {
             lo: value.lo * factor,
             hi: value.hi * factor,
         };
-        (rate.value <= 1.0).then_some(rate)
+        (0.0..=1.0)
+            .contains(&rate.value)
+            .then_some(rate.probability())
     }
 
     fn report(
@@ -129,6 +131,10 @@ impl Row<'_> {
         let re = regexes();
         let headers = &self.table.headers;
         for (i, header) in headers.iter().enumerate() {
+            let lower = header.to_lowercase();
+            if ["log", "ln", "beta", "β"].iter().any(|s| lower.contains(s)) {
+                continue;
+            }
             let Some(metric) = re.ratio.find(header) else {
                 continue;
             };
@@ -157,6 +163,31 @@ impl Row<'_> {
             } else if !is_interval(header) && !cell.contains(['(', '[']) {
                 continue;
             }
+            let mut level = None;
+            let mut valid = true;
+            for text in headers[i..=last].iter().chain(&self.cells[i..=last]) {
+                for c in re.level.captures_iter(text) {
+                    let next = c[1].parse::<f64>().ok();
+                    if next.and_then(super::closure::critical).is_none()
+                        || (level.is_some() && next != level)
+                    {
+                        valid = false;
+                    }
+                    level = next;
+                }
+            }
+            for text in &self.cells[i..=last] {
+                if text.match_indices('-').any(|(offset, _)| {
+                    !text[..offset]
+                        .trim_end()
+                        .ends_with(|c: char| c.is_ascii_digit())
+                }) {
+                    valid = false;
+                }
+            }
+            let Some(level) = level.filter(|_| valid) else {
+                continue;
+            };
             let [point, low, high] = values.as_slice() else {
                 continue;
             };
@@ -174,7 +205,7 @@ impl Row<'_> {
             } else {
                 "RR"
             };
-            let sentence = format!("{kind} {point} (95% CI {low} to {high}{p})");
+            let sentence = format!("{kind} {point} ({level}% CI {low} to {high}{p})");
             let (checked, findings) = scan_closure_claims(&sentence, &LineIndex::new(&sentence));
             self.checked += checked;
             let location = self.location();
@@ -335,7 +366,10 @@ impl Row<'_> {
         let n = self
             .value(&["n", "sample size"])
             .map_or(2.0, |n| n.value.max(2.0));
-        let middle = ((min.value + max.value) / 2.0).clamp(mean.lo, mean.hi);
+        let sd = sd.non_negative();
+        let middle = (min.value / 2.0 + max.value / 2.0)
+            .max(mean.lo)
+            .min(mean.hi);
         let variance = (max.hi - middle) * (middle - min.lo) * n / (n - 1.0);
         let limit = variance.max(0.0).sqrt();
         let outside = mean.hi < min.lo || mean.lo > max.hi;
@@ -376,10 +410,21 @@ impl Row<'_> {
             let (Some(k), Some(pct)) = (integer(&caps[1]), Reported::parse(&caps[2])) else {
                 continue;
             };
+            if !n.is_finite() || n <= 0.0 || k > n || pct.value > 100.0 {
+                self.report(
+                    "table_percentage_invalid",
+                    ForensicSeverity::Medium,
+                    format!("Count {k} ({}%) is invalid for group size {n}.", pct.value),
+                    serde_json::json!({"count":k,"reported_pct":pct.value,"group_n":n}),
+                    "Verify the group size and percentage domain.",
+                );
+                continue;
+            }
+
             self.checked += 1;
             // Missing data only shrinks the denominator, so a lower percentage
             // than k/n would need more participants than the group has.
-            if n > 0.0 && k <= n && pct.hi + 0.05 < 100.0 * k / n {
+            if pct.hi < 100.0 * k / n {
                 self.report(
                     "table_percentage_exceeds_group",
                     ForensicSeverity::Low,
@@ -429,8 +474,24 @@ pub fn scan_table(table: &Table) -> (usize, Vec<ForensicFinding>) {
     }
     // Row-wise percentages contradict every group size, so one table repeats it.
     let repeated = |f: &ForensicFinding| f.rule_id == "table_percentage_exceeds_group";
-    if findings.iter().filter(|f| repeated(f)).count() > 3 {
-        findings.retain(|f| !repeated(f));
+    let count = findings.iter().filter(|f| repeated(f)).count();
+    if count > 3 {
+        let mut seen = false;
+        findings.retain_mut(|f| {
+            if !repeated(f) {
+                return true;
+            }
+            if seen {
+                return false;
+            }
+            seen = true;
+            f.detail = format!(
+                "{count} percentage discrepancies. First example: {}",
+                f.detail
+            );
+            f.evidence["discrepancies"] = count.into();
+            true
+        });
     }
     (checked, findings)
 }
@@ -438,6 +499,38 @@ pub fn scan_table(table: &Table) -> (usize, Vec<ForensicFinding>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ratio_domains_and_count_summary() {
+        for header in [
+            "ln HR (95% CI)",
+            "log HR (95% CI)",
+            "Beta HR (95% CI)",
+            "HR (93% CI)",
+        ] {
+            assert_eq!(scan(header, "0.69 (1.10 to 1.29)").0, 0);
+        }
+        assert_eq!(scan("HR (95% CI)", "-0.69 (-1.10 to -0.29)").0, 0);
+        for level in [90, 99] {
+            let t = Table {
+                headers: vec![format!("HR ({level}% CI)")],
+                rows: vec![vec!["0.69 (1.10 to 1.29)".into()]],
+                ..Default::default()
+            };
+            assert_eq!(
+                scan_table(&t).1[0].evidence["confidence_percent"].as_f64(),
+                Some(level as f64)
+            );
+        }
+        let invalid = scan("Trait|Cases (n=20)", "A|21 (105%)");
+        assert_eq!(invalid.0, 0);
+        assert_eq!(invalid.1, ["table_percentage_invalid"]);
+        let t = Table {
+            headers: vec!["Trait".into(), "Cases (n=20)".into()],
+            rows: vec![vec!["A".into(), "12 (40%)".into()]; 5],
+            ..Default::default()
+        };
+        assert_eq!(scan_table(&t).1[0].evidence["discrepancies"], 5);
+    }
 
     fn scan(headers: &str, row: &str) -> (usize, Vec<String>) {
         let split = |s: &str| s.split('|').map(str::to_owned).collect::<Vec<_>>();
