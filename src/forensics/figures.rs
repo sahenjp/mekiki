@@ -8,6 +8,47 @@ use image::{DynamicImage, ImageReader, Limits, RgbImage, imageops};
 use std::io::Cursor;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+const MAX_PIXELS: usize = 16 * 1024 * 1024;
+const BATCH_BYTES: usize = 1024 * 1024 * 1024;
+thread_local! {
+    // Nested PDF jobs must charge the same budget as the enclosing corpus.
+    static BUDGET: std::cell::RefCell<Option<std::sync::Arc<AtomicUsize>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn reserve_bytes(bytes: usize) -> Option<()> {
+    if bytes > BATCH_BYTES {
+        return None;
+    }
+    BUDGET.with_borrow(|budget| {
+        if let Some(left) = budget {
+            let mut current = left.load(Ordering::Relaxed);
+            loop {
+                match left.compare_exchange_weak(
+                    current,
+                    current.checked_sub(bytes)?,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => current = actual,
+                }
+            }
+        }
+        Some(())
+    })
+}
+
+fn pixels(width: u32, height: u32) -> Option<usize> {
+    let n = (width as usize).checked_mul(height as usize)?;
+    (width.min(height) >= MIN_SIDE && width.max(height) <= 20000 && n <= MAX_PIXELS).then_some(n)
+}
+
+pub(crate) fn reserve_image(width: u32, height: u32) -> Option<()> {
+    // Include high bit depth input, compositing and working copies.
+    reserve_bytes(pixels(width, height)?.checked_mul(24)?)
+}
+
 const MAX_SIDE: u32 = 1600;
 const MIN_SIDE: u32 = 48;
 const MAX_KEYPOINTS: usize = 2500;
@@ -203,36 +244,62 @@ impl Figure {
 
     /// Decodes raster bytes, or returns `None` for unsupported or tiny images.
     pub fn decode(label: &str, bytes: &[u8]) -> Option<Self> {
-        let mut reader = ImageReader::new(Cursor::new(bytes))
-            .with_guessed_format()
-            .ok()?;
-        let mut limits = Limits::default();
-        limits.max_image_width = Some(20_000);
-        limits.max_image_height = Some(20_000);
-        limits.max_alloc = Some(256 * 1024 * 1024);
-        reader.limits(limits);
-        Self::from_image(label, reader.decode().ok()?)
+        Self::decode_checked(label, bytes, None)
+    }
+
+    pub(crate) fn decode_checked(
+        label: &str,
+        bytes: &[u8],
+        expected: Option<(u32, u32)>,
+    ) -> Option<Self> {
+        let reader = || {
+            let mut reader = ImageReader::new(Cursor::new(bytes))
+                .with_guessed_format()
+                .ok()?;
+            let mut limits = Limits::default();
+            limits.max_image_width = Some(20000);
+            limits.max_image_height = Some(20000);
+            limits.max_alloc = Some(256 * 1024 * 1024);
+            reader.limits(limits);
+            Some(reader)
+        };
+        let dims = reader()?.into_dimensions().ok()?;
+        if expected.is_some_and(|e| e != dims) {
+            return None;
+        }
+        reserve_image(dims.0, dims.1)?;
+        let image = reader()?.decode().ok()?;
+        if (image.width(), image.height()) != dims {
+            return None;
+        }
+        Self::from_image(label, image)
     }
 
     pub(crate) fn from_image(label: &str, image: DynamicImage) -> Option<Self> {
         let (width, height) = (image.width(), image.height());
-        if width.min(height) < MIN_SIDE {
-            return None;
-        }
+        pixels(width, height)?;
+        let rgb = if image.color().has_alpha() {
+            let rgba = image.into_rgba8();
+            RgbImage::from_fn(width, height, |x, y| {
+                let [r, g, b, a] = rgba.get_pixel(x, y).0.map(u32::from);
+                image::Rgb([r, g, b].map(|v| ((v * a + 255 * (255 - a) + 127) / 255) as u8))
+            })
+        } else {
+            image.into_rgb8()
+        };
         let long = width.max(height);
         let (scale, rgb) = if long > MAX_SIDE {
             let scale = MAX_SIDE as f32 / long as f32;
             let size = |v: u32| ((v as f32 * scale).round() as u32).max(1);
-            let small = image.to_rgb8();
             let small = imageops::resize(
-                &small,
+                &rgb,
                 size(width),
                 size(height),
                 imageops::FilterType::Triangle,
             );
             (scale, small)
         } else {
-            (1.0, image.to_rgb8())
+            (1.0, rgb)
         };
         if rgb.width().min(rgb.height()) < 32 {
             return None;
@@ -668,14 +735,19 @@ fn match_keypoints(
         let distance = |score: f32| (2.0 - 2.0 * score).max(0.0).sqrt();
         let reference = distance(best[2].0.max(-1.0));
         for &(score, j) in &best[..2] {
-            if j != usize::MAX
-                && distance(score) < RATIO * reference
-                && distance(score) < 0.75
-                && (!same || i < j)
-            {
-                matches.push((i, j));
+            if j != usize::MAX && distance(score) < RATIO * reference && distance(score) < 0.75 {
+                let q = &right[j];
+                matches.push(if same && (p.y, p.x) > (q.y, q.x) {
+                    (j, i)
+                } else {
+                    (i, j)
+                });
             }
         }
+    }
+    if same {
+        let mut seen = std::collections::HashSet::new();
+        matches.retain(|pair| seen.insert(*pair));
     }
     matches
 }
@@ -691,6 +763,23 @@ struct Reuse {
     grain: f32,
     /// Working-pixel bounds in the first figure.
     bounds: [f32; 4],
+}
+
+fn accept_refit(
+    best: &mut (Similarity, Vec<usize>),
+    fitted: Similarity,
+    inliers_of: impl Fn(&Similarity) -> Vec<usize>,
+) -> bool {
+    if !(0.2..5.0).contains(&fitted.scale()) {
+        return false;
+    }
+    let indices = inliers_of(&fitted);
+    if indices.len() < best.1.len().max(MIN_INLIERS) {
+        return false;
+    }
+    let changed = indices != best.1;
+    *best = (fitted, indices);
+    changed
 }
 
 fn find_reuse(a: &Figure, b: &Figure, same: bool, cap: usize) -> Vec<Reuse> {
@@ -726,30 +815,26 @@ fn find_reuse(a: &Figure, b: &Figure, same: bool, cap: usize) -> Vec<Reuse> {
                     Similarity::from_pair(&a.keypoints[i], &b.keypoints[j], mirror)
                 })
                 .filter(|t| (0.2..5.0).contains(&t.scale()))
-                .map(|t| inliers_of(&t))
-                .max_by_key(Vec::len);
-            let Some(mut inliers) = best.filter(|i| i.len() >= 3) else {
+                .map(|t| (t, inliers_of(&t)))
+                .max_by_key(|(_, indices)| indices.len());
+            let Some(mut best) = best.filter(|(_, i)| i.len() >= MIN_INLIERS) else {
                 break;
             };
-            let mut transform = None;
             for _ in 0..3 {
-                let pairs: Vec<_> = inliers
+                let pairs: Vec<_> = best
+                    .1
                     .iter()
                     .map(|&m| (&a.keypoints[matches[m].0], &b.keypoints[matches[m].1]))
                     .collect();
                 let Some(fitted) = Similarity::fit(&pairs, mirror) else {
                     break;
                 };
-                transform = Some(fitted);
-                let next = inliers_of(&fitted);
-                if next.len() <= inliers.len() {
+                if !accept_refit(&mut best, fitted, inliers_of) {
                     break;
                 }
-                inliers = next;
             }
-            if let Some(transform) = transform
-                && inliers.len() >= MIN_INLIERS
-                && (0.2..5.0).contains(&transform.scale())
+            let (transform, inliers) = best;
+            if (0.2..5.0).contains(&transform.scale())
                 && let Some(reuse) = verify(a, b, &transform, &inliers, &matches, same)
                 && !found.iter().any(|f| duplicates(f, &reuse, same))
             {
@@ -1068,7 +1153,7 @@ pub(crate) fn limit_finding() -> ForensicFinding {
         category: "image_forensics".to_owned(),
         severity: ForensicSeverity::Low,
         location: "figures".to_owned(),
-        detail: format!("Only the first {MAX_FIGURES} figures were compared."),
+        detail: format!("Figure comparison was incomplete (limit {MAX_FIGURES} figures)."),
         evidence: serde_json::json!({ "limit": MAX_FIGURES }),
         remediation: "Split the material and scrutinize the parts separately.".to_owned(),
     }
@@ -1094,6 +1179,7 @@ pub fn compare(figures: &[Figure]) -> Comparison {
             .map(|reuse| (i, j, report(a, b, i == j, reuse)))
             .collect::<Vec<_>>()
     });
+    let limited = limited || results.len() != pairs.len();
     Comparison {
         findings: results.into_iter().flatten().collect(),
         compared: figures.len(),
@@ -1101,30 +1187,47 @@ pub fn compare(figures: &[Figure]) -> Comparison {
     }
 }
 
-/// Runs indexed jobs on all cores and returns results in index order.
+/// Returns successful jobs in index order with bounded decode concurrency.
 pub(crate) fn parallel<T: Send>(count: usize, job: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    let workers = std::thread::available_parallelism()
-        .map_or(1, usize::from)
-        .min(count.max(1));
+    let inherited = BUDGET.with_borrow(Clone::clone);
+    let workers = if inherited.is_some() {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(count)
+            .min(4)
+    };
+    let budget = inherited.unwrap_or_else(|| std::sync::Arc::new(AtomicUsize::new(BATCH_BYTES)));
     let next = AtomicUsize::new(0);
     let mut results: Vec<(usize, T)> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
-            .map(|_| {
-                scope.spawn(|| {
-                    let mut local = Vec::new();
-                    loop {
-                        let index = next.fetch_add(1, Ordering::Relaxed);
-                        if index >= count {
-                            return local;
+            .filter_map(|_| {
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, || {
+                        BUDGET.set(Some(budget.clone()));
+                        let mut local = Vec::new();
+                        loop {
+                            let index = next.fetch_add(1, Ordering::Relaxed);
+                            if index >= count {
+                                return local;
+                            }
+                            if let Ok(result) =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    job(index)
+                                }))
+                            {
+                                local.push((index, result));
+                            }
                         }
-                        local.push((index, job(index)));
-                    }
-                })
+                    })
+                    .ok()
             })
             .collect();
         handles
             .into_iter()
-            .flat_map(|h| h.join().expect("figure worker panicked"))
+            .filter_map(|h| h.join().ok())
+            .flatten()
             .collect()
     });
     results.sort_by_key(|(index, _)| *index);
@@ -1257,6 +1360,80 @@ mod tests {
             let (x, y) = t.inverse().apply(x, y);
             assert!((x - 31.0).abs() < 1e-3 && (y - 17.0).abs() < 1e-3);
         }
+    }
+
+    #[test]
+    fn composites_transparent_textures_before_matching() {
+        let hidden = panel(180, 180, 4, |x, y| (x, y));
+        let rgba = image::RgbaImage::from_fn(180, 180, |x, y| {
+            let [r, g, b] = hidden.get_pixel(x, y).0;
+            image::Rgba([r, g, b, 0])
+        });
+        let a = Figure::from_image("a", DynamicImage::ImageRgba8(rgba)).unwrap();
+        assert!(a.gray.px.iter().all(|&v| v == 255));
+        assert!(rules(&[a, figure("b", hidden)]).is_empty());
+        let la = image::GrayAlphaImage::from_pixel(64, 64, image::LumaA([0, 128]));
+        let f = Figure::from_image("la", DynamicImage::ImageLumaA8(la)).unwrap();
+        assert_eq!(f.color.get_pixel(0, 0).0, [127; 3]);
+    }
+
+    #[test]
+    fn canonicalizes_matches_independently_of_descriptor_order() {
+        let mut f = figure("f", RgbImage::new(120, 120));
+        f.keypoints.clear();
+        for i in 0..MIN_INLIERS {
+            let mut descriptor = [0.; DESCRIPTOR];
+            descriptor[i] = 1.;
+            for side in [i % 2, 1 - i % 2] {
+                f.keypoints.push(Keypoint {
+                    x: 10. + 70. * side as f32,
+                    y: 10. + 15. * i as f32,
+                    size: 2.,
+                    angle: 0.,
+                    descriptor: Box::new(descriptor),
+                });
+            }
+        }
+        let matches = match_keypoints(&f, &f, true, false, 100);
+        assert_eq!(matches.len(), MIN_INLIERS);
+        assert!(
+            matches
+                .iter()
+                .all(|&(i, j)| f.keypoints[j].x - f.keypoints[i].x == 70.)
+        );
+    }
+
+    #[test]
+    fn refit_commits_only_consistent_support() {
+        let t = Similarity {
+            a: 1.,
+            b: 0.,
+            tx: 0.,
+            ty: 0.,
+            mirror: false,
+        };
+        let mut best = (t, vec![0, 1, 2, 3, 4]);
+        let candidate = Similarity { tx: 1., ..t };
+        assert!(!accept_refit(&mut best, candidate, |_| vec![1, 2, 3, 4]));
+        assert_eq!(best.0.tx, 0.);
+        assert_eq!(best.1, [0, 1, 2, 3, 4]);
+        assert!(accept_refit(&mut best, candidate, |_| vec![1, 2, 3, 4, 5]));
+        assert_eq!(best.0.tx, 1.);
+        assert_eq!(best.1, [1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn nested_workers_share_budget_and_recover_from_failure() {
+        assert!(reserve_image(16000, 16000).is_none());
+        let results = parallel(8, |_| {
+            parallel(1, |_| reserve_bytes(BATCH_BYTES / 4).is_some())
+        });
+        assert_eq!(results.into_iter().flatten().filter(|v| *v).count(), 4);
+        let jobs = parallel(3, |i| {
+            assert_ne!(i, 1);
+            i
+        });
+        assert_eq!(jobs, [0, 2]);
     }
 
     #[test]
