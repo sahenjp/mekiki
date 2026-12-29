@@ -89,6 +89,9 @@ $ mekiki scrutinize ./panel.png --kind image
 $ mekiki scrutinize ./article.nxml --kind jats --profile paper
 $ mekiki scrutinize ./article.nxml --gencode transcripts.fa.gz --json
 $ mekiki scrutinize ./supplement --json --sarif figures.sarif --fail-on high
+$ mekiki scrutinize ./checkpoint.pt --kind model
+$ mekiki scrutinize ./model.gguf --kind model
+$ mekiki scrutinize ./release/app --kind binary --profile supply-chain
 $ mekiki scrutinize https://arxiv.org/abs/1706.03762
 $ mekiki scrutinize ./analysis.py --kind code
 ```
@@ -100,16 +103,18 @@ $ mekiki scrutinize ./analysis.py --kind code
 - **JATS XML**。`.xml` と `.nxml` の論文では、表の件数と割合、比の推定値と信頼区間・p 値の整合性を調べます。試薬の検査ではプライマーペア、二本鎖、標的ラベルの矛盾を報告します。手元の論文 1 件に限り、`--gencode PATH` で GENCODE の転写産物 FASTA (非圧縮または `.gz`) とも照合できます。
 - **図と PDF**。ラスター画像内や PDF の埋め込み画像間で、回転・拡大縮小・反転を含む領域の再利用を探します。正当な再利用かどうかは元のパネルで確認してください。PDF ではアクション、埋め込みファイル、増分更新、隠れた文字や覆われた文字、グラフの線の再利用も調べます。
 - **データとコード**。CSV/TSV の列のパターン、XLSX の非表示シート、数式、キャッシュ値、外部参照を確認します。コードや生成文では合成データの疑い、指示文や秘密情報の混入を調べます。識別子は `extracted_refs` からたどれます。
+- **ML モデル重み (`--kind model`)**。Python やネイティブコードを実行せずに Pickle (proto 0-5) と PyTorch ZIP (`.pt`/`.pth`/`.ckpt`) のオペコードを静的解析して RCE コール (`os.system`、`subprocess`、`eval` 等) や ZIP パストラバーサルを検知します。Safetensors のテンソル境界外・重複・末尾ペイロード、GGUF `tokenizer.chat_template` の Jinja2 SSTI 脱出ガジェットも検査します。
+- **ネイティブバイナリ・WASM (`--kind binary`)**。ELF (32/64)、PE/COFF、Mach-O (単体・Fat)、WebAssembly を無実行で解析します。NX/PIE/RELRO/ASLR/RWX ハードニング、セクション Shannon エントロピーとパッカー名、末尾オーバーレイ・ポリグロット、単一バイト XOR 難読化 IOC、WASI 危険インポート、埋め込み秘密情報・プロンプトインジェクションを調べます。`--kind auto` は拡張子に加えて先頭マジックバイトでも自動判定します。
 
 #### ディレクトリと出力
 
 一般のディレクトリでは `CorpusReport` を返します。ファイル内の所見は `files`、ラスター画像や PDF をまたぐ一致は `cross_file.findings`、検査できなかった項目は `files_skipped` で確認します。シンボリックリンクとドットで始まる名前は対象外です。上限は候補 2,000 件、深さ 6、1 ファイル 16 MiB、比較 1 回あたり図 400 点です。Imozuru の目印があれば、次の専用モードが優先されます。
 
-`--profile general` (既定) は全件を残します。`--profile paper` は `secret_exposure` だけを除きます。`--profile supply-chain` は指示文の混入、秘密情報、一部の PDF の安全性および検査未完了に関する所見を残します。除外件数は規則ごとに `suppressed_findings` に記録されます。除外で警告や失敗が `Pass` に変わることはありません。
+`--profile general` (既定) は全件を残します。`--profile paper` は `secret_exposure` だけを除きます。`--profile supply-chain` は指示文の混入、秘密情報、バイナリ・ML モデル成果物の所見、および一部の PDF の安全性・検査未完了に関する所見を残します。除外件数は規則ごとに `suppressed_findings` に記録されます。除外で警告や失敗が `Pass` に変わることはありません。
 
 JSON の所見には `rule_id`、`category`、`severity` (`Info`、`Low`、`Medium`、`High`、`Critical`)、`location`、`detail`、`evidence`、`remediation` が含まれます。`--fail-on` (既定 `high`) 以上の所見が残れば終了コードは 2 です。終了コードが 0 でも判定と検査対象外のファイルを確認してください。`--sarif` は SARIF 2.1.0 を出力し、所見ごとのハッシュを `partialFingerprints["mekikiForensic/v1"]` に記録します。ハッシュの入力と対応拡張子は [SCHEMA.md](SCHEMA.md) を参照してください。
 
-MCP の `oss_scrutinize_artifact` はインラインの `content` (最大 700 KiB) のみを受け付けます。XML には `kind: "jats"`、エンコードしたラスター画像には `kind: "image_base64"` を使います。この検査でパス、URL、`--gencode` を指定できるのは CLI だけです。
+MCP の `oss_scrutinize_artifact` はインラインの `content` (最大 700 KiB) のみを受け付けます。XML には `kind: "jats"`、エンコードしたラスター画像・バイナリ・ML モデルには `kind: "image_base64"` / `"binary_base64"` / `"model_base64"` を使います。この検査でパス、URL、`--gencode` を指定できるのは CLI だけです。
 
 #### `imozuru` の調査ディレクトリを一括検査
 

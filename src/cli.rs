@@ -30,7 +30,7 @@ use std::time::Duration;
 #[command(
     name = "mekiki",
     version,
-    about = "Read-only OSS discovery, comparison, inspection, and verification"
+    about = "Read-only verification and forensic scrutiny engine for OSS, papers, AI models, skills, advisories, and binaries"
 )]
 pub struct Cli {
     #[arg(long, global = true, value_parser = parse_privacy)]
@@ -174,7 +174,7 @@ pub enum Command {
     /// Checks a local artifact offline or extracts a public page via RustCrawl.
     Scrutinize {
         target: String,
-        #[arg(long,default_value="auto",value_parser=["auto","text","jats","csv","xlsx","pdf","code","image","url"])]
+        #[arg(long,default_value="auto",value_parser=["auto","text","jats","csv","xlsx","pdf","code","image","binary","model","url"])]
         kind: String,
         #[arg(long,default_value="general",value_parser=["general","paper","supply-chain"])]
         profile: String,
@@ -2180,9 +2180,13 @@ fn local_artifact(
             "xlsx" => "xlsx",
             "pdf" => "pdf",
             "png" | "jpg" | "jpeg" | "tif" | "tiff" | "gif" | "bmp" | "webp" => "image",
+            "wasm" | "elf" | "so" | "dll" | "exe" | "dylib" => "binary",
+            "pkl" | "pickle" | "pt" | "pth" | "ckpt" | "safetensors" | "gguf" => "model",
             "csv" | "tsv" => "csv",
             "xml" | "nxml" => "xml",
             "py" | "r" | "jl" => "code",
+            _ if forensics::binary::detect_binary_format(&bytes).is_some() => "binary",
+            _ if forensics::ml_artifact::detect_model_format(&source, &bytes).is_some() => "model",
             _ => "text",
         }
     } else {
@@ -2192,6 +2196,8 @@ fn local_artifact(
         "pdf" => forensics::scrutinize_pdf_bytes(&source, &bytes),
         "image" => forensics::scrutinize_image_bytes(&source, &bytes),
         "xlsx" => forensics::scrutinize_xlsx_bytes(&source, &bytes),
+        "binary" => forensics::scrutinize_binary_bytes(&source, &bytes),
+        "model" => forensics::scrutinize_model_bytes(&source, &bytes),
         _ => {
             let text = std::str::from_utf8(&bytes).map_err(|_| "Expected UTF-8 text")?;
             // Only articles get the JATS parser; it would skip other XML's text.

@@ -1,7 +1,7 @@
 {
   "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
   "name": "mekiki",
-  "description": "Privacy-first open-source package and repository search",
+  "description": "Read-only verification and forensic scrutiny for packages, papers, AI models, agent skills, advisories, and binaries",
   "owner": {
     "name": "sahenjp",
     "url": "https://github.com/sahenjp"
@@ -10,8 +10,8 @@
     {
       "name": "mekiki",
       "source": "./",
-      "description": "Read-only OSS discovery, comparison, inspection, and anti-slopsquatting verification for packages and repositories.",
-      "version": "2026.12.10",
+      "description": "Read-only verification and forensic scrutiny for packages, papers, AI models, agent skills, advisories, and native binaries.",
+      "version": "2026.12.11",
       "license": "MIT",
       "repository": "https://github.com/sahenjp/mekiki",
       "homepage": "https://github.com/sahenjp/mekiki"

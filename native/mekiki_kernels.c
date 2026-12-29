@@ -14,7 +14,7 @@
 #pragma STDC FP_CONTRACT OFF
 #endif
 
-#if defined(__AVX2__)
+#if defined(__AVX2__) || defined(__SSE4_2__)
 #include <immintrin.h>
 #elif defined(__ARM_NEON)
 #include <arm_neon.h>
@@ -265,4 +265,142 @@ int mekiki_c_is_linear_ramp(const double *xs, size_t len, double rel_tol) {
         if (!isfinite(diff) || fabs(diff - d) > limit) return 0;
     }
     return 1;
+}
+
+uint32_t mekiki_c_crc32c(const uint8_t *data, size_t len) {
+    if (!data || !len) return 0u;
+    uint32_t crc = UINT32_C(0xFFFFFFFF);
+#if defined(__SSE4_2__)
+#if defined(__x86_64__) || defined(_M_X64)
+    uint64_t acc = crc;
+    while (len >= 8) {
+        uint64_t word;
+        memcpy(&word, data, sizeof(word));
+        acc = _mm_crc32_u64(acc, word);
+        data += 8;
+        len -= 8;
+    }
+    crc = (uint32_t)acc;
+#endif
+    while (len--) {
+        crc = _mm_crc32_u8(crc, *data++);
+    }
+#else
+    while (len--) {
+        crc ^= (uint32_t)(*data++);
+        for (int k = 0; k < 8; ++k) {
+            crc = (crc >> 1) ^ (UINT32_C(0x82F63B78) & (0u - (crc & 1u)));
+        }
+    }
+#endif
+    return ~crc;
+}
+
+size_t mekiki_c_count_ascii_printable(const uint8_t *data, size_t len) {
+    if (!data) return 0;
+    size_t count = 0;
+#if defined(__AVX2__)
+    const __m256i lo = _mm256_set1_epi8(31);
+    const __m256i hi = _mm256_set1_epi8(127);
+    const __m256i tab = _mm256_set1_epi8(9);
+    const __m256i lf = _mm256_set1_epi8(10);
+    const __m256i cr = _mm256_set1_epi8(13);
+    while (len >= 32) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)data);
+        __m256i range = _mm256_and_si256(_mm256_cmpgt_epi8(v, lo), _mm256_cmpgt_epi8(hi, v));
+        __m256i ws = _mm256_or_si256(_mm256_cmpeq_epi8(v, tab),
+                                     _mm256_or_si256(_mm256_cmpeq_epi8(v, lf),
+                                                     _mm256_cmpeq_epi8(v, cr)));
+        uint32_t mask = (uint32_t)_mm256_movemask_epi8(_mm256_or_si256(range, ws));
+        count += mekiki_c_hamming64(mask, 0);
+        data += 32;
+        len -= 32;
+    }
+#elif defined(__ARM_NEON)
+    const uint8x16_t lo = vdupq_n_u8(32);
+    const uint8x16_t hi = vdupq_n_u8(126);
+    const uint8x16_t tab = vdupq_n_u8(9);
+    const uint8x16_t lf = vdupq_n_u8(10);
+    const uint8x16_t cr = vdupq_n_u8(13);
+    while (len >= 16) {
+        uint8x16_t v = vld1q_u8(data);
+        uint8x16_t range = vandq_u8(vcgeq_u8(v, lo), vcleq_u8(v, hi));
+        uint8x16_t ws = vorrq_u8(vceqq_u8(v, tab), vorrq_u8(vceqq_u8(v, lf), vceqq_u8(v, cr)));
+        uint8x16_t hits = vshrq_n_u8(vorrq_u8(range, ws), 7);
+        uint64x2_t sums = vpaddlq_u32(vpaddlq_u16(vpaddlq_u8(hits)));
+        count += (size_t)(vgetq_lane_u64(sums, 0) + vgetq_lane_u64(sums, 1));
+        data += 16;
+        len -= 16;
+    }
+#endif
+    while (len--) {
+        uint8_t b = *data++;
+        count += (size_t)((b >= 32 && b <= 126) || b == 9 || b == 10 || b == 13);
+    }
+    return count;
+}
+
+int mekiki_c_xor_find_bytes(const uint8_t *haystack, size_t hlen,
+                            const uint8_t *needle, size_t nlen, uint8_t key,
+                            size_t *out_pos) {
+    if (!out_pos) return 0;
+    if (!nlen) {
+        *out_pos = 0;
+        return 1;
+    }
+    if (!haystack || !needle || nlen > hlen) return 0;
+
+    const size_t starts = hlen - nlen + 1;
+    const uint8_t first = (uint8_t)(needle[0] ^ key);
+    const uint8_t last = (uint8_t)(needle[nlen - 1] ^ key);
+    size_t pos = 0;
+    while (pos < starts) {
+        const uint8_t *hit = memchr(haystack + pos, first, starts - pos);
+        if (!hit) return 0;
+        pos = (size_t)(hit - haystack);
+        if (hit[nlen - 1] == last) {
+            size_t j = 1;
+            while (j + 1 < nlen && (uint8_t)(hit[j] ^ key) == needle[j]) ++j;
+            if (j + 1 >= nlen) {
+                *out_pos = pos;
+                return 1;
+            }
+        }
+        ++pos;
+    }
+    return 0;
+}
+
+void mekiki_c_byte_histogram256(const uint8_t *data, size_t len, uint64_t out_hist[256]) {
+    if (!out_hist) return;
+    memset(out_hist, 0, sizeof(uint64_t) * 256);
+    if (!data) return;
+    while (len >= 4) {
+        out_hist[data[0]]++;
+        out_hist[data[1]]++;
+        out_hist[data[2]]++;
+        out_hist[data[3]]++;
+        data += 4;
+        len -= 4;
+    }
+    while (len--) {
+        out_hist[*data++]++;
+    }
+}
+
+double mekiki_c_shannon_entropy_bits(const uint8_t *data, size_t len) {
+    if (!data || !len) return 0.0;
+    uint64_t hist[256];
+    mekiki_c_byte_histogram256(data, len, hist);
+    double n = (double)len;
+    compensated_sum entropy = {0.0, 0.0};
+    for (size_t i = 0; i < 256; ++i) {
+        if (hist[i] == 0) continue;
+        double p = (double)hist[i] / n;
+        add_term(&entropy, -p * log2(p));
+    }
+    double total = entropy.sum + entropy.correction;
+    if (total < 0.0) return 0.0;
+    if (total > 8.0) return 8.0;
+    return total;
 }

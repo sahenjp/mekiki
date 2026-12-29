@@ -161,8 +161,8 @@ The engine workflow lives in `src/engine/verify.rs`; manifest parsing and the re
 
 ### `scrutinize` (`src/engine/scrutinize.rs`)
 
-1. `src/cli.rs` checks for an Imozuru topic first (any of `sources`, `map.md`, `extracts.json`, `digest.json`), then a generic directory, then an HTTP(S) target or `--kind url`. For a local file it uses the explicit kind or maps the extension to `pdf`, `image`, `xlsx`, `csv`, `jats` or `code`, falling back to `text`.
-2. MCP dispatches only inline `content` via `scrutinize_artifact_inline`. The caller supplies the kind. Binary kinds `pdf_base64`, `xlsx_base64` and `image_base64` are decoded before analysis.
+1. `src/cli.rs` checks for an Imozuru topic first (any of `sources`, `map.md`, `extracts.json`, `digest.json`), then a generic directory, then an HTTP(S) target or `--kind url`. For a local file it uses the explicit kind or maps the extension and header magic bytes to `pdf`, `image`, `xlsx`, `binary`, `model`, `csv`, `jats` or `code`, falling back to `text`.
+2. MCP dispatches only inline `content` via `scrutinize_artifact_inline`. The caller supplies the kind. Encoded kinds `pdf_base64`, `xlsx_base64`, `image_base64`, `binary_base64` and `model_base64` are decoded before analysis.
 3. `src/forensics/mod.rs` builds each report with a SHA-256 digest, checks, findings, extracted references and separate statistics, reagent and formula counters. The selected profile filters findings and recomputes the capped score and verdict. Suppressed rules are counted and a previous non-pass cannot become `Pass`.
 4. `corpus.rs` combines file results with cross-file figure matches. `src/imozuru.rs` separately checks saved quotes against sources. The CLI can cross-check topic identifiers online unless privacy is `offline`.
 
@@ -188,6 +188,8 @@ File analysis runs offline. The following modules share `ForensicFinding` and th
 | `closure.rs` | Use printed precision to check ratio intervals and p-values, AUC bounds, I2 and F1 |
 | `tables.rs` | Check labelled JATS rows for ratio, confidence interval, p-value and count/percentage consistency |
 | `jats.rs` | Extract article prose and tables, expand merged cells within a grid budget and track incomplete analysis |
+| `binary.rs` | Inspect ELF, PE, Mach-O (single and universal/Fat), and WebAssembly binaries offline for hardening, section entropy, overlays, WASI imports, and XOR-obfuscated IOCs |
+| `ml_artifact.rs` | Inspect Pickle (protocols 0-5), PyTorch ZIP checkpoints, Safetensors, and GGUF v2/v3 offline for code-execution gadgets, offset overlaps, trailing payloads, and Jinja2 chat-template SSTI |
 | `spreadsheet.rs` | Check aligned CSV/TSV columns and inspect bounded XLSX archives for hidden structures, formulas and cached values |
 | `reagents.rs` | Check oligonucleotides and labels in JATS prose and tables. A single local article can also use `--gencode` with a plain or gzipped transcript FASTA |
 | `code_llm.rs` | Scan code for synthetic output patterns, flag leaked instructions and secrets, and extract identifiers |

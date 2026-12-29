@@ -52,6 +52,143 @@ pub fn hamming64(a: u64, b: u64) -> u32 {
     hamming64_scalar(a, b)
 }
 
+const CRC32C_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            crc = (crc >> 1) ^ (0x82f6_3b78 & 0u32.wrapping_sub(crc & 1));
+            k += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
+/// Computes Castagnoli CRC-32C using the scalar lookup table.
+pub fn crc32c_scalar(data: &[u8]) -> u32 {
+    if data.is_empty() {
+        return 0;
+    }
+    let mut crc = u32::MAX;
+    for &b in data {
+        crc = (crc >> 8) ^ CRC32C_TABLE[((crc ^ u32::from(b)) & 0xff) as usize];
+    }
+    !crc
+}
+
+/// Computes Castagnoli CRC-32C with x86_64 SSE4.2 inline assembly when available.
+pub fn crc32c(data: &[u8]) -> u32 {
+    if data.is_empty() {
+        return 0;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("sse4.2") {
+        // SAFETY: SSE4.2 was detected at runtime.
+        return unsafe { crc32c_x86_asm(data) };
+    }
+    crc32c_scalar(data)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.2")]
+unsafe fn crc32c_x86_asm(data: &[u8]) -> u32 {
+    let mut acc = u64::from(u32::MAX);
+    let (chunks, tail) = data.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_le_bytes(*chunk);
+        // SAFETY: SSE4.2 is enabled on this function and operands are pure registers.
+        unsafe {
+            core::arch::asm!(
+                "crc32 {acc:r}, {word:r}",
+                acc = inout(reg) acc,
+                word = in(reg) word,
+                options(pure, nomem, nostack),
+            );
+        }
+    }
+    let mut crc = acc as u32;
+    for &byte in tail {
+        // SAFETY: SSE4.2 is enabled on this function and operands are pure registers.
+        unsafe {
+            core::arch::asm!(
+                "crc32 {crc:e}, {byte}",
+                crc = inout(reg) crc,
+                byte = in(reg_byte) byte,
+                options(pure, nomem, nostack),
+            );
+        }
+    }
+    !crc
+}
+
+pub fn count_ascii_printable_scalar(data: &[u8]) -> usize {
+    data.iter()
+        .filter(|&&b| matches!(b, 9 | 10 | 13 | 32..=126))
+        .count()
+}
+
+pub fn xor_find_bytes_scalar(haystack: &[u8], needle: &[u8], key: u8) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    if needle.len() > haystack.len() {
+        return None;
+    }
+    let first = needle[0] ^ key;
+    let last = needle[needle.len() - 1] ^ key;
+    let starts = haystack.len() - needle.len() + 1;
+    for pos in 0..starts {
+        if haystack[pos] == first
+            && haystack[pos + needle.len() - 1] == last
+            && haystack[pos..pos + needle.len()]
+                .iter()
+                .zip(needle)
+                .all(|(&h, &n)| (h ^ key) == n)
+        {
+            return Some(pos);
+        }
+    }
+    None
+}
+
+/// Counts occurrences of each byte value using a 4-way unrolled loop.
+pub fn byte_histogram256(data: &[u8]) -> [u64; 256] {
+    let mut hist = [0u64; 256];
+    let (chunks, tail) = data.as_chunks::<4>();
+    for c in chunks {
+        hist[usize::from(c[0])] += 1;
+        hist[usize::from(c[1])] += 1;
+        hist[usize::from(c[2])] += 1;
+        hist[usize::from(c[3])] += 1;
+    }
+    for &b in tail {
+        hist[usize::from(b)] += 1;
+    }
+    hist
+}
+
+/// Computes Shannon entropy in bits per byte in the range [0.0, 8.0].
+pub fn shannon_entropy_bits(data: &[u8]) -> f64 {
+    if data.is_empty() {
+        return 0.0;
+    }
+    let hist = byte_histogram256(data);
+    let n = data.len() as f64;
+    let mut entropy = Sum::default();
+    for &count in &hist {
+        if count == 0 {
+            continue;
+        }
+        let p = count as f64 / n;
+        entropy.add(-p * p.log2());
+    }
+    entropy.total().clamp(0.0, 8.0)
+}
+
 pub fn count_byte_scalar(data: &[u8], needle: u8) -> usize {
     data.iter().filter(|&&b| b == needle).count()
 }
@@ -99,10 +236,28 @@ pub fn count_byte(data: &[u8], needle: u8) -> usize {
     count_byte_scalar(data, needle)
 }
 
+pub fn count_ascii_printable(data: &[u8]) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    dispatch_x86!(count_printable, data);
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: The CPU supports NEON.
+        return unsafe { count_printable_neon(data) };
+    }
+    count_ascii_printable_scalar(data)
+}
+
 pub fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     #[cfg(target_arch = "x86_64")]
     dispatch_x86!(find, haystack, needle);
     find_bytes_scalar(haystack, needle)
+}
+
+/// Finds `needle` inside `haystack` XOR-decoded with `key` without allocating.
+pub fn xor_find_bytes(haystack: &[u8], needle: &[u8], key: u8) -> Option<usize> {
+    #[cfg(target_arch = "x86_64")]
+    dispatch_x86!(xor_find, haystack, needle, key);
+    xor_find_bytes_scalar(haystack, needle, key)
 }
 
 pub fn scan_byte_classes(data: &[u8]) -> ByteClasses {
@@ -126,13 +281,35 @@ unsafe fn count_neon(data: &[u8], needle: u8) -> usize {
     count + count_byte_scalar(tail, needle)
 }
 
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn count_printable_neon(data: &[u8]) -> usize {
+    use core::arch::aarch64::*;
+    let lo = vdupq_n_u8(32);
+    let hi = vdupq_n_u8(126);
+    let tab = vdupq_n_u8(9);
+    let lf = vdupq_n_u8(10);
+    let cr = vdupq_n_u8(13);
+    let (blocks, tail) = data.as_chunks::<16>();
+    let mut count = 0;
+    for block in blocks {
+        // SAFETY: Each block contains exactly 16 readable bytes.
+        let v = unsafe { vld1q_u8(block.as_ptr()) };
+        let range = vandq_u8(vcgeq_u8(v, lo), vcleq_u8(v, hi));
+        let ws = vorrq_u8(vceqq_u8(v, tab), vorrq_u8(vceqq_u8(v, lf), vceqq_u8(v, cr)));
+        count += vaddvq_u8(vshrq_n_u8::<7>(vorrq_u8(range, ws))) as usize;
+    }
+    count + count_ascii_printable_scalar(tail)
+}
+
 #[cfg(target_arch = "x86_64")]
 macro_rules! x86_kernels {
     ($module:ident, $feature:literal, $width:literal, $load:ident, $splat:ident,
-     $mask:ident, $eq:ident, $gt:ident) => {
+     $mask:ident, $eq:ident, $gt:ident, $and:ident, $or:ident) => {
         mod $module {
             use super::{
-                ByteClasses, count_byte_scalar, find_bytes_scalar, scan_byte_classes_scalar,
+                ByteClasses, count_ascii_printable_scalar, count_byte_scalar, find_bytes_scalar,
+                scan_byte_classes_scalar, xor_find_bytes_scalar,
             };
             use core::arch::x86_64::*;
 
@@ -147,6 +324,25 @@ macro_rules! x86_kernels {
                     count += $mask($eq(v, target)).count_ones() as usize;
                 }
                 count + count_byte_scalar(tail, needle)
+            }
+
+            #[target_feature(enable = $feature)]
+            pub(super) unsafe fn count_printable(data: &[u8]) -> usize {
+                let lo = $splat(31);
+                let hi = $splat(127);
+                let tab = $splat(9);
+                let lf = $splat(10);
+                let cr = $splat(13);
+                let (blocks, tail) = data.as_chunks::<$width>();
+                let mut count = 0;
+                for block in blocks {
+                    // SAFETY: Each block covers one unaligned vector load.
+                    let v = unsafe { $load(block.as_ptr().cast()) };
+                    let range = $and($gt(v, lo), $gt(hi, v));
+                    let ws = $or($eq(v, tab), $or($eq(v, lf), $eq(v, cr)));
+                    count += ($mask($or(range, ws)) as u32).count_ones() as usize;
+                }
+                count + count_ascii_printable_scalar(tail)
             }
 
             #[target_feature(enable = $feature)]
@@ -171,6 +367,41 @@ macro_rules! x86_kernels {
                 }
                 let offset = starts - tail.len();
                 find_bytes_scalar(&haystack[offset..], needle).map(|i| i + offset)
+            }
+
+            #[target_feature(enable = $feature)]
+            pub(super) unsafe fn xor_find(
+                haystack: &[u8],
+                needle: &[u8],
+                key: u8,
+            ) -> Option<usize> {
+                let Some(&first_plain) = needle.first() else {
+                    return Some(0);
+                };
+                let starts = haystack.len().checked_sub(needle.len())? + 1;
+                let first = first_plain ^ key;
+                let last = needle[needle.len() - 1] ^ key;
+                let target = $splat(first as i8);
+                let (blocks, tail) = haystack[..starts].as_chunks::<$width>();
+                for (index, block) in blocks.iter().enumerate() {
+                    // SAFETY: Every lane starts a complete needle-sized window.
+                    let v = unsafe { $load(block.as_ptr().cast()) };
+                    let mut hits = $mask($eq(v, target)) as u32;
+                    while hits != 0 {
+                        let pos = index * $width + hits.trailing_zeros() as usize;
+                        if haystack[pos + needle.len() - 1] == last
+                            && haystack[pos..pos + needle.len()]
+                                .iter()
+                                .zip(needle)
+                                .all(|(&h, &n)| (h ^ key) == n)
+                        {
+                            return Some(pos);
+                        }
+                        hits &= hits - 1;
+                    }
+                }
+                let offset = starts - tail.len();
+                xor_find_bytes_scalar(&haystack[offset..], needle, key).map(|i| i + offset)
             }
 
             #[target_feature(enable = $feature)]
@@ -211,7 +442,9 @@ x86_kernels!(
     _mm256_set1_epi8,
     _mm256_movemask_epi8,
     _mm256_cmpeq_epi8,
-    _mm256_cmpgt_epi8
+    _mm256_cmpgt_epi8,
+    _mm256_and_si256,
+    _mm256_or_si256
 );
 #[cfg(target_arch = "x86_64")]
 x86_kernels!(
@@ -222,7 +455,9 @@ x86_kernels!(
     _mm_set1_epi8,
     _mm_movemask_epi8,
     _mm_cmpeq_epi8,
-    _mm_cmpgt_epi8
+    _mm_cmpgt_epi8,
+    _mm_and_si128,
+    _mm_or_si128
 );
 
 #[derive(Default, Clone, Copy)]
@@ -446,22 +681,49 @@ mod tests {
     fn check_bytes(data: &[u8], needle: &[u8]) {
         let byte = needle.first().copied().unwrap_or(0);
         let count = count_byte_scalar(data, byte);
+        let printable = count_ascii_printable_scalar(data);
         let pos = find_bytes_scalar(data, needle);
+        let xor_pos = xor_find_bytes_scalar(data, needle, 0x5a);
+        let crc = crc32c_scalar(data);
         let flags = scan_byte_classes_scalar(data);
         assert_eq!(count_byte(data, byte), count);
+        assert_eq!(count_ascii_printable(data), printable);
         assert_eq!(find_bytes(data, needle), pos);
+        assert_eq!(xor_find_bytes(data, needle, 0x5a), xor_pos);
+        assert_eq!(crc32c(data), crc);
         assert_eq!(scan_byte_classes(data), flags);
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("sse2") {
             // SAFETY: Exercise SSE2 explicitly even on AVX2 hosts.
             unsafe {
                 assert_eq!(sse2::count(data, byte), count);
+                assert_eq!(sse2::count_printable(data), printable);
                 assert_eq!(sse2::find(data, needle), pos);
+                assert_eq!(sse2::xor_find(data, needle, 0x5a), xor_pos);
                 assert_eq!(sse2::scan(data), flags);
             }
         }
         #[cfg(feature = "native-c")]
-        native::check_bytes(data, needle, byte, count, pos, flags);
+        native::check_bytes(
+            data, needle, byte, count, printable, pos, xor_pos, crc, flags,
+        );
+    }
+
+    #[test]
+    fn crc32c_and_entropy_vectors() {
+        assert_eq!(crc32c(b""), 0);
+        assert_eq!(crc32c(b"123456789"), 0xe306_9283);
+        assert_eq!(crc32c_scalar(b"123456789"), 0xe306_9283);
+        assert_eq!(shannon_entropy_bits(b""), 0.0);
+        assert_eq!(shannon_entropy_bits(&[0x41; 1024]), 0.0);
+        let all_bytes: Vec<u8> = (0..=255).collect();
+        assert!((shannon_entropy_bits(&all_bytes) - 8.0).abs() < 1e-12);
+        let encoded: Vec<u8> = b"prefix http://evil.test/sh suffix"
+            .iter()
+            .map(|&b| b ^ 0x37)
+            .collect();
+        assert_eq!(xor_find_bytes(&encoded, b"http://", 0x37), Some(7));
+        assert_eq!(xor_find_bytes(&encoded, b"http://", 0x36), None);
     }
 
     #[test]
@@ -645,7 +907,9 @@ mod tests {
 
         unsafe extern "C" {
             fn mekiki_c_hamming64(a: u64, b: u64) -> u32;
+            fn mekiki_c_crc32c(data: *const u8, len: usize) -> u32;
             fn mekiki_c_count_byte(data: *const u8, len: usize, needle: u8) -> usize;
+            fn mekiki_c_count_ascii_printable(data: *const u8, len: usize) -> usize;
             fn mekiki_c_find_bytes(
                 haystack: *const u8,
                 hlen: usize,
@@ -653,7 +917,17 @@ mod tests {
                 nlen: usize,
                 out_pos: *mut usize,
             ) -> c_int;
+            fn mekiki_c_xor_find_bytes(
+                haystack: *const u8,
+                hlen: usize,
+                needle: *const u8,
+                nlen: usize,
+                key: u8,
+                out_pos: *mut usize,
+            ) -> c_int;
             fn mekiki_c_scan_byte_classes(data: *const u8, len: usize) -> u32;
+            fn mekiki_c_byte_histogram256(data: *const u8, len: usize, out_hist: *mut u64);
+            fn mekiki_c_shannon_entropy_bits(data: *const u8, len: usize) -> f64;
             fn mekiki_c_vec_moments(
                 xs: *const f64,
                 len: usize,
@@ -671,12 +945,16 @@ mod tests {
             assert_eq!(unsafe { mekiki_c_hamming64(x, y) }, hamming64_scalar(x, y));
         }
 
+        #[allow(clippy::too_many_arguments)]
         pub(super) fn check_bytes(
             data: &[u8],
             needle: &[u8],
             byte: u8,
             count: usize,
+            printable: usize,
             pos: Option<usize>,
+            xor_pos: Option<usize>,
+            crc: u32,
             flags: ByteClasses,
         ) {
             let mask = flags.has_nul as u32
@@ -684,9 +962,16 @@ mod tests {
                 | (flags.has_control as u32) << 2
                 | (flags.has_non_ascii as u32) << 3;
             let mut offset = usize::MAX;
-            // SAFETY: Each input slice lives through the call and offset is writable.
+            let mut xor_offset = usize::MAX;
+            let mut hist = [0u64; 256];
+            // SAFETY: Each input slice lives through the call and outputs are writable.
             unsafe {
                 assert_eq!(mekiki_c_count_byte(data.as_ptr(), data.len(), byte), count);
+                assert_eq!(
+                    mekiki_c_count_ascii_printable(data.as_ptr(), data.len()),
+                    printable
+                );
+                assert_eq!(mekiki_c_crc32c(data.as_ptr(), data.len()), crc);
                 assert_eq!(mekiki_c_scan_byte_classes(data.as_ptr(), data.len()), mask);
                 let ok = mekiki_c_find_bytes(
                     data.as_ptr(),
@@ -697,6 +982,20 @@ mod tests {
                 );
                 assert_eq!(ok, i32::from(pos.is_some()));
                 assert_eq!(offset, pos.unwrap_or(usize::MAX));
+                let xok = mekiki_c_xor_find_bytes(
+                    data.as_ptr(),
+                    data.len(),
+                    needle.as_ptr(),
+                    needle.len(),
+                    0x5a,
+                    &mut xor_offset,
+                );
+                assert_eq!(xok, i32::from(xor_pos.is_some()));
+                assert_eq!(xor_offset, xor_pos.unwrap_or(usize::MAX));
+                mekiki_c_byte_histogram256(data.as_ptr(), data.len(), hist.as_mut_ptr());
+                assert_eq!(hist, byte_histogram256(data));
+                let ent = mekiki_c_shannon_entropy_bits(data.as_ptr(), data.len());
+                assert!((ent - shannon_entropy_bits(data)).abs() < 1e-12);
             }
         }
 
@@ -764,12 +1063,28 @@ mod tests {
             let mut offset = 1;
             let mut hash = 1;
             let mut outputs = [1.0; 4];
+            let mut hist = [7u64; 256];
             let [mean, var, min, max] = &mut outputs;
             // SAFETY: The C API checks null pointers before accessing a buffer.
             unsafe {
+                assert_eq!(mekiki_c_crc32c(null(), 10), 0);
+                assert_eq!(mekiki_c_count_ascii_printable(null(), 10), 0);
+                assert_eq!(mekiki_c_shannon_entropy_bits(null(), 10), 0.0);
+                mekiki_c_byte_histogram256(null(), 10, hist.as_mut_ptr());
+                assert_eq!(hist, [0u64; 256]);
+                mekiki_c_byte_histogram256(null(), 10, null_mut());
                 assert_eq!(mekiki_c_find_bytes(null(), 0, null(), 0, &mut offset), 1);
                 assert_eq!(offset, 0);
                 assert_eq!(mekiki_c_find_bytes(null(), 0, null(), 0, null_mut()), 0);
+                assert_eq!(
+                    mekiki_c_xor_find_bytes(null(), 0, null(), 0, 0x5a, &mut offset),
+                    1
+                );
+                assert_eq!(offset, 0);
+                assert_eq!(
+                    mekiki_c_xor_find_bytes(null(), 0, null(), 0, 0x5a, null_mut()),
+                    0
+                );
                 assert_eq!(mekiki_c_vec_moments(null(), 3, mean, var, min, max), -1);
                 assert_eq!(mekiki_c_zscore_simhash64(null(), 3, &mut hash), -1);
                 assert_eq!(mekiki_c_is_linear_ramp(null(), 5, 0.0), 0);

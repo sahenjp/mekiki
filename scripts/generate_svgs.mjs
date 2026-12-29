@@ -1,6 +1,6 @@
 // mekiki brand SVG generator.
 //
-// Redraws the eight README images under docs/images/ (four GitHub Dark, four
+// Redraws the twelve README images under docs/images/ (six GitHub Dark, six
 // GitHub Light) as flat, terminal-grade
 // artwork in the pixel-ninja palette of assets/logo-light.png: solid fills,
 // razor-sharp 1px hairlines, crisp pixel emblems, and honest monospace
@@ -439,6 +439,125 @@ function featuresSvg(lang) {
   ]);
 }
 
+// --- forensics.svg / forensics.en.svg: multi-genre paper, model & binary ---
+
+const FORENSICS_TEXT = {
+  ja: {
+    aria: 'mekiki 多ジャンル精査: 論文撤回・PDF図再利用・Pickleモデル無実行検査・ELFバイナリ解析の実出力',
+    paperHint: '撤回済みの公開論文 (10.1371/journal.pone.0308947) を照合 + PDF 図再利用検出',
+    modelHint: 'オフライン無実行で ML 重み (Pickle/GGUF/Safetensors) と ELF/PE/WASM を解析',
+  },
+  en: {
+    aria: 'mekiki multi-genre forensics: real paper retraction and PDF figure reuse, zero-execution Pickle model check, and ELF binary scan',
+    paperHint: 'Verified retracted OA paper (10.1371/journal.pone.0308947) + offline PDF figure reuse',
+    modelHint: 'Offline zero-execution ML weights (Pickle/GGUF/Safetensors) and ELF/PE/WASM scrutiny',
+  },
+};
+
+function forensicsSvg(lang) {
+  const W = 880;
+  const H = 372;
+  const HEAD = 36;
+  const M = 28;
+  const s = FORENSICS_TEXT[lang];
+  const g = [];
+
+  g.push(el('rect', { x: 0.5, y: 0.5, width: W - 1, height: H - 1, rx: 8, fill: C.surface, stroke: C.hairline, 'stroke-width': 1 }));
+  g.push(el('g', { 'clip-path': 'url(#headclip)' }, [el('rect', { x: 0, y: 0, width: W, height: HEAD, fill: C.header })]));
+  g.push(el('line', { x1: 0.5, y1: HEAD + 0.5, x2: W - 0.5, y2: HEAD + 0.5, stroke: C.hairline, 'stroke-width': 1 }));
+  g.push(drawPixelArt({ x: 14, y: 11, scale: 2, grid: NINJA7, palette: PAL_NINJA7() }));
+  g.push(flowText(36, 23, 'mekiki paper / scrutinize', { size: 13, fill: C.text }));
+
+  // Section 1: Paper retraction + offline PDF figure reuse
+  g.push(flowText(M, 62, [{ t: `# ${s.paperHint}`, fill: C.dim }], { size: 13, mono: true }));
+  assertFits('forensics paper hint', M + measureText(`# ${s.paperHint}`, 13, true), W - M - 8);
+
+  const cmdPaper = 'mekiki paper 10.1371/journal.pone.0308947';
+  g.push(flowText(M, 88, [
+    { t: '$', fill: C.lime, weight: 700 },
+    { t: ` ${cmdPaper}`, fill: C.text },
+  ], { size: 14.5 }));
+  assertFits('cmd paper', M + measureText(`$ ${cmdPaper}`, 14.5, true), W - M - 8);
+
+  g.push(drawPixelArt({ x: M, y: 102, scale: 2, grid: XMARK, palette: PAL_X() }));
+  g.push(flowText(46, 112, [
+    { t: 'Fail (reject)', fill: C.red, weight: 700 },
+    { t: '  ', fill: C.dim },
+    { t: 'paper_retracted', fill: C.red },
+    { t: '  ', fill: C.dim },
+    { t: 'Crossref · OpenAlex · Europe PMC', fill: C.text2 },
+  ], { size: 14 }));
+
+  const cmdPdf = 'mekiki scrutinize PMC11432899.pdf --profile paper';
+  g.push(flowText(M, 142, [
+    { t: '$', fill: C.lime, weight: 700 },
+    { t: ` ${cmdPdf}`, fill: C.text },
+  ], { size: 14.5 }));
+  assertFits('cmd pdf', M + measureText(`$ ${cmdPdf}`, 14.5, true), W - M - 8);
+
+  g.push(flowText(46, 166, [
+    { t: 'WARN', fill: C.gold, weight: 700 },
+    { t: '  ', fill: C.dim },
+    { t: 'image_region_reuse x8', fill: C.gold },
+    { t: '  ', fill: C.dim },
+    { t: 'obj 193 <-> obj 203 (scale 0.44x, rot -3..1 deg)', fill: C.text2 },
+  ], { size: 13.5 }));
+  assertFits('pdf finding', 46 + measureText('WARN  image_region_reuse x8  obj 193 <-> obj 203 (scale 0.44x, rot -3..1 deg)', 13.5, true), W - M - 8);
+
+  g.push(el('line', { x1: M, y1: 186.5, x2: W - M, y2: 186.5, stroke: C.sep, 'stroke-width': 1 }));
+
+  // Section 2: Zero-execution ML model + Native binary
+  g.push(flowText(M, 212, [{ t: `# ${s.modelHint}`, fill: C.dim }], { size: 13, mono: true }));
+  assertFits('forensics model hint', M + measureText(`# ${s.modelHint}`, 13, true), W - M - 8);
+
+  const cmdModel = 'mekiki scrutinize checkpoint.pt --kind model';
+  g.push(flowText(M, 238, [
+    { t: '$', fill: C.lime, weight: 700 },
+    { t: ` ${cmdModel}`, fill: C.text },
+  ], { size: 14.5 }));
+  assertFits('cmd model', M + measureText(`$ ${cmdModel}`, 14.5, true), W - M - 8);
+
+  g.push(drawPixelArt({ x: M, y: 252, scale: 2, grid: XMARK, palette: PAL_X() }));
+  g.push(flowText(46, 262, [
+    { t: 'FAIL', fill: C.red, weight: 700 },
+    { t: '  ', fill: C.dim },
+    { t: 'pickle_code_execution_risk', fill: C.red },
+    { t: '  ', fill: C.dim },
+    { t: 'STACK_GLOBAL os.system (0 Python exec)', fill: C.text2 },
+  ], { size: 13.5 }));
+  assertFits('model finding', 46 + measureText('FAIL  pickle_code_execution_risk  STACK_GLOBAL os.system (0 Python exec)', 13.5, true), W - M - 8);
+
+  const cmdBin = 'mekiki scrutinize ./release/tool --profile supply-chain';
+  g.push(flowText(M, 294, [
+    { t: '$', fill: C.lime, weight: 700 },
+    { t: ` ${cmdBin}`, fill: C.text },
+  ], { size: 14.5 }));
+  assertFits('cmd bin', M + measureText(`$ ${cmdBin}`, 14.5, true), W - M - 8);
+
+  g.push(drawPixelArt({ x: M, y: 308, scale: 2, grid: XMARK, palette: PAL_X() }));
+  g.push(flowText(46, 318, [
+    { t: 'FAIL', fill: C.red, weight: 700 },
+    { t: '  ', fill: C.dim },
+    { t: 'binary_executable_stack', fill: C.red },
+    { t: ' · ', fill: C.dim },
+    { t: 'binary_xor_obfuscated_ioc', fill: C.gold },
+    { t: ' · ', fill: C.dim },
+    { t: 'binary_trailing_overlay', fill: C.gold },
+  ], { size: 13.5 }));
+  assertFits('bin finding', 46 + measureText('FAIL  binary_executable_stack · binary_xor_obfuscated_ioc · binary_trailing_overlay', 13.5, true), W - M - 8);
+
+  const footer = 'Rust + C11 + AVX2/SSE4.2 ASM/NEON kernels · Lean 4 formal proofs · SARIF 2.1.0';
+  g.push(flowText(46, 348, [
+    { t: footer, fill: C.dim },
+  ], { size: 13 }));
+  assertFits('forensics footer', 46 + measureText(footer, 13, true), W - M - 8);
+
+  return svgRoot(W, H, s.aria, [
+    el('defs', {}, [el('clipPath', { id: 'headclip' }, [el('rect', { x: 0.5, y: 0.5, width: W - 1, height: H - 1, rx: 8 })])]),
+    ...g,
+  ]);
+}
+
 // --- main -------------------------------------------------------------------
 
 mkdirSync(OUT_DIR, { recursive: true });
@@ -449,6 +568,8 @@ function buildOutputs() {
     'demo.en.svg': demoSvg('en'),
     'features.svg': featuresSvg('ja'),
     'features.en.svg': featuresSvg('en'),
+    'forensics.svg': forensicsSvg('ja'),
+    'forensics.en.svg': forensicsSvg('en'),
   };
 }
 
@@ -469,6 +590,8 @@ writeOutputs({
   'demo-light.en.svg': demoSvg('en'),
   'features-light.svg': featuresSvg('ja'),
   'features-light.en.svg': featuresSvg('en'),
+  'forensics-light.svg': forensicsSvg('ja'),
+  'forensics-light.en.svg': forensicsSvg('en'),
 });
 
-console.log('done: 8 brand SVGs generated in docs/images (4 dark + 4 light)');
+console.log('done: 12 brand SVGs generated in docs/images (6 dark + 6 light)');

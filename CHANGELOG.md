@@ -1,9 +1,12 @@
 # Changelog
 
-## [Unreleased]
+## 2026.12.11
 
 ### Added
 
+- Offline zero-execution native binary forensics (`mekiki scrutinize --kind binary` and MCP `binary_base64`, JSON contract v1.6.0) for ELF (32/64), PE/COFF, Mach-O (single and universal/Fat), and WebAssembly (`.wasm`): checks NX/PIE/RELRO/ASLR/RWX hardening, per-section Shannon entropy and packer names, trailing overlay/polyglot payloads, WASI sensitive host imports, embedded secrets/prompt injection, and single-byte XOR-obfuscated IOC probing.
+- Offline zero-execution ML model artifact forensics (`mekiki scrutinize --kind model` and MCP `model_base64`, JSON contract v1.6.0) for Python Pickle (protocols 0-5), PyTorch ZIP checkpoints (`.pt`/`.pth`/`.ckpt`), Safetensors (header bounds, tensor overlap, trailing payloads, metadata screening), and GGUF v2/v3 (Jinja2 `tokenizer.chat_template` SSTI/sandbox-escape detection and metadata screening). Single-file `--kind auto` detects binaries and models by extension or header magic bytes; generic directory corpus scans include supported binary and model extensions.
+- Expanded Rust SIMD/inline ASM and bit-exact C11 compute kernels (`src/kernels.rs`, `native/mekiki_kernels.{h,c}`): hardware-dispatched x86_64 SSE4.2 inline-ASM Castagnoli `crc32c`, AVX2/SSE2/NEON `count_ascii_printable`, 4-way unrolled `byte_histogram256` and `shannon_entropy_bits`, and zero-allocation SIMD `xor_find_bytes`, plus a Lean 4 formal proof of fixed-width XOR involution (`xorNat_involutive`).
 - `scrutinize` detects reused raster regions within images, in PDFs and across files, including rotated, scaled, mirrored and partially overlapping panels. Generic directory scans report per-file findings, cross-file matches and skipped files. SARIF retains file origins.
 - JATS XML checks cover prose, table counts, percentages, ratios and confidence intervals, plus reagent consistency. `--gencode` accepts a local transcript FASTA for one article. MCP accepts inline `jats` and `image_base64`. The JSON contract (v1.5.0) separates statistical, reagent and formula counts.
 - CLI and MCP scrutiny profiles (`general`, `paper`, `supply-chain`) count suppressed findings by rule and preserve a warning floor. Interval checks account for printed precision in ratios, p-values, AUC, C-index, I2 and F1.

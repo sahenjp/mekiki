@@ -85,6 +85,8 @@ fn kind_of(name: &str) -> Option<&'static str> {
         "csv" | "tsv" => "csv",
         "xml" | "nxml" => "jats",
         "png" | "jpg" | "jpeg" | "tif" | "tiff" | "gif" | "bmp" | "webp" => "image",
+        "wasm" | "elf" | "so" | "dll" | "exe" | "dylib" => "binary",
+        "pkl" | "pickle" | "pt" | "pth" | "ckpt" | "safetensors" | "gguf" => "model",
         "py" | "r" | "jl" => "code",
         "txt" | "md" => "text",
         _ => return None,
@@ -175,6 +177,8 @@ fn examine(path: &Path, label: &str, bytes: &[u8]) -> Result<Examined, String> {
             super::image_report(label, bytes, Vec::new(), false)
         }
         "xlsx" => super::scrutinize_xlsx_bytes(label, bytes)?,
+        "binary" => super::scrutinize_binary_bytes(label, bytes)?,
+        "model" => super::scrutinize_model_bytes(label, bytes)?,
         "jats" => {
             let xml = text()?;
             if !super::jats::is_article(xml) {
