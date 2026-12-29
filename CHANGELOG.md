@@ -4,18 +4,24 @@
 
 ### Added
 
-- Scrutiny profiles (`mekiki scrutinize --profile general|paper|supply-chain`, `profile` on `oss_scrutinize_artifact`): `paper` leaves out credential findings and `supply-chain` keeps only injection, secret, active-content, and hidden-text findings. Suppressed rules are always listed in `suppressed_findings`, and a suppressed high-severity finding never yields `Pass` (JSON output contract v1.5.0).
-- Interval-aware closure checks (`src/forensics/closure.rs`): OR/HR/RR/IRR estimates against their 95% CI, log-scale CI asymmetry, CI versus reported p-value, AUC and C-index bounds, I2 from Q and df, and F1 from precision and recall. Every reported value is treated as the range its printed precision allows.
-- PDF text now goes through the same statistics checks as plain text.
-- PDF checks for hidden text (invisible render mode, white fill, micro fonts), graded high only when it addresses an automated reader or reviewer, and for the same plotted line reused at another position or scale.
-- Compressed object streams are expanded, so catalogs and actions inside them are examined.
+- `scrutinize` detects reused raster regions within images, in PDFs and across files, including rotated, scaled, mirrored and partially overlapping panels. Generic directory scans report per-file findings, cross-file matches and skipped files. SARIF retains file origins.
+- JATS XML checks cover prose, table counts, percentages, ratios and confidence intervals, plus reagent consistency. `--gencode` accepts a local transcript FASTA for one article. MCP accepts inline `jats` and `image_base64`. The JSON contract (v1.5.0) separates statistical, reagent and formula counts.
+- CLI and MCP scrutiny profiles (`general`, `paper`, `supply-chain`) count suppressed findings by rule and preserve a warning floor. Interval checks account for printed precision in ratios, p-values, AUC, C-index, I2 and F1.
+- PDF checks track graphics state, page fonts, hidden and covered text, repeated plot lines and embedded figures. Extracted text receives statistical checks. Compressed objects and escaped PDF names are recognized.
 
 ### Fixed
 
-- PDF names written without whitespace (`/Filter/FlateDecode`, `/S/JavaScript`) or with `#xx` escapes were not recognized, which skipped page content and let active content go unreported.
-- `pdf_open_action` no longer fires for plain page navigation, `pdf_white_rectangle_occlusion` requires the rectangle to cover drawn text, repeated masks and tiny images are informational, and the extra `%%EOF` of linearized files is accepted.
-- `llm_placeholder_text` no longer matches `[cited <date>]` references or `[reference]` table groups, and quoted model output in PDF papers about language models is reported as medium instead of high.
-- Reaching a PDF decoding or text limit is reported as `pdf_decode_limit_reached` instead of being silent.
+- Bounded PDF and image decoding, JATS grid and XLSX expansion, reagent processing and pairwise column checks. Report incomplete coverage and encrypted PDFs. Preserve row alignment and distinguish conditional statistical signals from contradictions.
+- Reduced false positives for PDF navigation, masks, linearized documents, quoted model output and citation placeholders. Figure matching checks visible pixels and refits geometry. Evaluation now groups related papers and separates processing failures.
+- Audits surface non-registry dependencies as warnings, resolve more npm, Yarn and pnpm aliases and encode SARIF URIs. Refined look-alike detection, language aliases, relevance scoring and numeric precision under cancellation.
+
+### Security and verification
+
+- Reject unknown privacy profiles, bound policy settings, validate allowlisted HTTPS ports and restrict companion clients to loopback without proxies. Hardened CA file checks, secret redaction, encoded-input screening and prompt-injection sanitization. Both cache tiers are bounded, with hashed keys, private Unix permissions and SQLite no-follow protection.
+- The install hook bounds shell parsing, recognizes more wrappers, heredocs, registry overrides and downloads piped to interpreters, and blocks unresolved command or verb expansions. Unparsed targets warn by default and block in strict or fail-closed mode. Skill scans cover hidden directories, bytecode caches, Markdown code, lifecycle hooks and bundled requirements.
+- The updater bounds redirects and archive expansion and syncs verified replacements before renaming. The Python bridge disables proxies and redirects for daemon requests, bounds JSON parsing and separates CLI options from forwarded arguments. Imozuru export handles model and dataset links.
+- Pinned workflow actions, gated releases on version alignment, restricted automated merges to checked revisions and corrected changelog extraction around fenced examples. CI checks native C parity and Lean proofs.
+- Lean 4 models now cover privacy and verdict total orders, worst-status joins, the profile warning floor, fixed-count percentage rounding and signed interval ordering.
 
 ## 2026.12.10
 

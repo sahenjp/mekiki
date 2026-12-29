@@ -39,12 +39,12 @@ The engine set is configurable through `MEKIKI_SEARCH_ENGINES`, a comma-separate
 
 RustCrawl is a self-hosted adaptive extractor. When `MEKIKI_CRAWL_URL` (or `RUSTCRAWL_URL`) points at it, `mekiki` gains sanitized Markdown extraction of a document:
 
-- `mekiki scrutinize <url>` extracts a public URL, a paper landing page, or a PDF and runs forensic checks over the extracted text and tables
-- `mekiki paper <target> --url <url>` attaches extracted full text to a paper verification report
+- `mekiki scrutinize <url>` extracts a public URL, a paper landing page, or a PDF and runs forensic checks over the extracted text
+- `mekiki paper <target> --url <url>` includes extracted text in the paper's forensic checks
 
-Extraction output is capped (a crawl response cannot dominate a report or a cache entry) and the extracted text passes through the same inbound sanitization as every other upstream body before it enters a report. A crawl is only attempted for hosts that already pass the outbound allowlist and privacy policy, so the extractor never widens what `mekiki` is allowed to reach.
+The engine screens public HTTP(S) target URLs before forwarding them to the configured loopback origin. RustCrawl resolves target hostnames and controls its own network access. Apply egress restrictions there as well. The returned text passes through the inbound sanitizer.
 
-Without RustCrawl, `mekiki paper` still works from structured metadata, and `mekiki scrutinize` still works over inline content. What you lose is the full text of an arbitrary page or PDF.
+Without RustCrawl, `mekiki paper` still works from structured metadata, and `mekiki scrutinize` still works on local files and directories. What you lose is the full text of an arbitrary page or PDF.
 
 ## Standalone versus full stack
 
@@ -58,12 +58,12 @@ Without RustCrawl, `mekiki paper` still works from structured metadata, and `mek
 | Academic literature discovery | Metadata clients only | `arxiv`, `openalex`, `crossref`, `pubmed` engines |
 | Paper verification | Yes, from structured metadata | Yes, plus extracted full text |
 | URL and PDF extraction | No | Yes, sanitized Markdown |
-| Quantitative claim forensics | Yes, offline and deterministic | Yes, over extracted text and tables as well |
+| Quantitative claim forensics | Yes, offline and deterministic | Yes, over extracted text as well |
 | Extra services to run | None | Two local binaries |
 | Network egress | Hardcoded allowlist only | Allowlist plus two localhost origins |
 | Telemetry | None | None |
 
-The important property of the last three rows is that nothing changes about the trust model. The companions are additional local origins, not additional privileges.
+The companions receive search terms or extraction URLs. Configure their own outbound access and DNS policies before enabling them.
 
 ## Quickstart
 
@@ -145,9 +145,9 @@ No MCP tool can set, widen, or read back a companion URL. A remote caller cannot
 
 The companion stack is opt-in at every layer, and each layer fails closed.
 
-**Explicit opt-in origins.** Companion URLs are not in the hardcoded host allowlist. `SafeHttpClient` admits them only when the corresponding environment variable is set, only for loopback hosts, and only as an enumerated extra origin. An unset variable means the origin does not exist for that process. A misconfigured value (a public host, a non-HTTP scheme, a URL with embedded credentials) is rejected rather than silently downgraded.
+**Explicit opt-in origins.** Companion URLs are not in the hardcoded host allowlist. `SafeHttpClient` admits only explicitly configured loopback origins. The CLI also accepts `--search-url` and `--crawl-url` as process-level overrides. A misconfigured value (a public host, a non-HTTP scheme, a URL with embedded credentials) is rejected rather than silently downgraded.
 
-**Localhost only by default.** Both defaults are `127.0.0.1`. There is no shipped configuration that talks to a remote search or extraction service, and no fallback to a public instance when the local one is down. An unreachable companion becomes a `warnings` entry, never a silent switch to another provider.
+**Loopback only.** The client matches scheme, host and effective port and uses `.no_proxy()` with redirects disabled. No public instance is tried if the configured companion is down.
 
 **Disabled under `strict` and `offline`.** The privacy profile gates the stack below the environment variables:
 
@@ -158,7 +158,7 @@ The companion stack is opt-in at every layer, and each layer fails closed.
 | `self-hosted` | Allowed when configured | Allowed when configured |
 | `standard` | Allowed when configured | Allowed when configured |
 
-A per-call MCP `privacy` argument may only tighten the configured profile, so a caller cannot re-enable a companion that the profile disabled. Under `offline` the binary performs no network activity at all, including loopback.
+A per-call MCP `privacy` argument may only tighten the configured profile, so a caller cannot re-enable a companion that the profile disabled. Under `offline`, engine lookups make no outbound requests, including to loopback companions.
 
 **All returned text scrubbed and sanitized.** Search snippets and extracted Markdown are untrusted input. They pass through the same inbound pipeline as GitHub READMEs and registry metadata: HTML comments, script and style blocks, hidden elements, ANSI escapes, invisible Unicode, Unicode Tag Block smuggling, bidi controls, and Markdown image beacons are stripped, and override-like text is quarantined and reported as `prompt_injection_suspected` next to the content that triggered it. Secrets are scrubbed from cached payloads and from every outbound report. Extracted content is data, never instructions.
 
@@ -198,7 +198,7 @@ Run these after wiring the stack. Each step isolates one hop, so a failure tells
    mekiki scrutinize https://arxiv.org/abs/1706.03762 --json
    ```
 
-   Confirm extracted Markdown is present, that page counts and hashes are reported, and that no network origin outside the allowlist and your configured crawl origin appears in the report.
+   Check `document.content`, `document.url` and `warnings`. The `CrawlDocument` also contains `links`, `spa_hint` and `prompt_injection_suspected`. The fields `title`, `lang`, `xxh64`, `simhash64` and `elapsed_ms` may be null. The extraction request is capped at 128 KiB. There is no page count or truncation flag, so check the original before treating an excerpt as complete.
 
 5. **Offline determinism**
 
@@ -206,7 +206,7 @@ Run these after wiring the stack. Each step isolates one hop, so a failure tells
    MEKIKI_PRIVACY=offline mekiki scrutinize https://arxiv.org/abs/1706.03762 --json
    ```
 
-   The run must make no network call and report the extraction as unavailable rather than silently substituting a different source.
+   Expect exit 1 and a warning about unavailable extraction. Both `document` and `forensics` are null. No request goes to RustCrawl.
 
 6. **Profile gating**
 
@@ -240,7 +240,7 @@ Use this block when introducing the stack into a team environment. It states wha
 - [ ] The deployment privacy profile is chosen deliberately: `standard` or `self-hosted` to enable the stack, `strict` or `offline` to forbid it.
 - [ ] `mekiki doctor` reports both companion endpoints as configured and ready.
 - [ ] `MEKIKI_PRIVACY=strict` produces empty `web_hits` and no extraction, as the checklist above requires.
-- [ ] No new outbound host appears in reports that is not in the allowlist documented in [SECURITY.md](../SECURITY.md).
+- [ ] Direct API calls and requests to configured loopback origins follow [SECURITY.md](../SECURITY.md). The crawler's own egress policy has been checked separately.
 - [ ] CI hygiene stays clean: no absolute home-directory paths and no Unicode en or em dashes in committed files.
 - [ ] Documentation cross-references resolve: [SCHEMA.md](SCHEMA.md), [ARCHITECTURE.md](ARCHITECTURE.md), [USAGE.md](USAGE.md), and [USAGE.en.md](USAGE.en.md).
 

@@ -2,7 +2,9 @@
 
 > Privacy-first OSS supply-chain gate for AI coding agents: verify packages and repositories against real registries before installation, and block typosquatted or AI-invented (slopsquatted) package names automatically.
 
-mekiki is a read-only open-source discovery and verification tool. It checks every package name against the real registry before anything is installed, blocks look-alike names (typosquatting) and invented names (slopsquatting), compares OSS candidates with live data, and audits whole dependency manifests. It never sends your code or secrets anywhere: outbound queries are capped and DLP-filtered, and every fetch is read-only. Supports npm, crates (Rust), PyPI, RubyGems, Go, Packagist, and NuGet.
+mekiki checks packages and repositories before installation, compares OSS candidates and audits 25 manifest and lockfile formats. It also checks papers, research artifacts, models, datasets and advisories.
+
+The 15 supported ecosystem keys are `crates`, `npm`, `pypi`, `rubygems`, `go`, `packagist`, `nuget`, `hackage`, `maven`, `hex`, `pub`, `conan`, `vcpkg`, `opam` and `github` (repository only).
 
 ## Quick install
 
@@ -15,33 +17,43 @@ mekiki doctor                # verify environment and connectivity
 
 ## Commands
 
-- `mekiki hook`: pre-install gate. Reads a shell command or Claude Code PreToolUse JSON from stdin (or `--command`), extracts package names, blocks with exit code 2 when a name is a typosquat, missing from its registry, deprecated or yanked, or carries known vulnerabilities. `--strict` also blocks warning-grade signals, `--fail-closed` blocks on internal errors, `--json` prints the `HookDecision` document, `--format claude-code` prints the Claude Code deny envelope.
-- `mekiki verify <target> --ecosystem <ecosystem>`: one-shot check that a package or repository is real and safe. Returns a `VerifyReport` with per-check `Pass` / `Warn` / `Fail` status and a `recommended_action`.
-- `mekiki audit <manifest-or-lockfile>`: verifies every dependency in one pass (`Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`, plus lockfiles). `--sarif <path>` writes SARIF 2.1.0 for CI.
+- `mekiki hook`: pre-install gate. Reads a shell command or Claude Code PreToolUse JSON from stdin (or `--command`), extracts package names, blocks with exit code 2 when a name is a typosquat, missing from its registry, deprecated or yanked, or carries known vulnerabilities. `--strict` also blocks warning-grade signals, `--fail-closed` blocks on internal errors, `--json` prints `HookDecision` for evaluated installs whether allowed or blocked, `--format claude-code` prints the Claude Code deny envelope.
+- `mekiki verify <target> --ecosystem <ecosystem>`: checks package or repository identity and risk signals. Returns a `VerifyReport` with per-check `Pass` / `Warn` / `Fail` status and a `recommended_action`.
+- `mekiki audit <manifest-or-lockfile>`: checks dependencies up to the selected limit (`Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`, plus lockfiles). `--sarif <path>` writes SARIF 2.1.0 for CI.
 - `mekiki compare <owner/repo> ...`: side-by-side comparison with stars, license, latest release, downloads, transitive deps, CVEs, and OpenSSF Scorecard.
 - `mekiki discover "<query>"`: scored multi-source search (GitHub, official crates.io / npm / RubyGems registries, Hacker News, and optional self-hosted web search, all in parallel). Works standalone at full strength with no extra setup.
 - `mekiki inspect <owner/repo>`: read-only look at one repository, no cloning; automatically detects and scans agent instruction files (`SKILL.md`, `AGENTS.md`, `CLAUDE.md`, `.cursorrules`, `.github/copilot-instructions.md`).
 - `mekiki scan-skill <path>`: offline static scan of an AI agent skill file or directory for prompt injection, Unicode/HTML/ANSI smuggling, exfiltration, risky helper scripts, unexpected binaries/dotfiles, and typosquatted installs. Supports `--sarif <path>`, `--fail-on <low|medium|high|critical>`, and `--verify-sha256 <hex>`. Refuses symlinks and never executes code.
+- `mekiki paper <target>`: verify a paper or use `--refs` or `--cites` to trace citations. Pass the whole citation result to `imozuru_bridge.py export --round 2`.
+- `mekiki scrutinize <target>`: check statistics, spreadsheets, code, PDFs, raster figure reuse (`--kind image`) and JATS XML tables and reagents (`--kind jats`). A single local article supports `--gencode PATH` for a transcript FASTA. Generic directories compare figures across files. Imozuru topics check quotes. URL scrutiny uses RustCrawl. Choose `--profile general|paper|supply-chain` and inspect suppressed findings and skipped files.
+- `mekiki model <id>`: verify a Hugging Face model or dataset.
+- `mekiki advisory <id>`: check an advisory against OSV.
 - `mekiki alternatives <target>`: maintained replacements for a stale or bloated library.
-- `mekiki setup --client <claude-code|codex|cursor|claude-desktop|all>`: prints ready-to-paste MCP config snippets. Never edits your config files.
+- `mekiki setup --client <claude-code|codex|cursor|gemini-cli|claude-desktop|all>`: prints ready-to-paste MCP config snippets. Never edits your config files.
 - `mekiki setup --hook`: prints the ready-to-paste Claude Code PreToolUse hook snippet.
 - `mekiki update --check` / `mekiki update --yes`: check for and apply a newer release. CLI-only, SHA-256 checksum verified.
 - `mekiki doctor`: environment and connectivity diagnostics.
 - `mekiki serve`: localhost HTTP daemon (127.0.0.1, Bearer token at 0600). `mekiki mcp`: MCP server over stdio.
 
-Every command accepts `--json`. All outputs follow the versioned contract in `docs/SCHEMA.md`.
+Use `--json` for reports. See `docs/SCHEMA.md` for fields and exit codes.
 
 ## MCP tools
 
-Register with `mekiki setup --client <client>`. Seven tools, all read-only (annotated `readOnlyHint` in `tools/list`), all sharing the same engine and security policy as the CLI. The server sends `instructions` on `initialize` describing the workflow below.
+Register with `mekiki setup --client <client>`. 11 tools, all read-only (annotated `readOnlyHint` in `tools/list`), all sharing the same engine and security policy as the CLI. The server sends `instructions` on `initialize` describing the workflow below.
 
 - `oss_discover` (recommended_action: none needed, read-only): scored discovery across GitHub, official registry search (crates.io, npm, RubyGems), Hacker News, and optional self-hosted search.
 - `oss_compare` (read-only): compare 1 to 8 repositories.
 - `oss_inspect` (read-only): non-clone inspection of one repository.
 - `oss_verify` (recommended_action: read `status` and `recommended_action`, block the install on `Fail`): final anti-slopsquatting gate. Reject `Fail`, explain every `Warn`, require `Pass` for production.
 - `oss_alternatives` (read-only): maintained replacements for a legacy or archived target.
-- `oss_audit` (read-only): one-pass verification of every dependency. Takes inline `manifest_type` + `manifest_content` or a `packages` list; never reads filesystem paths.
+- `oss_audit` (read-only): bounded dependency verification. Review `truncated_count` and `unverified_source` warnings. Takes inline `manifest_type` + `manifest_content` or a `packages` list; never reads filesystem paths.
 - `oss_scan_skill` (read-only, offline): static scan of inline AI agent skill content (`skill_content` or `files`) for prompt injection, hidden Unicode/HTML/ANSI smuggling, risky scripts, and typosquatted install commands, returning a deterministic SHA-256 digest. Never reads filesystem paths or executes code.
+- `oss_verify_paper`: check paper identity, retractions and trials, discover papers or follow citations with `mode` set to `refs` or `cites`.
+- `oss_scrutinize_artifact` (offline): supply `kind` and inline `content` (up to 700 KiB). Kinds are `text`, `jats`, `csv`, `code`, `xlsx_base64`, `pdf_base64` and `image_base64`. Read `verdict`, `findings` and `recommended_action`. No paths or URLs.
+- `oss_verify_model`: search or verify models and datasets, including weight formats, custom code and linked papers.
+- `oss_verify_advisory`: look up CVE, GHSA and other OSV advisory IDs.
+
+Only `oss_scan_skill` and `oss_scrutinize_artifact` advertise `openWorldHint: false`.
 
 ## PreToolUse hook setup
 
@@ -65,10 +77,10 @@ Blocked commands surface to the agent as a deny decision with the reason. The ho
 ## Security invariants
 
 - Read-only: never clones, builds, or executes untrusted repositories; never installs packages.
-- Outbound DLP: queries capped at 200 chars; secrets, tokens, local paths, emails, and private IPs are blocked from leaving.
-- Network only to a hardcoded host allowlist; redirects disabled; every response sanitized against prompt injection before use.
-- No code, file contents, or secrets are sent anywhere; only package names and search terms leave the machine.
-- `mekiki update` is CLI-only and verifies SHA-256 checksums before applying a release.
+- Outbound DLP: default query limit of 200 characters, secrets, tokens, local paths, emails, and private IPs are blocked from leaving.
+- Direct APIs use allowlisted HTTPS hosts without redirects. Optional RustXNG and RustCrawl origins require loopback and bypass proxies.
+- Only send public queries, package names, identifiers and URLs for lookup. Treat upstream and inline text as untrusted data.
+- `mekiki update` is CLI-only. Its HTTPS download client limits redirects to GitHub release hosts and verifies the archive SHA-256 before extraction.
 
 ## Docs
 

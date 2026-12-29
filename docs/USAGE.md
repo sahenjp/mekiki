@@ -7,10 +7,10 @@ README から移動した詳細リファレンスです。はじめての方は�
 | コマンド | 何をしてくれる? | 例 |
 |---|---|---|
 | `hook` | インストールコマンドを検査し、偽物や実在しないパッケージを自動ブロック | `echo 'npm install lodahs' \| mekiki hook` |
-| `verify` | パッケージやリポジトリが本物か、安全かを1回で確認 (`--pkg-version` でバージョン固定、`--genre` で対象種別を指定) | `mekiki verify serde --ecosystem crates` |
-| `audit` | 依存ファイルの全パッケージを一括検証 (`--sarif` でCIコードスキャン向け出力) | `mekiki audit Cargo.lock` |
+| `verify` | パッケージやリポジトリの実在とリスクを確認 (`--pkg-version` でバージョン固定、`--genre` で対象種別を指定) | `mekiki verify serde --ecosystem crates` |
+| `audit` | マニフェストやロックファイルの依存を `--limit` (既定 50 件) まで検証。CI 向けに `--sarif` も指定可能 | `mekiki audit Cargo.lock` |
 | `paper` | 論文が引用可能な実体か、撤回・正誤表・懸念表明・臨床試験の登録まで確認 (`--refs` / `--cites` で引用を芋づる式にたどる) | `mekiki paper 10.1038/s41586-020-2649-2` |
-| `scrutinize` | 統計記述・表計算・PDF・コード・LLM出力を、その場で計算し直して検査 (`imozuru` の調査ディレクトリも一括検査) | `mekiki scrutinize ./table1.xlsx` |
+| `scrutinize` | 手元のファイル・ディレクトリ・Imozuru の調査記録・URL から抽出した本文を検査 | `mekiki scrutinize ./table1.xlsx` |
 | `model` | HuggingFace のモデル・データセットを検証 (pickle実行リスク、`trust_remote_code`、紐づく論文の撤回) | `mekiki model openai/whisper-large-v3` |
 | `advisory` | CVE / GHSA / OSV の識別子を直接検証 | `mekiki advisory CVE-2021-44228` |
 | `compare` | 複数のライブラリやリポジトリを表で比較 | `mekiki compare tokio-rs/tokio BurntSushi/rust-csv` |
@@ -22,7 +22,7 @@ README から移動した詳細リファレンスです。はじめての方は�
 | `doctor` | 環境と接続を診断 (検索・抽出エンドポイントとカーネルバックエンドを含む) | `mekiki doctor` |
 | `setup` | MCP / フック / 推奨コンパニオン構成の設定スニペットを表示 | `mekiki setup --client claude-code` |
 
-すべてのコマンドは `--json` を付けるとJSONで結果を返します。ローカルキャッシュは `mekiki cache stats` で確認できます。
+機械処理用のレポートには `--json` を使います。`audit` は終了コードが 0 でも `warned`、`failed`、`truncated_count` を確認してください。レジストリ外の依存は `unverified_source` の警告として報告されることがあります。テキスト形式の `mekiki hook --json` は、評価したインストールを許可・拒否のどちらでも `HookDecision` として出力します。対象もポリシー違反もなければ出力せずに終了することがあります。ローカルキャッシュは `mekiki cache stats` で確認できます。
 
 ## `mekiki compare` の実際の出力
 
@@ -74,33 +74,42 @@ $ mekiki paper 10.1038/s41586-020-2649-2 --cites
 - 対象は DOI、OpenAlex の work ID、タイトルのいずれかです。arXiv ID と PMID は自由文として扱われるため、種を確実にしたいときは先に DOI へ解決してください。タイトルからの解決は、検索の1件目が別の論文になることがあり、最も弱い種になります。
 - `--refs` と `--cites` は同時に指定できません。また `--discover` / `--field` / `--text-file` / `--url` とも併用できません。
 - `--limit` は一覧の上限です。範囲外の値はエラーではなく上下限に丸められます。
-- 結果は `PaperSummary` の配列です。被引用数、著名な著者、定番の掲載誌は、主張が正しいことの証拠にはなりません。引用する文献は `mekiki paper` で個別に検証してください。
-- 得られた一覧は `imozuru_bridge.py export` でそのまま調査ログに記録できます。
+- 結果の `PaperCitationResult` には、`PaperSummary` の配列を格納する `papers` フィールドがあります。被引用数、著名な著者、定番の掲載誌は、主張が正しいことの証拠にはなりません。引用する文献は `mekiki paper` で個別に検証してください。
+- `imozuru_bridge.py export --round 2` には、`papers` 配列を含む `PaperCitationResult` の JSON オブジェクト全体を渡します。
 
 ### `mekiki scrutinize`
 
-数値の記述・表計算・PDF・コード・LLM出力を、決定論的にその場で計算し直して検査します。ネットワークを使わず、同じ入力からは常に同じ結果が出ます。
+手元のファイルと一般のディレクトリはオフラインで検査します。URL を指定すると、CLI は設定済みの RustCrawl で本文を抽出して検査します。埋め込み画像や文書構造を調べるには手元の PDF を指定してください。
 
 ```console
 $ mekiki scrutinize ./table1.xlsx
 $ mekiki scrutinize ./results.pdf --sarif scrutiny.sarif
 $ mekiki scrutinize ./paper.pdf --profile paper
+$ mekiki scrutinize ./panel.png --kind image
+$ mekiki scrutinize ./article.nxml --kind jats --profile paper
+$ mekiki scrutinize ./article.nxml --gencode transcripts.fa.gz --json
+$ mekiki scrutinize ./supplement --json --sarif figures.sarif --fail-on high
 $ mekiki scrutinize https://arxiv.org/abs/1706.03762
 $ mekiki scrutinize ./analysis.py --kind code
 ```
 
-検査する内容の例:
+#### 所見の読み方
 
-- 報告された平均・標準偏差・検定統計量を、報告された材料から計算し直し、印刷された値と突き合わせる (GRIM / GRIMMER / statcheck 相当)
-- XLSX の非表示シート、数式とキャッシュ値の不一致、外部参照
-- OR / HR / RR / AUC と信頼区間・p値、I2 と Q、F1 と適合率・再現率の整合
-- PDF のオブジェクト構成、増分更新、埋め込みファイル、起動アクション、隠しテキスト、覆われた文字、グラフの線の使い回し
-- コードと生成文から回収できる識別子 (DOI、arXiv ID、NCT ID、CVE、GHSA、`owner/repo`)
-- LLM 出力に混ざった指示文 (プロンプトインジェクション) を、従う対象ではなく所見として報告
+- **統計**。検定結果の再計算と割合の丸めを確認します。GRIM と GRIMMER は、個々のリッカート項目への回答など、整数尺度の観測値を前提とします。不一致を解釈する前に尺度、標本数、丸め方を確認してください。連続値では前提が成り立たないことがあります。
+- **区間**。OR・HR・RR・IRR を信頼区間や、該当する場合は報告された p 値と照合します。AUC と C-index では推定値が区間内にあるか、境界を超えていないかを調べます。I2 は Q と自由度、F1 は適合率と再現率と照合します。
+- **JATS XML**。`.xml` と `.nxml` の論文では、表の件数と割合、比の推定値と信頼区間・p 値の整合性を調べます。試薬の検査ではプライマーペア、二本鎖、標的ラベルの矛盾を報告します。手元の論文 1 件に限り、`--gencode PATH` で GENCODE の転写産物 FASTA (非圧縮または `.gz`) とも照合できます。
+- **図と PDF**。ラスター画像内や PDF の埋め込み画像間で、回転・拡大縮小・反転を含む領域の再利用を探します。正当な再利用かどうかは元のパネルで確認してください。PDF ではアクション、埋め込みファイル、増分更新、隠れた文字や覆われた文字、グラフの線の再利用も調べます。
+- **データとコード**。CSV/TSV の列のパターン、XLSX の非表示シート、数式、キャッシュ値、外部参照を確認します。コードや生成文では合成データの疑い、指示文や秘密情報の混入を調べます。識別子は `extracted_refs` からたどれます。
 
-`--profile paper` は認証情報の所見を除き、`--profile supply-chain` は指示文の混入・秘密情報・実行される内容・隠しテキストの所見だけを残します。除いた所見は必ず件数を報告します。既定の `general` は全て報告します。
+#### ディレクトリと出力
 
-所見は `rule_id`、`category`、`severity` (`info` / `low` / `medium` / `high` / `critical`)、`location`、`evidence`、`remediation` を持ちます。`--sarif` を付けると SARIF 2.1.0 としても出力され、`partialFingerprints.artifact` に成果物の SHA-256 が入るため、指摘は検査したバイト列に固定されます。
+一般のディレクトリでは `CorpusReport` を返します。ファイル内の所見は `files`、ラスター画像や PDF をまたぐ一致は `cross_file.findings`、検査できなかった項目は `files_skipped` で確認します。シンボリックリンクとドットで始まる名前は対象外です。上限は候補 2,000 件、深さ 6、1 ファイル 16 MiB、比較 1 回あたり図 400 点です。Imozuru の目印があれば、次の専用モードが優先されます。
+
+`--profile general` (既定) は全件を残します。`--profile paper` は `secret_exposure` だけを除きます。`--profile supply-chain` は指示文の混入、秘密情報、一部の PDF の安全性および検査未完了に関する所見を残します。除外件数は規則ごとに `suppressed_findings` に記録されます。除外で警告や失敗が `Pass` に変わることはありません。
+
+JSON の所見には `rule_id`、`category`、`severity` (`Info`、`Low`、`Medium`、`High`、`Critical`)、`location`、`detail`、`evidence`、`remediation` が含まれます。`--fail-on` (既定 `high`) 以上の所見が残れば終了コードは 2 です。終了コードが 0 でも判定と検査対象外のファイルを確認してください。`--sarif` は SARIF 2.1.0 を出力し、所見ごとのハッシュを `partialFingerprints["mekikiForensic/v1"]` に記録します。ハッシュの入力と対応拡張子は [SCHEMA.md](SCHEMA.md) を参照してください。
+
+MCP の `oss_scrutinize_artifact` はインラインの `content` (最大 700 KiB) のみを受け付けます。XML には `kind: "jats"`、エンコードしたラスター画像には `kind: "image_base64"` を使います。この検査でパス、URL、`--gencode` を指定できるのは CLI だけです。
 
 #### `imozuru` の調査ディレクトリを一括検査
 
@@ -113,17 +122,17 @@ $ mekiki scrutinize ./research/cognitive-load-dataviz --sarif corpus.sarif
 
 検査する内容:
 
-- `extracts.json` と `digest.json` の全引用を、指定された `sources/` 内のファイルと行に機械的に突き合わせます。原文にそのまま存在しない引用は所見になります。言い換えを引用として提示すると、根拠ではなくなるためです。
-- `sources/` の全ファイルに、単体の `mekiki scrutinize` と同じ決定論的な検査をかけます。プロンプトインジェクションの走査も含み、保存されたページに指示文が混ざっていれば、従う対象ではなく所見として報告します。
+- `extracts.json` と `digest.json` の引用を、`sources/` 内の指定行とその前後で探します。空白を正規化し、省略記号で区切った断片を順番に照合します。`quote_mismatches` を原文と照らし合わせてください。
+- `sources/` で検査したファイルと指示文の混入などの所見は `source_reports` で確認します。このモードはファイルの種別を独自に判定します。画像をファイル間で比較する場合は一般のディレクトリを使ってください。
 - コーパスから回収した識別子 (DOI、PMID、arXiv ID、NCT ID、CVE、GHSA、`owner/repo`) のうち、論文・勧告・臨床試験はプライバシープロファイルが許す範囲でオンライン照合します (各種類5件まで)。回収した `owner/repo` は一覧に載るだけで取得はしないため、必要なものは `mekiki verify` にかけてください。
-- 判定はファイル単位とコーパス全体の両方で出ます。1ファイルでも `Warn` なら全体は `Warn` です。撤回された文献が1件混ざれば、そのコーパスを根拠に使える範囲は変わります。
+- 判定はファイル単位とコーパス全体の両方で出ます。1ファイルでも `Warn` なら全体は少なくとも `Warn` です。撤回された文献が1件混ざれば、そのコーパスを根拠に使える範囲は変わります。
 - 引用の一致が示すのは「その抜き書きが原文に在る」ことだけです。周囲の文が引用の言うとおりかは機械では確かめられません。合格を「読み方が正しい証明」と書かないでください。
 
-結果は `ImozuruAuditReport` として返ります。`verdict`、`recommended_action`、`files_scanned`、`quotes_checked`、`quotes_matched`、`quote_mismatches`、`source_reports`、`extracted_refs`、`verified_papers`、`verified_advisories`、`verified_trials`、`warnings`、`summary` を持ちます。引用の不一致が1件でもあれば `Fail`、警告が1件でもあれば `Warn` です。
+結果は `ImozuruAuditReport` として返ります。`verdict`、`recommended_action`、`files_scanned`、`quotes_checked`、`quotes_matched`、`quote_mismatches`、`source_reports`、`extracted_refs`、`verified_papers`、`verified_advisories`、`verified_trials`、`warnings`、`summary` を持ちます。引用の不一致が1件でもあれば `Fail`、警告が1件でもあれば少なくとも `Warn` です。
 
 - 引用の不一致があるか、`--fail-on` (既定 `high`) 以上の所見があれば終了コードは 2 です。CI にそのまま置けます。
 - `--sarif` を付けると `mekiki-imozuru` というドライバ名の SARIF 2.1.0 も書き出し、不一致は `imozuru_quote_mismatch` として `error` で並びます。
-- プライバシープロファイルが `offline` のときはオンライン照合を行わず、そのことを `warnings` に書きます。照合していない識別子を「確認済み」として扱わないためです。
+- `offline` ではオンライン照合を行いません。照合していない識別子は未確認として扱ってください。
 - シンボリックリンクは拒否されます。走査は深さ・ファイル数・1ファイルのサイズ・合計サイズで上限があり、上限に当たった場合は黙って打ち切らずに報告します。
 
 `imozuru` 側の `report.py` と `digest.py` も同じ照合を行いますが、こちらは同じバイト列に対する独立した二重チェックに加えて、それらのスクリプトが見ないネットワーク側の証拠まで確認します。パスを読まない MCP の `oss_scrutinize_artifact` では使えず、CLI 専用です。
@@ -162,7 +171,7 @@ $ mekiki advisory GHSA-jfh8-c2jp-5v3q --json
 
 ### `mekiki verify --pkg-version` と `--genre`
 
-- `--pkg-version <version>`: 検証を特定のリリースに固定します。レジストリと deps.dev の証拠がそのバージョンに対して解決されるため、「最新は安全だが、使うのは古い版」という状況を正しく扱えます。
+- `--pkg-version <version>`: 検証を特定のリリースに固定します。指定したバージョンを deps.dev への照会に使います。
 - `--genre <oss|paper|model|dataset|advisory|auto>`: 対象が何であるかを指定します。既定は `auto` で、対象から種別を推定します。明示すると、その種別の処理経路に振り分けられます。パッケージ・論文・AI成果物・脆弱性勧告を1つの入口で扱えるのはこのためです。
 - `--ecosystem` / `--repo` / `--pkg-version` は `--genre oss` のときだけ有効です。ほかの種別と組み合わせるとエラーになり、黙って無視されることはありません。
 
@@ -178,12 +187,12 @@ $ mekiki verify CVE-2021-44228 --genre advisory
 
 論文と数値を扱うときの推奨手順です。各段階で、確認できなかった項目を確認できた項目と混ぜないことが要点です。
 
-1. **同定**: `mekiki paper <識別子>` で書誌情報を確定します。撤回・正誤表・懸念表明・取り下げを先に読みます。ここで撤回が見つかった場合、以降の数値検査は参考情報に格下げされます。周辺の文献まで要るときは、この段階で `--refs` / `--cites` により引用をたどります。
+1. **同定**: `mekiki paper <identifier>` で書誌情報を確定します。撤回・正誤表・懸念表明・取り下げを先に読みます。ここで撤回が見つかった場合、以降の数値検査は参考情報に格下げされます。周辺の文献まで要るときは、この段階で `--refs` / `--cites` により引用をたどります。
 2. **本文の取得**: `--url` か `mekiki scrutinize <url>` で本文を取り込みます。抽出できなかった場合は「本文は未確認」として記録し、要旨だけから数値の妥当性を推定しないでください。
-3. **数値の再計算**: 表・統計記述・補足資料を `mekiki scrutinize` にかけます。GRIM / GRIMMER / statcheck 相当の不一致は、印刷された数値が同時に成立しないことを意味します。
+3. **数値の再計算**。表や補足資料を `mekiki scrutinize` で検査します。GRIM と GRIMMER では整数尺度であることを確認し、検定結果の不一致では検定方法と丸めの前提を確認します。
 4. **コードと付随物**: 解析コードや補足の表計算を `mekiki scrutinize` にかけ、`extracted_refs` から `owner/repo`、DOI、臨床試験 ID を取り出します。取り出した識別子は `mekiki verify` / `mekiki advisory` / `mekiki paper` にそのまま渡せます。
 5. **登録の照合**: 臨床試験が関わる場合は NCT ID の登録内容 (状態、スポンサー、対象、期間) と論文の記述を突き合わせます。
-6. **報告**: 判定 (`Pass` / `Warn` / `Fail`)、`recommended_action` (`install` / `review_warnings` / `reject`)、`risk_flags`、そして未確認項目を分けて書きます。`null` は「不明」であって「問題なし」ではありません。
+6. **根拠の報告**。各レポートの `recommended_action` に加え、論文は `status` と `risk_flags`、成果物は `verdict` と `findings` を示します。未確認の項目は別記し、`null` は不明として扱います。
 
 ## `imozuru` との双方向連携
 
@@ -227,7 +236,7 @@ mekiki paper "10.1038/s41586-020-2649-2" --cites --json |
 
 ## HTTP デーモン
 
-`mekiki serve --host 127.0.0.1 --port 18790 --idle-timeout 1800` で常駐できます。`/mcp` と `/healthz` を提供し、インストールごとに生成される Bearer トークン (パーミッション 0600) で保護されます。
+`mekiki serve --host 127.0.0.1 --port 18790 --idle-timeout 1800` でローカルデーモンを起動します。`/mcp` にはインストールごとの Bearer トークン (Unix では `0600`) が必要です。稼働確認用の `/healthz` はトークンなしで利用できます。
 
 トークンファイルのパス:
 
@@ -247,19 +256,19 @@ export MEKIKI_SEARCH_URL=http://127.0.0.1:29483   # RustXNG
 export MEKIKI_CRAWL_URL=http://127.0.0.1:8080     # RustCrawl
 ```
 
-`RUSTXNG_URL` / `RUSTCRAWL_URL` も別名として受け付けます。どちらも既定はループバックのみで、プライバシープロファイルが `standard` か `self-hosted` のときだけ有効になります。`strict` と `offline` では設定しても使われません。MCPのツール引数からは指定できません。CLIには `--crawl-url <url>` もありますが、これはプロセス設定の上書きであり、MCP経由では公開されません。
+`RUSTXNG_URL` / `RUSTCRAWL_URL` も別名として受け付けます。どちらもループバックのみで、プライバシープロファイルが `standard` か `self-hosted` のときだけ有効になります。`strict` と `offline` では設定しても使われません。MCPのツール引数からは指定できません。CLIには `--crawl-url <url>` もありますが、これはプロセス設定の上書きであり、MCP経由では公開されません。
 
 構成手順・確認手順・導入チェックリストは [RUSTXNG_RUSTCRAWL.md](RUSTXNG_RUSTCRAWL.md) にまとめてあります。
 
 ## カスタムTLSルート (任意)
 
-mekiki のHTTPS通信は、組み込みのWebPKIルートとOSの証明書ストアの両方を信頼し、Unixでは `SSL_CERT_FILE` も尊重します。TLS検知プロキシ配下やエンタープライズ環境では、`--ca-bundle <パス>` (または環境変数 `MEKIKI_CA_BUNDLE`、フラグ指定が優先) に1つ以上のCA証明書を含むPEMファイルを指定してください。バンドルは2 MiBまでで、空のファイルや不正なファイルはエラーで拒否されます。この設定は `mekiki update` を含むすべての外向き接続に適用されます。ローカル設定専用であり、MCPツールの引数としては公開されません。
+mekiki のHTTPS通信は、組み込みのWebPKIルートとOSの証明書ストアの両方を信頼し、Unixでは `SSL_CERT_FILE` も尊重します。TLS検知プロキシ配下やエンタープライズ環境では、`--ca-bundle <path>` (または環境変数 `MEKIKI_CA_BUNDLE`、フラグ指定が優先) に1つ以上のCA証明書を含むPEMファイルを指定してください。バンドルは2 MiBまでで、空のファイルや不正なファイルはエラーで拒否されます。この設定は `mekiki update` を含むすべての外向き接続に適用されます。ローカル設定専用であり、MCPツールの引数としては公開されません。
 
 ## フックの信頼済みレジストリ個別許可とローカルポリシー (任意)
 
 `mekiki hook` は既定で、`--index-url` や `--find-links` (`-f`)、`PIP_INDEX_URL` / `PIP_FIND_LINKS` などのレジストリ上書きを `custom_registry_override` としてブロックします。PyTorch の CUDA ホイール (`https://download.pytorch.org/whl/cu124`) や PyG の拡張パッケージ (`https://data.pyg.org/whl/`) のように、公式配布元が既定のレジストリと異なる場合は、ポリシーファイルで配布元と対象パッケージを限定して許可できます。また `pip install -r <file>` や `uv pip install -r <file>` などの `-r` / `--requirement` 指定時は、存在する通常ファイルを検査してパッケージや埋め込みURL・インデックス上書きも検証します。
 
-カスタムポリシーは **部分TOMLの重ね書き** に対応しています。組み込みの `config/default_policy.toml` 全体を再記述する必要はなく、変更したい項目（たとえば `[[hook.trusted_registries]]` のみ）だけを書けば未指定項目は既定値が維持されます（未知キーはエラーになります）。読み込み優先順位は次のとおりです（カレントディレクトリの設定は自動読み込みしません）。
+カスタムポリシーは **部分TOMLの重ね書き** に対応しています。組み込みの `config/default_policy.toml` 全体を再記述する必要はなく、変更したい項目（たとえば `[[hook.trusted_registries]]` のみ）だけを書けば未指定の項目は既定値が維持されます。配列は既定の配列全体を置き換え、未知のキーはエラーになります。読み込み優先順位は次のとおりです（カレントディレクトリの設定は自動読み込みしません）。
 
 1. グローバルオプション `--policy <path>`
 2. 環境変数 `MEKIKI_POLICY=<path>`（空文字は無視）

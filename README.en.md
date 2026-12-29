@@ -18,7 +18,7 @@
 
 <h3 align="center">Stop worrying about hallucinated packages.</h3>
 
-<p align="center">Checks packages live before install, with zero secret leakage.</p>
+<p align="center">Checks package names against live registries and filters outgoing queries for secrets.</p>
 
 <p align="center">
   <a href="#install-with-your-ai-agent-copy--paste">Install</a> ·
@@ -44,13 +44,13 @@ Install mekiki (https://github.com/sahenjp/mekiki) into this environment.
 
 ## What it does
 
-<p align="center"><img src="docs/images/features.en.svg" alt="mekiki core features: stop bad installs, pick on real facts, zero leakage" width="100%"></p>
+<p align="center"><img src="docs/images/features.en.svg" alt="mekiki core features: stop bad installs, pick on real facts, filter outgoing queries" width="100%"></p>
 
 ```console
 $ echo 'npm install lodahs' | mekiki hook          # block fake packages
 $ mekiki scan-skill ./skills/example                # scan agent skills for prompt injection
 $ mekiki compare tokio-rs/tokio BurntSushi/rust-csv # compare candidates on real data
-$ mekiki audit Cargo.lock                           # audit every dependency
+$ mekiki audit Cargo.lock                           # audit dependencies up to the limit
 ```
 
 Beyond packages, the same discipline covers papers, numbers, models, and advisories:
@@ -58,14 +58,20 @@ Beyond packages, the same discipline covers papers, numbers, models, and advisor
 ```console
 $ mekiki paper 10.1038/s41586-020-2649-2   # retractions, errata, trial registration
 $ mekiki paper 10.1038/s41586-020-2649-2 --refs  # snowball the citation graph
-$ mekiki scrutinize ./table1.xlsx          # recompute the reported numbers
+$ mekiki scrutinize ./table1.xlsx          # check formulas against cached values
 $ mekiki scrutinize ./paper.pdf --profile paper  # statistics, hidden text, reused plots
+$ mekiki scrutinize ./panel.png --kind image  # look for reused regions in a raster figure
+$ mekiki scrutinize ./article.nxml --kind jats  # check JATS XML tables and reagent labels
+$ mekiki scrutinize ./article.nxml --gencode transcripts.fa.gz  # check labels against local transcripts
+$ mekiki scrutinize ./supplement --json    # compare figures across files and PDFs
 $ mekiki scrutinize ./research/topic       # audit a whole imozuru topic directory
 $ mekiki model openai/whisper-large-v3     # pickle risk and linked paper status
 $ mekiki advisory CVE-2021-44228           # verify an advisory ID directly
 ```
 
-All other commands (verify / discover / inspect / alternatives / doctor and more) and every option live in [docs/USAGE.en.md](docs/USAGE.en.md). Verification covers 15 ecosystems; auditing covers 25 manifest and lockfile formats. Run `mekiki update --yes` to self-update.
+For a directory of supplementary files, review `cross_file.findings` and `files_skipped` alongside each file's results. JATS table checks compare counts with percentages and estimates with confidence intervals. The optional `--gencode` check takes a local transcript FASTA for one article. A figure match is a reason to review the original panels.
+
+All other commands (verify / discover / inspect / alternatives / doctor and more) and every option live in [docs/USAGE.en.md](docs/USAGE.en.md). Verification covers 15 ecosystems; auditing covers 25 manifest and lockfile formats.
 
 ## Recommended companion stack: RustXNG + RustCrawl
 
@@ -81,7 +87,11 @@ mekiki setup --stack
 
 Setup, security properties, and an adoption checklist are in [docs/RUSTXNG_RUSTCRAWL.md](docs/RUSTXNG_RUSTCRAWL.md).
 
-The [imozuru bridge](skills/mekiki/SKILL.md#optional-imozuru-handoff) works in both directions. `collect --extended` pulls repositories, papers, clinical trials, advisories, and Hub artifacts out of a research log, `export` writes citation snowballs and verification results back into it, and `mekiki scrutinize <topic_dir>` audits a whole corpus for quotes that are not verbatim and saved pages that carry instructions. Conversion runs offline.
+The [imozuru bridge](skills/mekiki/SKILL.md#optional-imozuru-handoff) works in both directions. `collect --extended` pulls repositories, papers, clinical trials, advisories, and Hub artifacts out of a research log, `export` writes citation snowballs and verification results back into it, and `mekiki scrutinize <topic_dir>` audits a whole corpus for quotes that do not match their sources and saved pages that carry instructions. Conversion runs offline.
+
+## Update
+
+Run `mekiki update --yes` to update the CLI.
 
 ## Manual install
 
