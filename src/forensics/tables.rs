@@ -132,7 +132,10 @@ impl Row<'_> {
         let headers = &self.table.headers;
         for (i, header) in headers.iter().enumerate() {
             let lower = header.to_lowercase();
-            if ["log", "ln", "beta", "β"].iter().any(|s| lower.contains(s)) {
+            if lower
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|word| matches!(word, "log" | "ln" | "beta" | "\u{03b2}"))
+            {
                 continue;
             }
             let Some(metric) = re.ratio.find(header) else {
@@ -615,6 +618,18 @@ mod tests {
             ("Trait|Cases (n = 200)", "Age, mean (SD)|60 (12.4)", 0),
         ] {
             assert_eq!(scan(headers, row), (count, vec![]), "{headers} / {row}");
+        }
+    }
+
+    #[test]
+    fn whole_word_log_scale_exclusion() {
+        for header in ["Oncology HR (95% CI)", "HR (95% CI) for illness"] {
+            let (checked, findings) = scan(header, "2.50 (3.10 to 4.20)");
+            assert_eq!(checked, 1, "{header}");
+            assert_eq!(findings, ["stat_ratio_ci_bounds_impossible"], "{header}");
+        }
+        for header in ["ln HR (95% CI)", "Log odds ratio (95% CI)"] {
+            assert_eq!(scan(header, "2.50 (3.10 to 4.20)"), (0, vec![]), "{header}");
         }
     }
 }

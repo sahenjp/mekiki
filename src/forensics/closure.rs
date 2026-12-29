@@ -1,6 +1,6 @@
 //! Closure checks between reported estimates, intervals, and derived metrics.
 
-use crate::forensics::stats::{LineIndex, p_value_z, rounding_delta};
+use crate::forensics::stats::{LineIndex, p_value_z, parse_reported_p, rounding_delta};
 use crate::forensics::{ForensicFinding, ForensicSeverity};
 use regex::{Captures, Regex};
 use std::sync::OnceLock;
@@ -22,7 +22,7 @@ fn regexes() -> &'static ClosureRegexes {
             r"\s*(?:[=:,]|of|was|were)?\s*({POS})\s*[,;(\[]*\s*([0-9]+(?:\.[0-9]+)?)\s*%\s*(?:CI|confidence\s+interval)\s*[,:=]?\s*[(\[]?\s*({POS})\s*(?:-|to|,|;|\x{{2013}}|\x{{2014}}|\x{{2026}}|\x{{2212}})\s*({POS})"
         );
         let ratio = Regex::new(&format!(
-            r"(?i)\b((?:odds|hazard|risk|rate)\s+ratios?|(?-i:a?OR|a?HR|a?RR|IRR))\b(?:\s*[(\[](?-i:a?OR|a?HR|a?RR|IRR)[)\]])?{ci}\s*[)\]]*(?:\s*[,;]?\s*p\s*(<=|>=|=|<|>|\x{{2264}}|\x{{2265}})\s*({POS}))?"
+            r"(?i)\b((?:odds|hazard|risk|rate)\s+ratios?|(?-i:a?OR|a?HR|a?RR|IRR))\b(?:\s*[(\[](?-i:a?OR|a?HR|a?RR|IRR)[)\]])?{ci}\s*[)\]]*(?:\s*[,;]?\s*p\s*(<=|>=|=|<|>|\x{{2264}}|\x{{2265}})\s*({POS}(?:(?:e|\s*\x{{00D7}}\s*10\s*\^\s*)[+\x{{2212}}-]?[0-9]+\b)?))?"
         ))
         .expect("valid ratio regex");
         let auc = Regex::new(&format!(r"(?i)\b(AUROC|AUC|C-index|C-statistic)\b{ci}"))
@@ -225,11 +225,20 @@ fn check_ratio(caps: &Captures<'_>, line: usize) -> Check {
             "Check for transcription errors; exact, bootstrap, and Bayesian intervals can be asymmetric.",
         )));
     }
-    if let (Some(op), Some(p)) = (caps.get(6), Reported::capture(caps, 7))
+    if let (Some(op), Some(p_match)) = (caps.get(6), caps.get(7))
+        && let Some((value, half)) = parse_reported_p(p_match.as_str())
         && let Some(implied) = implied_p_range(z, point, low, high)
-        && p_contradicts(op.as_str(), p, implied)
+        && p_contradicts(
+            op.as_str(),
+            Reported {
+                value,
+                lo: value - half,
+                hi: value + half,
+            },
+            implied,
+        )
     {
-        evidence["reported_p"] = format!("{}{}", op.as_str(), p.value).into();
+        evidence["reported_p"] = format!("{}{}", op.as_str(), value).into();
         evidence["implied_p_min"] = implied.0.into();
         evidence["implied_p_max"] = implied.1.into();
         return Some(Some(finding(
@@ -241,7 +250,7 @@ fn check_ratio(caps: &Captures<'_>, line: usize) -> Check {
                 implied.0,
                 implied.1,
                 op.as_str(),
-                p.value
+                value
             ),
             evidence,
             "Confirm which test produced the p-value; log-rank and Wald tests can differ near the threshold.",
@@ -503,10 +512,27 @@ mod tests {
             ("precision 90.0%, recall 60.0%, F1 72.0%", 1),
             ("macro-averaged precision 0.90, recall 0.60, F1 0.60", 0),
             ("either 3 or 2.5 (95% CI 3.1-4.2)", 0),
+            ("OR = 2.00 (95% CI 1.47-2.72), p = 1e-5", 1),
+            ("OR = 2.00 (95% CI 1.47-2.72), p = 2.3e-4", 1),
         ] {
             let (checked, findings) = scan_closure_claims(text, &LineIndex::new(text));
             assert!(findings.is_empty(), "{text}: {findings:?}");
             assert_eq!(checked, count, "{text}");
+        }
+
+        for bad in [
+            "OR = 1.10 (95% CI 0.80-1.51), p = 1e-5",
+            "HR 1.10 (95% CI 0.80-1.51), p = 2.3e-4",
+        ] {
+            let (_, findings) = scan_closure_claims(bad, &LineIndex::new(bad));
+            assert_eq!(
+                findings
+                    .iter()
+                    .map(|f| f.rule_id.as_str())
+                    .collect::<Vec<_>>(),
+                ["stat_ratio_ci_p_mismatch"],
+                "{bad}"
+            );
         }
     }
 }

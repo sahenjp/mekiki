@@ -615,7 +615,7 @@ pub(crate) fn rounding_delta(raw: &str) -> f64 {
     0.5 * 10f64.powi(-d)
 }
 
-fn parse_reported_p(raw: &str) -> Option<(f64, f64)> {
+pub(crate) fn parse_reported_p(raw: &str) -> Option<(f64, f64)> {
     let normalized = raw
         .replace(char::is_whitespace, "")
         .replace("×10^", "e")
@@ -641,8 +641,12 @@ struct StatRegexes {
     mean_sd_n: Regex,
     pct: Regex,
     integer: Regex,
+    continuous: Regex,
+    negated_prefix: Regex,
     one_tail: Regex,
     two_tail: Regex,
+    upper_tail: Regex,
+    lower_tail: Regex,
 }
 
 fn stat_regexes() -> &'static StatRegexes {
@@ -681,7 +685,7 @@ fn stat_regexes() -> &'static StatRegexes {
         ))
         .expect("valid grimmer regex");
         let pct = Regex::new(
-            r"(?i)\b([0-9]+)\s*/\s*([0-9]+)\s*\(\s*([0-9]+(?:\.[0-9]+)?)\s*%\s*\)",
+            r"(?i)\b([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)\s*/\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)\s*\(\s*([0-9]+(?:\.[0-9]+)?)\s*%\s*\)",
         )
         .expect("valid percentage regex");
         StatRegexes {
@@ -694,8 +698,21 @@ fn stat_regexes() -> &'static StatRegexes {
             mean_sd_n,
             pct,
             integer: Regex::new(r"(?i)\b(?:likert|integers?|counts?|whole[- ]number)\b").expect("integer scale"),
+            continuous: Regex::new(r"(?i)\bcontinuous\b").expect("continuous scale"),
+            negated_prefix: Regex::new(
+                r"(?i)(?:\bnon[- ]?|\b(?:not(?:\s+an?)?|no|without|never)\s+)$",
+            )
+            .expect("negated prefix"),
             one_tail: Regex::new(r"(?i)\b(?:one|1)[- ](?:sided|tailed)\b").expect("one tail"),
             two_tail: Regex::new(r"(?i)\b(?:two|2)[- ](?:sided|tailed)\b").expect("two tails"),
+            upper_tail: Regex::new(
+                r"(?i)\b(?:upper|right)[- ]?(?:tail(?:ed)?|sided)\b|\bgreater[- ](?:tail(?:ed)?|sided)\b|\b(?:one|1)[- ](?:sided|tailed)\s*[,(:=\s]+\s*['\x22]?(?:upper|right|greater)\b|\b(?:alternative|alt|h1|ha|direction|tail)\s*(?:hypothesis)?\s*[:=\s(]+\s*['\x22]?greater\b|\(\s*greater\s*\)",
+            )
+            .expect("upper tail"),
+            lower_tail: Regex::new(
+                r"(?i)\b(?:lower|left)[- ]?(?:tail(?:ed)?|sided)\b|\bless[- ](?:tail(?:ed)?|sided)\b|\b(?:one|1)[- ](?:sided|tailed)\s*[,(:=\s]+\s*['\x22]?(?:lower|left|less)\b|\b(?:alternative|alt|h1|ha|direction|tail)\s*(?:hypothesis)?\s*[:=\s(]+\s*['\x22]?less\b|\(\s*less\s*\)",
+            )
+            .expect("lower tail"),
         }
     })
 }
@@ -774,6 +791,8 @@ fn evaluate_claim(
     let re = stat_regexes();
     let one = symmetric && re.one_tail.is_match(context);
     let two = symmetric && re.two_tail.is_match(context);
+    let upper = symmetric && re.upper_tail.is_match(context);
+    let lower = symmetric && re.lower_tail.is_match(context);
     let compute = |v: f64| match parts.kind {
         "t" => p_value_t(v, parts.df1),
         "F" => p_value_f(v, parts.df1, df2),
@@ -796,11 +815,50 @@ fn evaluate_claim(
     } else {
         stat.abs() + delta
     };
-    let (Some(lower), Some(upper)) = (compute(far), compute(near)) else {
+    let (Some(lower_two), Some(upper_two)) = (compute(far), compute(near)) else {
         return false;
     };
-    let factor = if one && !two { 0.5 } else { 1.0 };
-    let (p, p_lo, p_hi) = (central * factor, lower * factor, upper * factor);
+    let (p, p_lo, p_hi, alt_range, decision_lo, decision_hi) =
+        if symmetric && (upper ^ lower) && !two {
+            let x_lo = if parts.kind == "r" {
+                (stat - delta).max(-1.0)
+            } else {
+                stat - delta
+            };
+            let x_hi = if parts.kind == "r" {
+                (stat + delta).min(1.0)
+            } else {
+                stat + delta
+            };
+            let (Some(p_at_lo), Some(p_at_hi)) = (compute(x_lo), compute(x_hi)) else {
+                return false;
+            };
+            let upper_from = |v: f64, p2: f64| if v >= 0.0 { 0.5 * p2 } else { 1.0 - 0.5 * p2 };
+            let lower_from = |v: f64, p2: f64| if v <= 0.0 { 0.5 * p2 } else { 1.0 - 0.5 * p2 };
+            let (p, lo, hi) = if upper {
+                (
+                    upper_from(stat, central),
+                    upper_from(x_hi, p_at_hi),
+                    upper_from(x_lo, p_at_lo),
+                )
+            } else {
+                (
+                    lower_from(stat, central),
+                    lower_from(x_lo, p_at_lo),
+                    lower_from(x_hi, p_at_hi),
+                )
+            };
+            (p, lo, hi, None, lo, hi)
+        } else if symmetric && one && !two {
+            let (s_lo, s_hi) = (0.5 * lower_two, 0.5 * upper_two);
+            let (l_lo, l_hi) = (1.0 - 0.5 * upper_two, 1.0 - 0.5 * lower_two);
+            (0.5 * central, s_lo, s_hi, Some((l_lo, l_hi)), s_lo, l_hi)
+        } else if !symmetric || (two && !one && !upper && !lower) {
+            (central, lower_two, upper_two, None, lower_two, upper_two)
+        } else {
+            let alt = (0.5 * lower_two, 0.5 * upper_two);
+            (central, lower_two, upper_two, Some(alt), alt.0, upper_two)
+        };
     let line = lines.line(offset);
     let alpha = 0.05;
 
@@ -834,7 +892,6 @@ fn evaluate_claim(
         ">" => b > lo,
         _ => a <= hi && b >= lo,
     };
-    let ambiguous = symmetric && one == two;
     let ctx = StatFindingCtx {
         parts,
         line,
@@ -849,7 +906,7 @@ fn evaluate_claim(
         findings.push(finding);
         return true;
     }
-    if overlaps(p_lo, p_hi) || (ambiguous && overlaps(lower / 2.0, upper / 2.0)) {
+    if overlaps(p_lo, p_hi) || alt_range.is_some_and(|(a, b)| overlaps(a, b)) {
         return true;
     }
     let mut finding = pvalue_bound_finding(&ctx, op, p_raw, reported_p);
@@ -857,7 +914,6 @@ fn evaluate_claim(
     finding.evidence["reported_p"] = reported_p.into();
     finding.evidence["rounding_tolerance"] = half_ulp.into();
     findings.push(finding);
-    let decision_lo = if ambiguous { lower / 2.0 } else { p_lo };
     if (hi < alpha || (hi == alpha && op == "<")) && decision_lo >= alpha {
         findings.push(decision_error_finding(
             &ctx,
@@ -865,7 +921,7 @@ fn evaluate_claim(
             reported_p,
             "reported significant but recomputed p is at least 0.05",
         ));
-    } else if lo >= alpha && p_hi < alpha {
+    } else if lo >= alpha && decision_hi < alpha {
         findings.push(decision_error_finding(
             &ctx,
             p_raw,
@@ -874,6 +930,16 @@ fn evaluate_claim(
         ));
     }
     true
+}
+
+fn is_integer_scale(context: &str) -> bool {
+    let re = stat_regexes();
+    if re.continuous.is_match(context) {
+        return false;
+    }
+    re.integer
+        .find_iter(context)
+        .any(|m| !re.negated_prefix.is_match(&context[..m.start()]))
 }
 
 fn decision_error_finding(
@@ -1105,7 +1171,7 @@ pub fn scan_stat_claims(text: &str) -> (usize, Vec<ForensicFinding>) {
                 findings.push(ForensicFinding {
                     rule_id: "stat_grimmer_inconsistency".to_owned(),
                     category: "stats_closure".to_owned(),
-                    severity: if re.integer.is_match(nearby(text, whole)) { ForensicSeverity::High } else { ForensicSeverity::Low },
+                    severity: if is_integer_scale(nearby(text, whole)) { ForensicSeverity::High } else { ForensicSeverity::Low },
                     location: format!("line {line}"),
                     detail: format!(
                         "GRIMMER: assuming an integer scale, N = {n}, mean = {mean_raw}, SD = {sd_raw} fail necessary integer moment conditions."
@@ -1139,7 +1205,7 @@ pub fn scan_stat_claims(text: &str) -> (usize, Vec<ForensicFinding>) {
                 findings.push(ForensicFinding {
                     rule_id: "stat_grim_inconsistency".to_owned(),
                     category: "stats_closure".to_owned(),
-                    severity: if re.integer.is_match(nearby(text, whole)) { ForensicSeverity::High } else { ForensicSeverity::Low },
+                    severity: if is_integer_scale(nearby(text, whole)) { ForensicSeverity::High } else { ForensicSeverity::Low },
                     location: format!("line {line}"),
                     detail: format!(
                         "GRIM: assuming an integer scale, N = {n}, mean = {mean_raw} fail the integer total condition."
@@ -1712,6 +1778,54 @@ mod tests {
         let finding = finding.expect("finding");
         assert_eq!(finding.rule_id, "benford_deviation");
         assert!(finding.severity <= ForensicSeverity::Medium);
+    }
+
+    #[test]
+    fn directional_tails_negated_integers_and_comma_fractions() {
+        for pass in [
+            "One-sided upper-tail z = -1.750, p = .9599",
+            "One-sided lower-tail z = -1.750, p = .0401",
+            "One-sided lower-tail z = 1.750, p = .9599",
+            "One-sided right-tail t(30) = -2.042, p = .975",
+            "One-sided left-tail r(28) = 0.361, p = .975",
+            "One-sided z = -1.750, p = .9599",
+            "One-sided z = -1.750, p = .0401",
+            "Scores were greater in group A, z = 1.96, p = .050",
+            "Observed 1,234/2000 (61.7%) and 1,234/2,000 (61.7%) responses.",
+        ] {
+            let (_, f) = scan_stat_claims(pass);
+            assert!(f.is_empty(), "{pass}: {f:?}");
+        }
+
+        for fail in [
+            "One-sided upper-tail z = -1.750, p = .0401",
+            "One-sided lower-tail z = 1.750, p = .0401",
+        ] {
+            let (_, f) = scan_stat_claims(fail);
+            assert!(
+                f.iter().any(|x| x.rule_id == "stat_pvalue_mismatch")
+                    && f.iter().any(|x| x.rule_id == "stat_decision_error"),
+                "{fail}: {f:?}"
+            );
+        }
+
+        let (_, f) = scan_stat_claims("Observed 1,234/2000 (10.0%) responses.");
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].rule_id, "stat_percentage_closure_mismatch");
+        assert_eq!(f[0].evidence["numerator"], 1234);
+        assert_eq!(f[0].evidence["denominator"], 2000);
+
+        for low in [
+            "Weights in kg (non-integer) had Mean = 2.1, N = 5.",
+            "Weights in kg (not integer) had Mean = 2.1, N = 5.",
+            "Weights in kg (not integers) had Mean = 2.1, N = 5.",
+            "Weights in kg (continuous) had Mean = 2.1, N = 5.",
+            "Weights in kg (non-integer) had Mean = 2.1, SD = 1.00, N = 3.",
+        ] {
+            let (_, f) = scan_stat_claims(low);
+            assert_eq!(f.len(), 1, "{low}");
+            assert_eq!(f[0].severity, ForensicSeverity::Low, "{low}");
+        }
     }
 
     #[test]

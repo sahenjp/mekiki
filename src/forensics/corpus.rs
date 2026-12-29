@@ -142,8 +142,12 @@ struct Examined {
     figures: Vec<Figure>,
 }
 
-fn examine(label: &str, bytes: &[u8]) -> Result<Examined, String> {
-    let kind = kind_of(label).unwrap_or("text");
+fn examine(path: &Path, label: &str, bytes: &[u8]) -> Result<Examined, String> {
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| label.to_owned());
+    let kind = kind_of(&file_name).unwrap_or("text");
     let text = || std::str::from_utf8(bytes).map_err(|_| "expected UTF-8 text".to_owned());
     let mut figures = Vec::new();
     let report = match kind {
@@ -179,7 +183,7 @@ fn examine(label: &str, bytes: &[u8]) -> Result<Examined, String> {
             super::scrutinize_jats(label, xml)
         }
         "csv" => super::scrutinize_csv(label, text()?),
-        "code" => super::scrutinize_code(label, label, text()?),
+        "code" => super::scrutinize_code(label, &file_name, text()?),
         _ => super::scrutinize_text(label, text()?),
     };
     Ok(Examined { report, figures })
@@ -199,35 +203,49 @@ pub fn scrutinize_corpus(
         let name = path.to_string_lossy().replace('\\', "/");
         crate::clients::clean(&name, 255).0
     };
+    let is_supported_path = |path: &Path| {
+        path.file_name()
+            .and_then(|n| kind_of(&n.to_string_lossy()))
+            .is_some()
+    };
+    let mut skipped_supported: Vec<bool> = skipped
+        .iter()
+        .map(|s| is_supported_path(Path::new(&s.file)))
+        .collect();
     for file in &mut skipped {
         file.file = relative(Path::new(&file.file));
     }
     let results = figures::parallel(paths.len(), |i| {
         let label = relative(&paths[i]);
-        let examined = read(&paths[i]).and_then(|bytes| examine(&label, &bytes));
-        (label, examined)
+        let examined = read(&paths[i]).and_then(|bytes| examine(&paths[i], &label, &bytes));
+        (label, is_supported_path(&paths[i]), examined)
     });
     let mut reports = Vec::new();
     let mut all_figures = Vec::new();
     let mut owners = Vec::new();
-    for (label, result) in results {
+    for (label, supported, result) in results {
         match result {
             Ok(examined) => {
                 owners.extend(std::iter::repeat_n(reports.len(), examined.figures.len()));
                 all_figures.extend(examined.figures);
                 reports.push(examined.report);
             }
-            Err(reason) => skipped.push(SkippedFile {
-                file: label,
-                reason: crate::clients::clean(&reason, 256).0,
-            }),
+            Err(reason) => {
+                skipped_supported.push(supported);
+                skipped.push(SkippedFile {
+                    file: label,
+                    reason: crate::clients::clean(&reason, 256).0,
+                });
+            }
         }
     }
     if reports.is_empty()
-        && skipped.iter().all(|s| {
-            kind_of(&s.file).is_none()
-                || matches!(s.reason.as_str(), "small image" | "not a JATS article XML")
-        })
+        && skipped
+            .iter()
+            .zip(&skipped_supported)
+            .all(|(s, &supported)| {
+                !supported || matches!(s.reason.as_str(), "small image" | "not a JATS article XML")
+            })
     {
         return Err("No supported files could be examined in this directory".to_owned());
     }
@@ -279,12 +297,15 @@ pub fn scrutinize_corpus(
     );
     // An unreadable supported file means the directory was not fully examined.
     if verdict == VerifyStatus::Pass
-        && skipped.iter().any(|s| {
-            s.reason.starts_with("unreadable directory")
-                || s.reason.ends_with("limit")
-                || kind_of(&s.file).is_some()
-                    && !matches!(s.reason.as_str(), "small image" | "not a JATS article XML")
-        })
+        && skipped
+            .iter()
+            .zip(&skipped_supported)
+            .any(|(s, &supported)| {
+                s.reason.starts_with("unreadable directory")
+                    || s.reason.ends_with("limit")
+                    || supported
+                        && !matches!(s.reason.as_str(), "small image" | "not a JATS article XML")
+            })
     {
         verdict = VerifyStatus::Warn;
     }
@@ -367,6 +388,70 @@ mod tests {
         assert_eq!(
             result,
             &render_forensic_sarif(&other)["runs"][0]["results"][0]
+        );
+    }
+
+    #[test]
+    fn dispatches_by_real_extension_past_255_char_display_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let deep = temp
+            .path()
+            .join("a".repeat(90))
+            .join("b".repeat(90))
+            .join("c".repeat(90));
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(
+            deep.join("dup.csv"),
+            "x,y\n1.0,1.0\n2.5,2.5\n4.2,4.2\n7.7,7.7\n9.1,9.1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            deep.join("article.xml"),
+            "<article><body><p>OK</p></sec></article>",
+        )
+        .unwrap();
+        std::fs::write(
+            deep.join("gen.R"),
+            "x <- rnorm(10)\nwrite.csv(x, 'out.csv')\n",
+        )
+        .unwrap();
+
+        let report = scrutinize_corpus(temp.path(), ScrutinyProfile::General, |p| {
+            std::fs::read(p).map_err(|e| e.to_string())
+        })
+        .unwrap();
+        assert_eq!(report.files_examined, 3);
+        assert!(
+            report.files_skipped.is_empty(),
+            "{:?}",
+            report.files_skipped
+        );
+        let kinds: Vec<_> = report
+            .files
+            .iter()
+            .map(|f| f.artifact_kind.as_str())
+            .collect();
+        assert!(kinds.contains(&"csv"), "{kinds:?}");
+        assert!(kinds.contains(&"jats"), "{kinds:?}");
+        assert!(kinds.contains(&"code"), "{kinds:?}");
+        let merged = report.merged();
+        assert!(
+            merged
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "column_exact_duplicate")
+        );
+        assert!(
+            merged
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "jats_incomplete")
+        );
+        assert!(
+            merged
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "code_rng_synthesis_no_input")
         );
     }
 }

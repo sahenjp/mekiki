@@ -229,6 +229,14 @@ def review_level(row):
     raise ValueError(f"missing or unknown finding level {level!r}")
 
 
+def pair_regions(names, boxes):
+    if len(names) != len(boxes):
+        raise ValueError(
+            f"mismatched region counts: {len(names)} figure(s) vs {len(boxes)} box(es)"
+        )
+    return [[Path(n).name, b] for n, b in zip(names, boxes)]
+
+
 def run_mekiki(binary, case):
     out = subprocess.run(
         [binary, "--json", "scrutinize", str(case)], capture_output=True, text=True, timeout=60
@@ -248,9 +256,7 @@ def run_mekiki(binary, case):
                         "rule": f["rule_id"],
                         "evidence": {k: v for k, v in e.items() if k.startswith("ma") or k.startswith("me")},
                         "review": review_level(f),
-                        "regions": [
-                            [Path(n).name, r] for n, r in zip(e["figures"], e["regions_xyxy"])
-                        ],
+                        "regions": pair_regions(e["figures"], e["regions_xyxy"]),
                     }
                 )
     return hits
@@ -277,7 +283,7 @@ def run_science_audit(binary, case):
             {
                 "rule": row.get("rule"),
                 "review": review_level(row),
-                "regions": [[Path(a).name, b] for a, b in zip(e["assets"], boxes)],
+                "regions": pair_regions(e["assets"], boxes),
             }
         )
     return hits

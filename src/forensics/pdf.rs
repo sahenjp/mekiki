@@ -225,65 +225,95 @@ struct ParseStatus {
     encrypted: bool,
 }
 
-// Never retry a failed marker search from inside the same stream.
-fn parse_pdf_objects(bytes: &[u8]) -> (Vec<PdfObject>, ParseStatus) {
-    let mut status = ParseStatus::default();
-    let mut objects = Vec::new();
+#[derive(Default)]
+struct ParsedPdf {
+    objects: Vec<PdfObject>,
+    parsed_offsets: BTreeSet<usize>,
+    xref_table_offsets: Vec<usize>,
+    startxref_offsets: Vec<usize>,
+    prev_offsets: Vec<usize>,
+    status: ParseStatus,
+}
+
+fn parse_pdf_objects_with_offsets(bytes: &[u8]) -> ParsedPdf {
+    let mut parsed = ParsedPdf::default();
     let mut budget = MAX_MALFORMED_SCAN;
     let mut pos = 0usize;
     let mut previous = [None; 2];
+    let mut previous_starts = [0usize; 2];
     while pos < bytes.len() {
         let start = pos;
         let input = &bytes[..bytes.len().min(pos.saturating_add(budget))];
         skip_ws(input, &mut pos);
         if pos == input.len() {
-            status.incomplete |= pos < bytes.len();
+            parsed.status.incomplete |= pos < bytes.len();
             break;
         }
+        let token_start = pos;
         let Some(token) = atom(input, &mut pos) else {
-            status.incomplete = true;
+            parsed.status.incomplete = true;
             break;
         };
         if token == b"trailer" {
             if let Some(body) = value(input, &mut pos) {
                 let mut dict = body.to_vec();
                 unescape_names(&mut dict);
-                status.incomplete |= !dict.starts_with(b"<<") || !valid_body(&dict);
-                status.encrypted |= field(&dict, b"/Encrypt").is_some();
+                parsed.status.incomplete |= !dict.starts_with(b"<<") || !valid_body(&dict);
+                parsed.status.encrypted |= field(&dict, b"/Encrypt").is_some();
+                if let Some(prev) = field(&dict, b"/Prev").and_then(number::<usize>) {
+                    parsed.prev_offsets.push(prev);
+                }
             } else {
-                status.incomplete = true;
+                parsed.status.incomplete = true;
+            }
+        } else if token == b"xref" {
+            parsed.xref_table_offsets.push(token_start);
+        } else if token == b"startxref" {
+            let mut j = pos;
+            if let Some(off) = atom(input, &mut j).and_then(number::<usize>) {
+                if off < bytes.len() {
+                    parsed.startxref_offsets.push(off);
+                } else {
+                    parsed.status.incomplete = true;
+                }
+                pos = j;
+            } else {
+                parsed.status.incomplete = true;
             }
         } else if token == b"obj" {
             let [Some(id), Some(_)] = previous else {
-                status.incomplete = true;
+                parsed.status.incomplete = true;
                 break;
             };
-            if objects.len() >= MAX_OBJECTS {
-                status.incomplete = true;
+            if parsed.objects.len() >= MAX_OBJECTS {
+                parsed.status.incomplete = true;
                 break;
             }
+            parsed.parsed_offsets.insert(previous_starts[0]);
             let Some(body) = value(input, &mut pos) else {
-                status.incomplete = true;
+                parsed.status.incomplete = true;
                 break;
             };
             let mut dict = body.to_vec();
             unescape_names(&mut dict);
-            status.incomplete |= !valid_body(&dict);
+            parsed.status.incomplete |= !valid_body(&dict);
             let mut end = pos;
             let mut next = atom(input, &mut end);
             let mut stream = None;
             if next == Some(b"stream") {
                 pos = end;
                 if !dict.starts_with(b"<<") {
-                    status.incomplete = true;
+                    parsed.status.incomplete = true;
                 }
-                if let Some(data) = read_stream(input, &mut pos, &dict, &mut status.incomplete) {
+                if let Some(data) =
+                    read_stream(input, &mut pos, &dict, &mut parsed.status.incomplete)
+                {
                     stream = Some(data.to_vec());
                     end = pos;
                     next = atom(input, &mut end);
                 } else {
-                    status.incomplete = true;
-                    objects.push(PdfObject {
+                    parsed.status.incomplete = true;
+                    parsed.objects.push(PdfObject {
                         number: id,
                         dict,
                         stream,
@@ -294,19 +324,425 @@ fn parse_pdf_objects(bytes: &[u8]) -> (Vec<PdfObject>, ParseStatus) {
             if next == Some(b"endobj") {
                 pos = end;
             } else {
-                status.incomplete = true;
+                parsed.status.incomplete = true;
             }
-            objects.push(PdfObject {
+            parsed.objects.push(PdfObject {
                 number: id,
                 dict,
                 stream,
             });
         }
         previous = [previous[1], number::<u64>(token)];
+        previous_starts = [previous_starts[1], token_start];
         budget = budget.saturating_sub(pos - start);
     }
-    status.incomplete |= objects.is_empty();
-    (objects, status)
+    parsed.status.incomplete |= parsed.objects.is_empty();
+    parsed
+}
+
+// Never retry a failed marker search from inside the same stream.
+#[cfg(test)]
+fn parse_pdf_objects(bytes: &[u8]) -> (Vec<PdfObject>, ParseStatus) {
+    let parsed = parse_pdf_objects_with_offsets(bytes);
+    (parsed.objects, parsed.status)
+}
+
+const MAX_DIRECT_OBJECT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_XREF_SECTIONS: usize = 64;
+const MAX_DIRECT_INSPECTIONS: usize = 1024;
+
+fn is_object_stream(dict: &[u8], has_stream: bool) -> bool {
+    field(dict, b"/Type") == Some(b"/ObjStm")
+        || (has_stream && field(dict, b"/N").is_some() && field(dict, b"/First").is_some())
+}
+
+fn parse_object_at(bytes: &[u8], offset: usize, incomplete: &mut bool) -> Option<PdfObject> {
+    if offset >= bytes.len() {
+        *incomplete = true;
+        return None;
+    }
+    let input = &bytes[..bytes
+        .len()
+        .min(offset.saturating_add(MAX_DIRECT_OBJECT_BYTES))];
+    let mut pos = offset;
+    let id = atom(input, &mut pos).and_then(number::<u64>)?;
+    let _gen = atom(input, &mut pos).and_then(number::<u32>)?;
+    if atom(input, &mut pos) != Some(b"obj") {
+        return None;
+    }
+    let body = value(input, &mut pos)?;
+    let mut dict = body.to_vec();
+    unescape_names(&mut dict);
+    if !valid_body(&dict) {
+        *incomplete = true;
+    }
+    let mut end = pos;
+    let mut next = atom(input, &mut end);
+    let mut stream = None;
+    if next == Some(b"stream") {
+        pos = end;
+        if !dict.starts_with(b"<<") {
+            *incomplete = true;
+        }
+        if let Some(data) = read_stream(input, &mut pos, &dict, incomplete) {
+            stream = Some(data.to_vec());
+            end = pos;
+            next = atom(input, &mut end);
+        } else {
+            *incomplete = true;
+        }
+    }
+    if next != Some(b"endobj") {
+        *incomplete = true;
+    }
+    Some(PdfObject {
+        number: id,
+        dict,
+        stream,
+    })
+}
+
+fn parse_int_array(bytes: &[u8]) -> Option<Vec<usize>> {
+    let mut i = 0;
+    if atom(bytes, &mut i) != Some(b"[") {
+        return None;
+    }
+    let mut values = Vec::new();
+    while let Some(tok) = atom(bytes, &mut i) {
+        if tok == b"]" {
+            return Some(values);
+        }
+        values.push(number::<usize>(tok)?);
+    }
+    None
+}
+
+fn read_be_u64(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0u64, |acc, &b| (acc << 8) | u64::from(b))
+}
+
+fn parse_xref_table(
+    bytes: &[u8],
+    offset: usize,
+    live_offsets: &mut Vec<usize>,
+    prev_offsets: &mut Vec<usize>,
+    status: &mut ParseStatus,
+) -> bool {
+    let mut pos = offset;
+    if atom(bytes, &mut pos) != Some(b"xref") {
+        return false;
+    }
+    let mut total_entries = 0usize;
+    let mut parsed_subsection = false;
+    loop {
+        let mut probe = pos;
+        let Some(tok) = atom(bytes, &mut probe) else {
+            status.incomplete = true;
+            break;
+        };
+        if tok == b"trailer" {
+            pos = probe;
+            if let Some(body) = value(bytes, &mut pos) {
+                let mut dict = body.to_vec();
+                unescape_names(&mut dict);
+                status.incomplete |= !dict.starts_with(b"<<") || !valid_body(&dict);
+                status.encrypted |= field(&dict, b"/Encrypt").is_some();
+                if let Some(prev) = field(&dict, b"/Prev").and_then(number::<usize>) {
+                    prev_offsets.push(prev);
+                }
+            } else {
+                status.incomplete = true;
+            }
+            break;
+        }
+        if tok == b"startxref" {
+            break;
+        }
+        let Some(_) = number::<u64>(tok) else {
+            status.incomplete = true;
+            break;
+        };
+        pos = probe;
+        let Some(count) = atom(bytes, &mut pos).and_then(number::<usize>) else {
+            status.incomplete = true;
+            break;
+        };
+        if count > MAX_OBJECTS.saturating_sub(total_entries) {
+            status.incomplete = true;
+            break;
+        }
+        parsed_subsection = true;
+        total_entries += count;
+        for _ in 0..count {
+            let Some(entry_off) = atom(bytes, &mut pos).and_then(number::<usize>) else {
+                status.incomplete = true;
+                return parsed_subsection;
+            };
+            let Some(_) = atom(bytes, &mut pos).and_then(number::<u32>) else {
+                status.incomplete = true;
+                return parsed_subsection;
+            };
+            let Some(flag) = atom(bytes, &mut pos) else {
+                status.incomplete = true;
+                return parsed_subsection;
+            };
+            match flag {
+                b"n" => live_offsets.push(entry_off),
+                b"f" => {}
+                _ => status.incomplete = true,
+            }
+        }
+    }
+    status.incomplete |= !parsed_subsection;
+    true
+}
+
+struct XrefCollector<'a> {
+    objects: &'a [PdfObject],
+    latest: &'a BTreeMap<u64, usize>,
+    live_offsets: Vec<usize>,
+    prev_offsets: Vec<usize>,
+    budget: &'a mut usize,
+}
+
+fn parse_xref_stream(
+    dict: &[u8],
+    stream: &[u8],
+    ctx: &mut XrefCollector<'_>,
+    incomplete: &mut bool,
+) {
+    if let Some(prev) = field(dict, b"/Prev").and_then(number::<usize>) {
+        ctx.prev_offsets.push(prev);
+    }
+    let Some(mut data) = decode_content_stream(dict, stream, ctx.budget) else {
+        *incomplete = true;
+        return;
+    };
+    if let Some(parms_raw) = field(dict, b"/DecodeParms")
+        && let Some(parms) = resolve(parms_raw, ctx.objects, ctx.latest)
+    {
+        let predictor = dict_image_dim(parms, b"/Predictor").unwrap_or(1);
+        if (10..=15).contains(&predictor) {
+            let columns = dict_image_dim(parms, b"/Columns").unwrap_or(1) as usize;
+            let colors = dict_image_dim(parms, b"/Colors").unwrap_or(1) as usize;
+            let bpc = dict_image_dim(parms, b"/BitsPerComponent").unwrap_or(8) as usize;
+            let Some(stride) = columns.checked_mul(colors) else {
+                *incomplete = true;
+                return;
+            };
+            if bpc != 8
+                || colors == 0
+                || columns == 0
+                || !data.len().is_multiple_of(stride + 1)
+                || undo_png_prediction(&data, colors, stride).is_none_or(|d| {
+                    data = d;
+                    false
+                })
+            {
+                *incomplete = true;
+                return;
+            }
+        } else if predictor != 1 {
+            *incomplete = true;
+            return;
+        }
+    }
+    let Some(w) = field(dict, b"/W").and_then(parse_int_array) else {
+        *incomplete = true;
+        return;
+    };
+    if w.len() != 3 || w.iter().any(|&x| x > 8) {
+        *incomplete = true;
+        return;
+    }
+    let entry_len = w[0] + w[1] + w[2];
+    if entry_len == 0 {
+        *incomplete = true;
+        return;
+    }
+    let total_entries = if let Some(raw_idx) = field(dict, b"/Index") {
+        let Some(idx) = parse_int_array(raw_idx) else {
+            *incomplete = true;
+            return;
+        };
+        if !idx.len().is_multiple_of(2) {
+            *incomplete = true;
+            return;
+        }
+        let mut total = 0usize;
+        for &[_, count] in idx.as_chunks::<2>().0 {
+            let Some(sum) = total.checked_add(count) else {
+                *incomplete = true;
+                return;
+            };
+            total = sum;
+        }
+        total
+    } else if let Some(size) = dict_image_dim(dict, b"/Size") {
+        size as usize
+    } else {
+        *incomplete = true;
+        return;
+    };
+    if total_entries > MAX_OBJECTS || data.len() < total_entries.saturating_mul(entry_len) {
+        *incomplete = true;
+    }
+    let available = (data.len() / entry_len).min(total_entries).min(MAX_OBJECTS);
+    for entry in data[..available * entry_len].chunks_exact(entry_len) {
+        let typ = if w[0] == 0 {
+            1
+        } else {
+            read_be_u64(&entry[..w[0]])
+        };
+        if typ == 1 {
+            if w[1] == 0 {
+                *incomplete = true;
+            } else if let Ok(off) = usize::try_from(read_be_u64(&entry[w[0]..w[0] + w[1]])) {
+                ctx.live_offsets.push(off);
+            } else {
+                *incomplete = true;
+            }
+        }
+    }
+}
+
+fn scan_trailer_startxref(bytes: &[u8], out: &mut Vec<usize>) {
+    let mut start = 0usize;
+    let marker = b"startxref";
+    while out.len() < MAX_XREF_SECTIONS
+        && let Some(rel) = find_subslice(&bytes[start..], marker)
+    {
+        let pos = start + rel;
+        start = pos + marker.len();
+        let before_ok = pos == 0 || space(bytes[pos - 1]);
+        let mut j = start;
+        if before_ok
+            && atom(bytes, &mut j)
+                .and_then(number::<usize>)
+                .is_some_and(|off| off < bytes.len())
+            && atom(bytes, &mut j) == Some(b"%%EOF")
+        {
+            let mut k = start;
+            if let Some(off) = atom(bytes, &mut k).and_then(number::<usize>) {
+                out.push(off);
+            }
+        }
+    }
+}
+
+/// Checks live xref offsets against parsed object start positions and inspects missed targets.
+fn verify_xref_offsets(bytes: &[u8], parsed: &mut ParsedPdf, budget: &mut usize) {
+    let mut pending: Vec<usize> = std::mem::take(&mut parsed.xref_table_offsets);
+    pending.extend(std::mem::take(&mut parsed.startxref_offsets));
+    pending.extend(std::mem::take(&mut parsed.prev_offsets));
+    scan_trailer_startxref(bytes, &mut pending);
+
+    let latest: BTreeMap<u64, usize> = parsed
+        .objects
+        .iter()
+        .enumerate()
+        .map(|(idx, o)| (o.number, idx))
+        .collect();
+    let mut xref_streams = Vec::new();
+    for o in &mut parsed.objects {
+        if field(&o.dict, b"/Type") == Some(b"/XRef")
+            && let Some(stream) = o.stream.take()
+        {
+            xref_streams.push((o.dict.clone(), stream));
+        }
+    }
+    let mut ctx = XrefCollector {
+        objects: &parsed.objects,
+        latest: &latest,
+        live_offsets: Vec::new(),
+        prev_offsets: pending,
+        budget,
+    };
+    for (dict, stream) in xref_streams {
+        parse_xref_stream(&dict, &stream, &mut ctx, &mut parsed.status.incomplete);
+    }
+    let mut live_offsets = ctx.live_offsets;
+    let mut pending = ctx.prev_offsets;
+    let mut extra_objects = Vec::new();
+
+    let mut visited = BTreeSet::new();
+    while let Some(raw_off) = pending.pop() {
+        if visited.len() >= MAX_XREF_SECTIONS {
+            parsed.status.incomplete = true;
+            break;
+        }
+        let mut off = raw_off;
+        while off < bytes.len() && space(bytes[off]) {
+            off += 1;
+        }
+        if off >= bytes.len() {
+            parsed.status.incomplete = true;
+            continue;
+        }
+        if !visited.insert(off) {
+            continue;
+        }
+        if bytes[off..].starts_with(b"xref") && bytes.get(off + 4).is_some_and(|&b| space(b)) {
+            parse_xref_table(
+                bytes,
+                off,
+                &mut live_offsets,
+                &mut pending,
+                &mut parsed.status,
+            );
+        } else if !parsed.parsed_offsets.contains(&off)
+            && let Some(mut obj) = parse_object_at(bytes, off, &mut parsed.status.incomplete)
+        {
+            parsed.status.incomplete = true;
+            parsed.parsed_offsets.insert(off);
+            if field(&obj.dict, b"/Type") == Some(b"/XRef")
+                && let Some(stream) = obj.stream.take()
+            {
+                let mut stream_ctx = XrefCollector {
+                    objects: &parsed.objects,
+                    latest: &latest,
+                    live_offsets,
+                    prev_offsets: pending,
+                    budget,
+                };
+                parse_xref_stream(
+                    &obj.dict,
+                    &stream,
+                    &mut stream_ctx,
+                    &mut parsed.status.incomplete,
+                );
+                live_offsets = stream_ctx.live_offsets;
+                pending = stream_ctx.prev_offsets;
+            }
+            if parsed.objects.len() + extra_objects.len() < MAX_OBJECTS {
+                extra_objects.push(obj);
+            }
+        }
+    }
+    parsed.objects.extend(extra_objects);
+
+    let mut inspected = BTreeSet::new();
+    let mut direct_count = 0usize;
+    for off in live_offsets {
+        let mut aligned = off;
+        while aligned < bytes.len() && space(bytes[aligned]) {
+            aligned += 1;
+        }
+        if parsed.parsed_offsets.contains(&off) || parsed.parsed_offsets.contains(&aligned) {
+            continue;
+        }
+        parsed.status.incomplete = true;
+        if inspected.insert(off)
+            && direct_count < MAX_DIRECT_INSPECTIONS
+            && parsed.objects.len() < MAX_OBJECTS
+        {
+            direct_count += 1;
+            if let Some(obj) = parse_object_at(bytes, off, &mut parsed.status.incomplete) {
+                parsed.parsed_offsets.insert(off);
+                parsed.objects.push(obj);
+            }
+        }
+    }
 }
 
 /// Decodes `#xx` escapes in names so `/J#61vaScript` cannot evade matching.
@@ -352,7 +788,7 @@ fn expand_object_streams(objects: &mut Vec<PdfObject>, budget: &mut usize) -> bo
     let mut incomplete = false;
     let mut remaining = MAX_OBJECTS.saturating_sub(objects.len());
     for object in objects.iter() {
-        if field(&object.dict, b"/Type") != Some(b"/ObjStm") {
+        if !is_object_stream(&object.dict, object.stream.is_some()) {
             continue;
         }
         let (Some(stream), Some(count), Some(first)) = (
@@ -1943,8 +2379,10 @@ pub(crate) fn examine_pdf(
     if find_subslice(header_window, b"%PDF-").is_none() {
         return Err("not a PDF: missing %PDF- header".to_owned());
     }
-    let (mut objects, mut parse) = parse_pdf_objects(bytes);
+    let mut parsed = parse_pdf_objects_with_offsets(bytes);
     let mut object_budget = MAX_DECODED_CONTENT_BYTES;
+    verify_xref_offsets(bytes, &mut parsed, &mut object_budget);
+    let (mut objects, mut parse) = (parsed.objects, parsed.status);
     parse.incomplete |= expand_object_streams(&mut objects, &mut object_budget);
     let mut findings = Findings::default();
     let mut decoded_budget = MAX_DECODED_CONTENT_BYTES;
@@ -1953,7 +2391,7 @@ pub(crate) fn examine_pdf(
         if dict_is_image(&o.dict) {
             continue;
         }
-        if field(&o.dict, b"/Type") == Some(b"/ObjStm") {
+        if is_object_stream(&o.dict, o.stream.is_some()) {
             o.stream = None;
             continue;
         }
@@ -2965,5 +3403,117 @@ mod tests {
     fn pdf_rejects_invalid_header() {
         assert!(scrutinize_pdf_bytes("bad.pdf", b"not a pdf").is_err());
         assert!(scrutinize_pdf_bytes("empty.pdf", b"").is_err());
+    }
+
+    #[test]
+    fn pdf_verifies_xref_offsets_and_expands_typeless_objstm() {
+        // 1. Clean classic xref table matching parsed object offsets stays Pass.
+        let mut clean = b"%PDF-1.4\n".to_vec();
+        let off1 = clean.len();
+        clean.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        let off2 = clean.len();
+        clean.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n");
+        let xref_off = clean.len();
+        clean.extend_from_slice(
+            format!(
+                "xref\n0 3\n0000000000 65535 f \n{off1:010} 00000 n \n{off2:010} 00000 n \ntrailer\n<< /Size 3 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        let clean_report = scrutinize_pdf_bytes("clean_xref.pdf", &clean).expect("pdf");
+        assert_eq!(
+            clean_report.verdict,
+            VerifyStatus::Pass,
+            "{:?}",
+            clean_report.findings
+        );
+
+        // 2. Classic xref table pointing inside a % comment, (string), or stream triggers
+        //    pdf_incomplete_parse AND inspects the hidden object directly.
+        let hidden = b"5 0 obj << /S /JavaScript /JS (app.alert(1)) >> endobj";
+        for (name, prefix, suffix) in [
+            ("comment", b"% ".as_slice(), b"\n".as_slice()),
+            (
+                "string",
+                b"1 0 obj << /Note (".as_slice(),
+                b") >> endobj\n".as_slice(),
+            ),
+            (
+                "stream",
+                b"1 0 obj << /Length 55 >>\nstream\n".as_slice(),
+                b"\nendstream\nendobj\n".as_slice(),
+            ),
+        ] {
+            let mut doc = b"%PDF-1.4\n0 0 obj\n<< /Type /Catalog >>\nendobj\n".to_vec();
+            doc.extend_from_slice(prefix);
+            let hidden_off = doc.len();
+            doc.extend_from_slice(hidden);
+            doc.extend_from_slice(suffix);
+            let xref_pos = doc.len();
+            doc.extend_from_slice(
+                format!(
+                    "xref\n5 1\n{hidden_off:010} 00000 n \ntrailer\n<< /Size 6 /Root 0 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n"
+                )
+                .as_bytes(),
+            );
+            let report = scrutinize_pdf_bytes(name, &doc).expect("pdf");
+            assert_ne!(report.verdict, VerifyStatus::Pass, "{name}");
+            assert_eq!(
+                severity(&report, "pdf_incomplete_parse"),
+                Some(ForensicSeverity::Medium),
+                "{name}"
+            );
+            assert_eq!(
+                severity(&report, "pdf_active_javascript"),
+                Some(ForensicSeverity::High),
+                "{name}"
+            );
+        }
+
+        // 3. /Type /XRef stream pointing inside a % comment emits pdf_incomplete_parse
+        //    and inspects the hidden object directly.
+        let mut xstream_doc = b"%PDF-1.4\n".to_vec();
+        let cat_off = xstream_doc.len();
+        xstream_doc.extend_from_slice(b"1 0 obj\n<< /Type /Catalog >>\nendobj\n% ");
+        let hidden_off = xstream_doc.len();
+        xstream_doc.extend_from_slice(hidden);
+        xstream_doc.push(b'\n');
+        let xref_obj_off = xstream_doc.len();
+        let mut table = Vec::new();
+        // Entries: obj 1 (type 1), obj 5 (type 1 hidden), obj 6 (type 1 self)
+        for off in [cat_off, hidden_off, xref_obj_off] {
+            table.push(1u8);
+            table.extend_from_slice(&(off as u32).to_be_bytes());
+        }
+        let xref_dict = "/Type /XRef /Size 7 /Index [1 1 5 2] /W [1 4 0]";
+        xstream_doc.extend_from_slice(b"6 0 obj\n");
+        xstream_doc.extend_from_slice(&stream_object(xref_dict, &table));
+        xstream_doc
+            .extend_from_slice(format!("\nendobj\nstartxref\n{xref_obj_off}\n%%EOF\n").as_bytes());
+        let xstream_report = scrutinize_pdf_bytes("xref_stream.pdf", &xstream_doc).expect("pdf");
+        assert_eq!(
+            severity(&xstream_report, "pdf_incomplete_parse"),
+            Some(ForensicSeverity::Medium)
+        );
+        assert_eq!(
+            severity(&xstream_report, "pdf_active_javascript"),
+            Some(ForensicSeverity::High)
+        );
+
+        // 4. Typeless or altered-/Type ObjStm with /N and /First is still expanded.
+        let payload = b"9 0 << /S /JavaScript /JS (app.alert(1)) >>";
+        let compressed = flate(payload);
+        for extra in [
+            "/N 1 /First 4 /Filter /FlateDecode",
+            "/Type /Bogus /N 1 /First 4 /Filter /FlateDecode",
+        ] {
+            let bytes = build_pdf(&[stream_object(extra, &compressed)], 1);
+            let report = scrutinize_pdf_bytes("typeless_objstm.pdf", &bytes).expect("pdf");
+            assert_eq!(
+                severity(&report, "pdf_active_javascript"),
+                Some(ForensicSeverity::High),
+                "{extra}"
+            );
+        }
     }
 }

@@ -7,6 +7,7 @@ const MAX_GRID_BYTES: usize = 16 * 1024 * 1024;
 const MAX_COLUMNS: usize = 200;
 const MAX_ROWS: usize = 5_000;
 const MAX_SPAN: usize = 100;
+const MAX_TAG_DEPTH: usize = 1024;
 
 #[derive(Debug, Default)]
 pub struct Article {
@@ -234,7 +235,8 @@ pub fn parse_article(xml: &str) -> Article {
     let (mut in_head, mut in_cell, mut in_label) = (false, false, false);
     let mut paragraphs = Vec::<String>::new();
     let mut closed = false;
-    let mut nesting = 0usize;
+    let mut tag_stack: Vec<&str> = Vec::new();
+    let mut overflow_depth = 0usize;
     let mut skip_depth = 0usize;
     let mut table_wrap = false;
     let mut rest = xml;
@@ -280,10 +282,18 @@ pub fn parse_article(xml: &str) -> Article {
             .unwrap_or("");
         let name = name.rsplit(':').next().unwrap_or(name);
         if is_end {
-            article.incomplete |= nesting == 0;
-            nesting = nesting.saturating_sub(1);
+            if overflow_depth > 0 {
+                overflow_depth -= 1;
+            } else if tag_stack.pop() != Some(name) {
+                article.incomplete = true;
+            }
         } else if !is_empty {
-            nesting += 1;
+            if tag_stack.len() < MAX_TAG_DEPTH {
+                tag_stack.push(name);
+            } else {
+                overflow_depth += 1;
+                article.incomplete = true;
+            }
         }
         if matches!(
             name,
@@ -384,8 +394,12 @@ pub fn parse_article(xml: &str) -> Article {
             _ => {}
         }
     }
-    article.incomplete |=
-        nesting != 0 || !closed || grid.is_some() || skip_depth > 0 || !paragraphs.is_empty();
+    article.incomplete |= !tag_stack.is_empty()
+        || overflow_depth > 0
+        || !closed
+        || grid.is_some()
+        || skip_depth > 0
+        || !paragraphs.is_empty();
     article
 }
 
@@ -490,5 +504,28 @@ mod tests {
         ] {
             let _ = parse_article(xml);
         }
+    }
+
+    #[test]
+    fn mismatched_closing_tags_mark_article_incomplete() {
+        let bad = "<article><body><p>OK</p></sec></article>";
+        assert!(parse_article(bad).incomplete);
+        let report = super::super::scrutinize_jats("bad.xml", bad);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "jats_incomplete")
+        );
+
+        let good = "<article><body><p>OK</p></body></article>";
+        assert!(!parse_article(good).incomplete);
+        let clean = super::super::scrutinize_jats("good.xml", good);
+        assert!(
+            !clean
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "jats_incomplete")
+        );
     }
 }

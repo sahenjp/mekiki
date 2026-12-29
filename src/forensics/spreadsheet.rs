@@ -395,10 +395,9 @@ struct XlsxRegexes {
     rel_tag: Regex,
     si_block: Regex,
     text_tag: Regex,
-    cell_block: Regex,
+    row_or_cell: Regex,
     formula_tag: Regex,
     value_tag: Regex,
-    row_tag: Regex,
     col_tag: Regex,
 }
 
@@ -416,10 +415,10 @@ fn xlsx_regexes() -> &'static XlsxRegexes {
         .expect("valid shared string block regex");
         let text_tag = Regex::new(&format!(r"(?s)<{prefix}t\b[^>]*>(.*?)</{prefix}t>"))
             .expect("valid text regex");
-        let cell_block = Regex::new(&format!(
-            r"(?s)<{prefix}c\b([^>]*?)(?:/>|>(.*?)</{prefix}c>)"
+        let row_or_cell = Regex::new(&format!(
+            r"(?s)</{prefix}row\b[^>]*>|<{prefix}row\b([^>]*)>|<{prefix}c\b([^>]*?)(?:/>|>(.*?)</{prefix}c>)"
         ))
-        .expect("valid cell regex");
+        .expect("valid row/cell regex");
         let formula_tag = Regex::new(&format!(
             r"(?s)<{prefix}f\b([^>]*?)(?:/>|>(.*?)</{prefix}f>)"
         ))
@@ -428,17 +427,15 @@ fn xlsx_regexes() -> &'static XlsxRegexes {
             r"(?s)<{prefix}v\b([^>]*?)(?:/>|>(.*?)</{prefix}v>)"
         ))
         .expect("valid value regex");
-        let row_tag = Regex::new(&format!(r"<{prefix}row\b([^>]*)>")).expect("valid row regex");
         let col_tag = Regex::new(&format!(r"<{prefix}col\b([^>]*)>")).expect("valid col regex");
         XlsxRegexes {
             sheet_tag,
             rel_tag,
             si_block,
             text_tag,
-            cell_block,
+            row_or_cell,
             formula_tag,
             value_tag,
-            row_tag,
             col_tag,
         }
     })
@@ -655,15 +652,45 @@ fn parse_sheet_xml(
     let mut formula_cells = Vec::new();
     let mut populated = BTreeMap::<String, usize>::new();
     let mut masters = HashMap::new();
+    let mut hidden_rows = BTreeSet::new();
+    let mut current_row: u32 = 0;
+    let mut prev_col: Option<u32> = None;
 
-    for caps in re.cell_block.captures_iter(xml) {
-        let attrs = parse_attrs(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
-        let inner = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-        let Some(coord_raw) = attrs.get("r") else {
+    for caps in re.row_or_cell.captures_iter(xml) {
+        if let Some(row_attrs_match) = caps.get(1) {
+            let row_attrs = parse_attrs(row_attrs_match.as_str());
+            let next_row = row_attrs
+                .get("r")
+                .and_then(|v| v.parse::<u32>().ok())
+                .filter(|&r| (1..=1_048_576).contains(&r))
+                .unwrap_or_else(|| current_row.saturating_add(1));
+            current_row = next_row;
+            prev_col = None;
+            if attr_truthy(row_attrs.get("hidden")) && (1..=1_048_576).contains(&current_row) {
+                hidden_rows.insert(current_row);
+            }
+            continue;
+        }
+        let Some(cell_attrs_match) = caps.get(2) else {
+            prev_col = None;
             continue;
         };
-        let Some((col, row)) = parse_cell_coord(coord_raw) else {
-            continue;
+        let attrs = parse_attrs(cell_attrs_match.as_str());
+        let inner = caps.get(3).map(|m| m.as_str()).unwrap_or("");
+        let (col, row) = if let Some(coord_raw) = attrs.get("r") {
+            let Some((col, row)) = parse_cell_coord(coord_raw) else {
+                continue;
+            };
+            prev_col = u32::try_from(column_number(&col) - 1).ok();
+            (col, row)
+        } else {
+            let col_idx = prev_col.map_or(0, |c| c.saturating_add(1));
+            let row = if current_row == 0 { 1 } else { current_row };
+            if col_idx >= 16384 || row > 1_048_576 {
+                continue;
+            }
+            prev_col = Some(col_idx);
+            (col_to_letters(col_idx + 1), row)
         };
         let coord = format!("{col}{row}");
         let cell_type = attrs
@@ -766,15 +793,6 @@ fn parse_sheet_xml(
             cell.text =
                 shift_formula(master, origin, &cell.coord).ok_or("unsupported shared formula")?;
             scan.charge(cell.text.len().saturating_sub(master.len()))?;
-        }
-    }
-    let mut hidden_rows = BTreeSet::new();
-    for caps in re.row_tag.captures_iter(xml) {
-        let attrs = parse_attrs(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
-        if attr_truthy(attrs.get("hidden"))
-            && let Some(r) = attrs.get("r").and_then(|v| v.parse::<u32>().ok())
-        {
-            hidden_rows.insert(r);
         }
     }
     let mut hidden_cols_set = BTreeSet::new();
@@ -1575,5 +1593,26 @@ mod tests {
             "{:?}",
             report.findings
         );
+    }
+
+    #[test]
+    fn xlsx_infers_omitted_cell_coordinates_within_rows() {
+        let sheet = r#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+<sheetData>
+<row r="1"><c r="A1"><v>1</v></c><c><f>A1+1</f><v>99</v></c></row>
+<row><c><v>2</v></c><c><f>A2+1</f><v>3</v></c></row>
+</sheetData>
+</worksheet>"#;
+        let bytes = minimal_xlsx(sheet, "", &[]);
+        let report = scrutinize_xlsx_bytes("implicit.xlsx", &bytes).expect("valid xlsx");
+        assert_eq!(report.formulas_checked, Some(2));
+        let mismatch = report
+            .findings
+            .iter()
+            .find(|f| f.rule_id == "xlsx_formula_cached_mismatch")
+            .expect("cached mismatch");
+        assert_eq!(mismatch.location, "Sheet1!B1");
+        assert_eq!(mismatch.evidence["formula"], "A1+1");
     }
 }
