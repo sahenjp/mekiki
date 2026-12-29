@@ -3,7 +3,7 @@ use crate::cache::CacheStats;
 use crate::clients::{self, RepoInspect, registries::RegistryInfo};
 use crate::config::PrivacyProfile;
 use crate::security::{
-    scrub_secrets, validate_query, validate_repo_file_path, validate_repo_slug, validate_safe_arg,
+    redact_text, validate_query, validate_repo_file_path, validate_repo_slug, validate_safe_arg,
 };
 use crate::verify::{self, VerificationInput, VerifyCheck, VerifyReport, VerifyStatus};
 use std::collections::HashSet;
@@ -156,7 +156,7 @@ impl Engine {
             match repo_result {
                 Ok(v) => v,
                 Err(e) => {
-                    tracing::warn!(error = %scrub_secrets(&e.to_string()), slug = %slug, "github repository lookup failed");
+                    tracing::warn!(error = %redact_text(&e.to_string()), slug = %slug, "github repository lookup failed");
                     repo_lookup_failed = true;
                     None
                 }
@@ -167,7 +167,7 @@ impl Engine {
                     match clients::github::lookup_repo(&self.cfg, &self.cache, slug).await {
                         Ok(v) => v,
                         Err(e) => {
-                            tracing::warn!(error = %scrub_secrets(&e.to_string()), slug = %slug, "github repository lookup failed");
+                            tracing::warn!(error = %redact_text(&e.to_string()), slug = %slug, "github repository lookup failed");
                             repo_lookup_failed = true;
                             None
                         }
@@ -316,7 +316,7 @@ impl Engine {
                 details = match clients::github::lookup_repo(&self.cfg, &self.cache, &slug).await {
                     Ok(v) => v,
                     Err(e) => {
-                        tracing::warn!(error = %scrub_secrets(&e.to_string()), slug = %slug, "github repository lookup failed");
+                        tracing::warn!(error = %redact_text(&e.to_string()), slug = %slug, "github repository lookup failed");
                         repo_lookup_failed = true;
                         None
                     }
@@ -446,7 +446,7 @@ impl Engine {
                     clients::github::batch_compare_repos(&self.cfg, &self.cache, &uncached_slugs)
                         .await
             {
-                tracing::warn!(error = %scrub_secrets(&e.to_string()), "github audit prefetch failed");
+                tracing::warn!(error = %redact_text(&e.to_string()), "github audit prefetch failed");
             }
         }
 

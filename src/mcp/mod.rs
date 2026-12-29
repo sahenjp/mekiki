@@ -7,7 +7,7 @@ use crate::engine::{
     AlternativesParams, CompareParams, DiscoverParams, Engine, EngineError, InlineArtifactParams,
     InspectParams, VerifyParams, scrutinize_artifact_inline,
 };
-use crate::security::scrub_secrets;
+use crate::security::redact_text;
 use serde_json::{Value, json};
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -23,7 +23,7 @@ pub async fn handle_jsonrpc_line(engine: &Engine, line: &str) -> Option<Value> {
         Err(e) => Some(json!({
             "jsonrpc": "2.0",
             "id": Value::Null,
-            "error": {"code": -32700, "message": format!("parse error: {}", scrub_secrets(&e.to_string()))}
+            "error": {"code": -32700, "message": format!("parse error: {}", redact_text(&e.to_string()))}
         })),
     }
 }
@@ -97,10 +97,7 @@ async fn dispatch(
         "ping" => Ok(json!({})),
         "tools/list" => Ok(tools_list()),
         "tools/call" => call_tool(engine, obj).await,
-        _ => Err((
-            -32601,
-            format!("method not found: {}", scrub_secrets(method)),
-        )),
+        _ => Err((-32601, format!("method not found: {}", redact_text(method)))),
     }
 }
 
@@ -355,7 +352,7 @@ fn check_argument_names(tool: &str, arguments: &Value) -> Result<(), String> {
     let accepted: Vec<&str> = properties.keys().map(String::as_str).collect();
     Err(format!(
         "unknown argument `{}` for {tool} (accepted: {})",
-        scrub_secrets(&shown),
+        redact_text(&shown),
         accepted.join(", ")
     ))
 }
@@ -640,7 +637,7 @@ fn run_scan_skill(arguments: Value) -> Result<Value, String> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| scrub_secrets(&s.chars().take(128).collect::<String>()))
+        .map(|s| redact_text(&s.chars().take(128).collect::<String>()))
         .unwrap_or_else(|| "inline".to_owned());
 
     let files = if let Some(items) = arguments.get("files").and_then(Value::as_array) {
@@ -694,7 +691,7 @@ fn run_scan_skill(arguments: Value) -> Result<Value, String> {
 }
 
 fn engine_error_text(err: &EngineError) -> String {
-    scrub_secrets(&err.to_string())
+    redact_text(&err.to_string())
 }
 
 fn ok_result(value: Value) -> Value {
@@ -708,7 +705,7 @@ fn ok_result(value: Value) -> Value {
 
 fn error_result(message: &str) -> Value {
     json!({
-        "content": [{"type": "text", "text": scrub_secrets(message)}],
+        "content": [{"type": "text", "text": redact_text(message)}],
         "isError": true
     })
 }

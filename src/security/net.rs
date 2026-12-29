@@ -1,4 +1,4 @@
-use super::dlp::scrub_secrets;
+use super::dlp::redact_text;
 use reqwest::{
     Method, Url,
     header::{AUTHORIZATION, ETAG, HeaderMap, HeaderValue, IF_NONE_MATCH, USER_AGENT},
@@ -75,7 +75,7 @@ pub const MAX_CA_BUNDLE_BYTES: usize = 2 * 1024 * 1024;
 /// `mekiki update` download client so the trust logic is not duplicated.
 pub fn load_ca_bundle(path: &std::path::Path) -> Result<Vec<reqwest::Certificate>, NetError> {
     let read_error = |e: std::io::Error| {
-        NetError::Request(scrub_secrets(&format!("failed to read CA bundle: {e}")))
+        NetError::Request(redact_text(&format!("failed to read CA bundle: {e}")))
     };
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -100,7 +100,7 @@ pub fn load_ca_bundle(path: &std::path::Path) -> Result<Vec<reqwest::Certificate
         return Err(NetError::Request("CA bundle exceeds 2 MiB limit".into()));
     }
     let certs = reqwest::Certificate::from_pem_bundle(&bytes)
-        .map_err(|e| NetError::Request(scrub_secrets(&format!("invalid CA bundle: {e}"))))?;
+        .map_err(|e| NetError::Request(redact_text(&format!("invalid CA bundle: {e}"))))?;
     if certs.is_empty() {
         return Err(NetError::Request(
             "CA bundle contains no certificates".into(),
@@ -124,7 +124,7 @@ async fn capped_body(mut response: reqwest::Response) -> Result<Vec<u8>, NetErro
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|e| NetError::Request(scrub_secrets(&e.to_string())))?
+        .map_err(|e| NetError::Request(redact_text(&e.to_string())))?
     {
         if out.len().saturating_add(chunk.len()) as u64 > MAX_RESPONSE_BYTES {
             return Err(NetError::Decode("response body exceeds 4 MiB limit".into()));
@@ -258,12 +258,12 @@ impl SafeHttpClient {
         let response = req
             .send()
             .await
-            .map_err(|e| NetError::Request(scrub_secrets(&e.to_string())))?;
+            .map_err(|e| NetError::Request(redact_text(&e.to_string())))?;
         if !response.status().is_success() {
             return Err(NetError::status(response.status()));
         }
         let body = capped_body(response).await?;
-        serde_json::from_slice(&body).map_err(|e| NetError::Decode(scrub_secrets(&e.to_string())))
+        serde_json::from_slice(&body).map_err(|e| NetError::Decode(redact_text(&e.to_string())))
     }
     pub async fn get_json<T: DeserializeOwned>(
         &self,
@@ -297,12 +297,12 @@ impl SafeHttpClient {
             .request(Method::GET, &u, authorization)?
             .send()
             .await
-            .map_err(|e| NetError::Request(scrub_secrets(&e.to_string())))?;
+            .map_err(|e| NetError::Request(redact_text(&e.to_string())))?;
         if !r.status().is_success() {
             return Err(NetError::status(r.status()));
         }
         let body = capped_body(r).await?;
-        String::from_utf8(body).map_err(|e| NetError::Decode(scrub_secrets(&e.to_string())))
+        String::from_utf8(body).map_err(|e| NetError::Decode(redact_text(&e.to_string())))
     }
 
     pub async fn get_text_conditional(
@@ -340,7 +340,7 @@ impl SafeHttpClient {
         let response = req
             .send()
             .await
-            .map_err(|e| NetError::Request(scrub_secrets(&e.to_string())))?;
+            .map_err(|e| NetError::Request(redact_text(&e.to_string())))?;
         if response.status() == reqwest::StatusCode::NOT_MODIFIED {
             return Ok((
                 None,
@@ -363,7 +363,7 @@ impl SafeHttpClient {
             .map(str::to_owned);
         let body = capped_body(response).await?;
         let text =
-            String::from_utf8(body).map_err(|e| NetError::Decode(scrub_secrets(&e.to_string())))?;
+            String::from_utf8(body).map_err(|e| NetError::Decode(redact_text(&e.to_string())))?;
         Ok((Some(text), new_etag, false))
     }
 
@@ -380,7 +380,7 @@ impl SafeHttpClient {
         }
         let value = body.ok_or_else(|| NetError::Decode("empty response".into()))?;
         let parsed = serde_json::from_str(&value)
-            .map_err(|e| NetError::Decode(scrub_secrets(&e.to_string())))?;
+            .map_err(|e| NetError::Decode(redact_text(&e.to_string())))?;
         Ok((Some(parsed), new_etag, false))
     }
     pub fn headers_for(&self, host: &str, authorization: Option<&str>) -> HeaderMap {

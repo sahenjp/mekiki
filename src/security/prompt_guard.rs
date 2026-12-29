@@ -553,7 +553,7 @@ fn line_numbers(text: &str) -> impl FnMut(usize) -> usize + '_ {
 
 fn make_excerpt(raw: &str, max_chars: usize) -> String {
     let single = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    let scrubbed = super::dlp::scrub_secrets(&single);
+    let scrubbed = super::dlp::redact_text(&single);
     let chars: Vec<char> = scrubbed.chars().collect();
     if chars.len() <= max_chars {
         scrubbed

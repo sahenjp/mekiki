@@ -1,4 +1,4 @@
-use crate::{config::IN_MEMORY_CACHE, security::scrub_secrets};
+use crate::{config::IN_MEMORY_CACHE, security::redact_text};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use std::{
@@ -93,13 +93,13 @@ const PRUNE_SQL: &str = "DELETE FROM entries WHERE expires_at < ?1";
 fn scrub_json(value: &mut serde_json::Value) {
     use serde_json::Value;
     match value {
-        Value::String(s) => *s = scrub_secrets(s),
+        Value::String(s) => *s = redact_text(s),
         Value::Array(values) => values.iter_mut().for_each(scrub_json),
         Value::Object(fields) => {
             let mut repeats = HashMap::<String, usize>::new();
             for (key, mut field) in std::mem::take(fields) {
                 scrub_json(&mut field);
-                let scrubbed = scrub_secrets(&key);
+                let scrubbed = redact_text(&key);
                 // Distinct secret keys redact to the same text, so number the repeats.
                 let mut unique = scrubbed.clone();
                 while fields.contains_key(&unique) {
@@ -354,12 +354,12 @@ impl Cache {
                     scrub_json(&mut value);
                     value.to_string()
                 } else {
-                    scrub_secrets(payload)
+                    redact_text(payload)
                 }
             })
             .filter(|p| p.len() <= MAX_PAYLOAD_BYTES);
         // A secret-bearing ETag is useless once altered, so it is dropped whole.
-        let etag = etag.filter(|tag| scrub_secrets(tag) == *tag);
+        let etag = etag.filter(|tag| redact_text(tag) == *tag);
         {
             let mut state = self.state()?;
             let Some(payload) = scrubbed else {

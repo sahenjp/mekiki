@@ -1472,7 +1472,7 @@ pub async fn lookup_for_version(
             Ok(info)
         }
         Err(e) => {
-            tracing::warn!(error = %crate::security::scrub_secrets(&e.to_string()), "registry lookup unavailable");
+            tracing::warn!(error = %crate::security::redact_text(&e.to_string()), "registry lookup unavailable");
             Ok(RegistryInfo {
                 ecosystem: eco.to_owned(),
                 package: package.to_owned(),

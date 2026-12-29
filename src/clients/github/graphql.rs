@@ -1,7 +1,7 @@
 use crate::clients::{
     Cache, ClientError, ReleaseNote, RepoDetails, RepoSummary, cache_json, clean,
 };
-use crate::security::{SafeHttpClient, scrub_secrets};
+use crate::security::{SafeHttpClient, redact_text};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
@@ -299,7 +299,7 @@ pub(super) fn ensure_graphql_data(body: &Value) -> Result<(), ClientError> {
     } else {
         msg
     };
-    Err(ClientError::Decode(scrub_secrets(&detail)))
+    Err(ClientError::Decode(redact_text(&detail)))
 }
 
 pub(super) fn graphql_search_document(q: &str, limit: usize) -> String {

@@ -478,7 +478,8 @@ pub fn validate_repo_file_path(path: &str) -> Result<String, DlpError> {
     }
     Ok(path.to_string())
 }
-pub fn scrub_secrets(text: &str) -> String {
+/// Redacts secret patterns, PEM blocks, and URL credentials from text.
+pub fn redact_text(text: &str) -> String {
     let mut out = text.to_string();
     for rule in secret_rules() {
         if !rule.pattern.is_match(&out) {
@@ -506,6 +507,11 @@ pub fn scrub_secrets(text: &str) -> String {
             .into_owned();
     }
     out
+}
+
+/// Public alias for `redact_text`.
+pub fn scrub_secrets(text: &str) -> String {
+    redact_text(text)
 }
 
 #[cfg(test)]
@@ -594,10 +600,11 @@ mod tests {
             join(&["redis://:hunter2", "@cache.test"]),
         ] {
             assert_eq!(check(&value), Err(DlpError::Secret), "{value}");
-            let scrubbed = scrub_secrets(&value);
-            assert!(!scrubbed.contains("hunter2"), "{scrubbed}");
-            assert!(!scrubbed.contains(&hex32), "{scrubbed}");
-            assert_eq!(scrub_secrets(&scrubbed), scrubbed);
+            let redacted = redact_text(&value);
+            assert!(!redacted.contains("hunter2"), "{redacted}");
+            assert!(!redacted.contains(&hex32), "{redacted}");
+            assert_eq!(redact_text(&redacted), redacted);
+            assert_eq!(scrub_secrets(&value), redacted);
         }
         for benign in [
             "what does max_tokens=100 mean",

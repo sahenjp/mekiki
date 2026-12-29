@@ -1,4 +1,4 @@
-use super::dlp::scrub_secrets;
+use super::dlp::redact_text;
 use super::prompt_guard::{
     HIDDEN_HTML_PATTERN, PromptFinding, findings_suspect_injection, is_invisible_char,
     line_matches_prompt_rule, scan_prompt_injection, strip_ansi_escapes,
@@ -420,7 +420,7 @@ pub fn sanitize_untrusted(input: &str, max_bytes: usize) -> SanitizedText {
         let (cleaned, found) = clean_pass(text.clone(), &mut indicators);
         injection |= found;
         // Secrets go before truncation, which could otherwise leave a token prefix behind.
-        let mut next = scrub_secrets(&cleaned);
+        let mut next = redact_text(&cleaned);
         // A redaction can splice new markup together, so it earns another pass.
         let redacted = next != cleaned;
         let truncated = truncate_at_boundary(&mut next, max_bytes);

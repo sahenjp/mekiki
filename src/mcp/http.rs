@@ -343,7 +343,7 @@ async fn mcp_post(State(state): State<Arc<DaemonState>>, body: Bytes) -> Respons
                 -32700,
                 &format!(
                     "parse error: {}",
-                    crate::security::scrub_secrets(&e.to_string())
+                    crate::security::redact_text(&e.to_string())
                 ),
             );
         }

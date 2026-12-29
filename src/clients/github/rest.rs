@@ -3,7 +3,7 @@ use crate::clients::{
     parse_cached, url_encode,
 };
 use crate::config::RuntimeConfig;
-use crate::security::{NetError, SafeHttpClient, scrub_secrets, validate_repo_slug};
+use crate::security::{NetError, SafeHttpClient, redact_text, validate_repo_slug};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -522,11 +522,11 @@ pub async fn search_repos(
         match (raw_results, core_results) {
             (Ok(r), Ok(c)) => (r, Some(c)),
             (Ok(r), Err(e)) => {
-                tracing::warn!(error = %scrub_secrets(&e.to_string()), "github core search failed; using raw search results");
+                tracing::warn!(error = %redact_text(&e.to_string()), "github core search failed; using raw search results");
                 (r, None)
             }
             (Err(e), Ok(c)) => {
-                tracing::warn!(error = %scrub_secrets(&e.to_string()), "github raw search failed; using core search results");
+                tracing::warn!(error = %redact_text(&e.to_string()), "github raw search failed; using core search results");
                 (Vec::new(), Some(c))
             }
             (Err(e), Err(_)) => return Err(e),

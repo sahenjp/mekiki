@@ -2469,7 +2469,7 @@ fn push_policy_block(
     risk_flag: &str,
     summary: String,
 ) {
-    let package = crate::security::scrub_secrets(package.trim());
+    let package = crate::security::redact_text(package.trim());
     if package.is_empty() {
         return;
     }
@@ -2480,7 +2480,7 @@ fn push_policy_block(
             package,
             status: VerifyStatus::Fail,
             risk_flags: vec![risk_flag.to_owned()],
-            summary: crate::security::scrub_secrets(&summary),
+            summary: crate::security::redact_text(&summary),
         });
     }
 }
@@ -3370,7 +3370,7 @@ impl Scanner<'_> {
         let preview: String = preview.chars().take(200).collect();
         let summary = format!(
             "remote script execution `{}` bypasses mekiki verification",
-            crate::security::scrub_secrets(&preview)
+            crate::security::redact_text(&preview)
         );
         self.block("shell", &preview, "unverified_remote_exec", summary);
     }
@@ -4139,7 +4139,7 @@ pub fn format_block_message(decision: &HookDecision) -> String {
             package.ecosystem, package.package, flags
         ));
     }
-    crate::security::scrub_secrets(&out)
+    crate::security::redact_text(&out)
 }
 
 pub fn format_claude_code_deny(decision: &HookDecision) -> String {

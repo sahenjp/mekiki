@@ -2,7 +2,7 @@ use crate::forensics::{
     ArtifactScrutinyReport, ExtractedRefs, ForensicFinding, ForensicSeverity, build_report,
     common_text_findings, location_line, sha256_hex,
 };
-use crate::security::dlp::scrub_secrets;
+use crate::security::dlp::redact_text;
 use regex::Regex;
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
@@ -111,7 +111,7 @@ pub fn scan_llm_leakage(text: &str, location_prefix: &str) -> Vec<ForensicFindin
 pub fn scan_secret_exposure(text: &str, location_prefix: &str) -> Vec<ForensicFinding> {
     let mut findings = Vec::new();
     for (idx, line) in text.lines().enumerate() {
-        let scrubbed = scrub_secrets(line);
+        let scrubbed = redact_text(line);
         if scrubbed == line {
             continue;
         }

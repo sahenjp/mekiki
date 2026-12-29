@@ -225,7 +225,7 @@ pub(crate) fn prompt_guard_findings(text: &str, location_prefix: &str) -> Vec<Fo
 }
 
 fn prompt_finding_to_forensic(finding: PromptFinding, location_prefix: &str) -> ForensicFinding {
-    let excerpt = crate::security::dlp::scrub_secrets(&finding.excerpt);
+    let excerpt = crate::security::dlp::redact_text(&finding.excerpt);
     ForensicFinding {
         rule_id: finding.rule_id,
         category: "prompt_injection".to_owned(),

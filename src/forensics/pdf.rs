@@ -1599,7 +1599,7 @@ fn hidden_text_finding(
         // OCR layers and white-on-dark headings are routine in clean documents.
         (ForensicSeverity::Info, "with no instruction-like content")
     };
-    let excerpt = crate::security::dlp::scrub_secrets(trimmed);
+    let excerpt = crate::security::dlp::redact_text(trimmed);
     let excerpt = crate::clients::clean(&excerpt, 200).0;
     Some(ForensicFinding {
         rule_id: "pdf_hidden_text_layer".to_owned(),
@@ -1861,7 +1861,7 @@ fn scan_content_stream(
                         Vec::new()
                     };
                 if !covered.is_empty() {
-                    let excerpt = crate::security::dlp::scrub_secrets(&covered.join(" "));
+                    let excerpt = crate::security::dlp::redact_text(&covered.join(" "));
                     let excerpt = crate::clients::clean(&excerpt, 200).0;
                     findings.push(ForensicFinding {
                         rule_id: "pdf_white_rectangle_occlusion".to_owned(),

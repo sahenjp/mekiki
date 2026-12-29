@@ -16,7 +16,7 @@ use crate::mcp::http::{
     token_file_path,
 };
 use crate::scoring::ScoredCandidate;
-use crate::security::{scrub_secrets, validate_repo_slug};
+use crate::security::{redact_text, validate_repo_slug};
 use crate::verify::{VerifyCheck, VerifyReport, VerifyStatus};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use serde::Serialize;
@@ -285,7 +285,7 @@ pub async fn run() -> ExitCode {
     let engine = match engine {
         Ok(engine) => engine,
         Err(e) => {
-            let message = scrub_secrets(&e);
+            let message = redact_text(&e);
             return match &cli.command {
                 Command::Hook { format, .. } => hook_setup_error(&message, format, json),
                 _ => fail(&message),
@@ -374,7 +374,7 @@ pub async fn run() -> ExitCode {
                         Err(e) => {
                             return fail(&format!(
                                 "failed to write HTML report to {path}: {}",
-                                scrub_secrets(&e.to_string())
+                                redact_text(&e.to_string())
                             ));
                         }
                     }
@@ -427,10 +427,10 @@ pub async fn run() -> ExitCode {
                     }
                     Err(e) => fail(&format!(
                         "failed to write HTML report to {out}: {}",
-                        scrub_secrets(&e.to_string())
+                        redact_text(&e.to_string())
                     )),
                 },
-                Err(e) => fail(&scrub_secrets(&e.to_string())),
+                Err(e) => fail(&redact_text(&e.to_string())),
             }
         }
         Command::Inspect {
@@ -757,7 +757,7 @@ pub async fn run() -> ExitCode {
             let reports = match verify_hook_packages(&engine, plan.targets).await {
                 Ok(r) => r,
                 Err(e) => {
-                    let message = scrub_secrets(&e.to_string());
+                    let message = redact_text(&e.to_string());
                     return hook_input_error(&message, fail_closed, &format, json);
                 }
             };
@@ -774,7 +774,7 @@ pub async fn run() -> ExitCode {
                     return fail(&format!(
                         "failed to read manifest {}: {}",
                         path.display(),
-                        scrub_secrets(&e.to_string())
+                        redact_text(&e.to_string())
                     ));
                 }
             };
@@ -791,7 +791,7 @@ pub async fn run() -> ExitCode {
                     return fail(&format!(
                         "failed to read manifest {}: {}",
                         path.display(),
-                        scrub_secrets(&e.to_string())
+                        redact_text(&e.to_string())
                     ));
                 }
             };
@@ -817,7 +817,7 @@ pub async fn run() -> ExitCode {
                         return fail(&format!(
                             "failed to write SARIF report {}: {}",
                             sarif_path.display(),
-                            scrub_secrets(&e.to_string())
+                            redact_text(&e.to_string())
                         ));
                     }
                     if json {
@@ -841,7 +841,7 @@ pub async fn run() -> ExitCode {
                         ExitCode::SUCCESS
                     }
                 }
-                Err(e) => fail(&scrub_secrets(&e.to_string())),
+                Err(e) => fail(&redact_text(&e.to_string())),
             }
         }
         Command::ScanSkill {
@@ -852,7 +852,7 @@ pub async fn run() -> ExitCode {
         } => {
             let report = match crate::skill_scan::scan_skill_path(&path) {
                 Ok(r) => r,
-                Err(e) => return fail(&scrub_secrets(&e)),
+                Err(e) => return fail(&redact_text(&e)),
             };
             if let Some(sarif_path) = sarif {
                 if let Err(e) = std::fs::write(
@@ -862,7 +862,7 @@ pub async fn run() -> ExitCode {
                     return fail(&format!(
                         "failed to write SARIF report {}: {}",
                         sarif_path.display(),
-                        scrub_secrets(&e.to_string())
+                        redact_text(&e.to_string())
                     ));
                 }
                 if json {
@@ -997,7 +997,7 @@ mekiki mcp"#;
                                 }
                                 ExitCode::SUCCESS
                             }
-                            Err(e) => fail(&scrub_secrets(&e)),
+                            Err(e) => fail(&redact_text(&e)),
                         }
                     } else {
                         if json {
@@ -1021,7 +1021,7 @@ mekiki mcp"#;
                         ExitCode::SUCCESS
                     }
                 }
-                Err(e) => fail(&scrub_secrets(&e)),
+                Err(e) => fail(&redact_text(&e)),
             }
         }
         Command::Doctor => {
@@ -1144,7 +1144,7 @@ fn read_requirements_checked(path: &std::path::Path) -> Result<Option<String>, S
     let read_error = |e: std::io::Error| {
         format!(
             "failed to read requirements: {}",
-            scrub_secrets(&e.to_string())
+            redact_text(&e.to_string())
         )
     };
     let metadata = match std::fs::symlink_metadata(path) {
@@ -1214,12 +1214,12 @@ fn collect_hook_requirements(
     if is_remote_req_source(&path_str) {
         out.policy_blocks.push(BlockedPackage {
             ecosystem: "pypi".to_owned(),
-            package: scrub_secrets(&path_str),
+            package: redact_text(&path_str),
             status: VerifyStatus::Fail,
             risk_flags: vec!["unverified_remote_install".to_owned()],
             summary: format!(
                 "remote requirements `{}` bypasses mekiki registry verification",
-                scrub_secrets(&path_str)
+                redact_text(&path_str)
             ),
         });
         return;
@@ -1239,7 +1239,7 @@ fn collect_hook_requirements(
         Ok(None) => {
             errors.push(format!(
                 "requirements file not found: {}",
-                scrub_secrets(&path_str)
+                redact_text(&path_str)
             ));
             return;
         }
@@ -1284,12 +1284,12 @@ fn collect_hook_requirements(
             if is_remote_req_source(nested) {
                 out.policy_blocks.push(BlockedPackage {
                     ecosystem: "pypi".to_owned(),
-                    package: scrub_secrets(nested),
+                    package: redact_text(nested),
                     status: VerifyStatus::Fail,
                     risk_flags: vec!["unverified_remote_install".to_owned()],
                     summary: format!(
                         "remote requirements `{}` bypasses mekiki registry verification",
-                        scrub_secrets(nested)
+                        redact_text(nested)
                     ),
                 });
             } else {
@@ -1313,12 +1313,12 @@ fn collect_hook_requirements(
         ) {
             out.policy_blocks.push(BlockedPackage {
                 ecosystem: "pypi".to_owned(),
-                package: scrub_secrets(override_url),
+                package: redact_text(override_url),
                 status: VerifyStatus::Fail,
                 risk_flags: vec!["custom_registry_override".to_owned()],
                 summary: format!(
                     "custom registry override `{}` in requirements file bypasses mekiki registry verification",
-                    scrub_secrets(override_url)
+                    redact_text(override_url)
                 ),
             });
             continue;
@@ -1328,12 +1328,12 @@ fn collect_hook_requirements(
         {
             out.policy_blocks.push(BlockedPackage {
                 ecosystem: "pypi".to_owned(),
-                package: scrub_secrets(editable),
+                package: redact_text(editable),
                 status: VerifyStatus::Fail,
                 risk_flags: vec!["unverified_remote_install".to_owned()],
                 summary: format!(
                     "remote URL install `{}` in requirements file bypasses mekiki registry verification",
-                    scrub_secrets(editable)
+                    redact_text(editable)
                 ),
             });
             continue;
@@ -1346,12 +1346,12 @@ fn collect_hook_requirements(
         {
             out.policy_blocks.push(BlockedPackage {
                 ecosystem: "pypi".to_owned(),
-                package: scrub_secrets(line),
+                package: redact_text(line),
                 status: VerifyStatus::Fail,
                 risk_flags: vec!["unverified_remote_install".to_owned()],
                 summary: format!(
                     "remote URL install `{}` in requirements file bypasses mekiki registry verification",
-                    scrub_secrets(line)
+                    redact_text(line)
                 ),
             });
         }
@@ -1526,11 +1526,11 @@ async fn verify_hook_packages(
             Err(err) => {
                 let redacted_target = match &err {
                     EngineError::Validation(_) => "[REDACTED]".to_owned(),
-                    _ => scrub_secrets(&package),
+                    _ => redact_text(&package),
                 };
                 let summary = format!(
                     "target verification failed: {}",
-                    scrub_secrets(&err.to_string())
+                    redact_text(&err.to_string())
                 );
                 VerifyReport {
                     target: redacted_target,
@@ -1611,7 +1611,7 @@ async fn serve(engine: Engine, port: u16, idle_timeout: u64, host: &str) -> Exit
         Err(e) => {
             return fail(&format!(
                 "token path setup failed: {}",
-                scrub_secrets(&e.to_string())
+                redact_text(&e.to_string())
             ));
         }
     };
@@ -1620,7 +1620,7 @@ async fn serve(engine: Engine, port: u16, idle_timeout: u64, host: &str) -> Exit
         Err(e) => {
             return fail(&format!(
                 "token setup failed: {}",
-                scrub_secrets(&e.to_string())
+                redact_text(&e.to_string())
             ));
         }
     };
@@ -1949,12 +1949,12 @@ fn finish<T: Serialize>(
             }
             ExitCode::SUCCESS
         }
-        Err(e) => fail(&scrub_secrets(&e.to_string())),
+        Err(e) => fail(&redact_text(&e.to_string())),
     }
 }
 
 fn fail(message: &str) -> ExitCode {
-    eprintln!("error: {}", scrub_secrets(message));
+    eprintln!("error: {}", redact_text(message));
     ExitCode::FAILURE
 }
 

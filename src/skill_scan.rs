@@ -1,6 +1,6 @@
 use crate::hook::{UNPARSED_ECOSYSTEM, extract_install_plan};
 use crate::security::{
-    PromptSeverity, is_bidi_control, is_invisible_char, scan_prompt_injection, scrub_secrets,
+    PromptSeverity, is_bidi_control, is_invisible_char, redact_text, scan_prompt_injection,
     strip_ansi_escapes,
 };
 use crate::typosquat::find_typosquat_match;
@@ -97,7 +97,7 @@ fn redacted(text: &str) -> String {
         .filter(|&c| !is_invisible_char(c))
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
-    scrub_secrets(&visible)
+    redact_text(&visible)
 }
 
 #[derive(Default)]

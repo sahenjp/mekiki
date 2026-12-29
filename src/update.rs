@@ -1,5 +1,5 @@
 use crate::config::{PrivacyProfile, RuntimeConfig};
-use crate::security::{SafeHttpClient, scrub_secrets};
+use crate::security::{SafeHttpClient, redact_text};
 #[cfg(any(unix, windows))]
 use rand::Rng;
 use serde::Serialize;
@@ -131,7 +131,7 @@ pub async fn check_latest_release(cfg: &RuntimeConfig) -> Result<ReleaseCheck, S
         .map_err(|e| {
         format!(
             "update client setup failed: {}",
-            scrub_secrets(&e.to_string())
+            redact_text(&e.to_string())
         )
     })?;
     let body = client
@@ -140,7 +140,7 @@ pub async fn check_latest_release(cfg: &RuntimeConfig) -> Result<ReleaseCheck, S
         .map_err(|e| {
             format!(
                 "failed to check latest release: {}",
-                scrub_secrets(&e.to_string())
+                redact_text(&e.to_string())
             )
         })?;
     release_from_response(&body)
@@ -201,7 +201,7 @@ fn update_download_client(cfg: &RuntimeConfig) -> Result<reqwest::Client, String
         let certs = crate::security::net::load_ca_bundle(path).map_err(|e| {
             format!(
                 "update CA bundle setup failed: {}",
-                scrub_secrets(&e.to_string())
+                redact_text(&e.to_string())
             )
         })?;
         for cert in certs {
@@ -221,7 +221,7 @@ async fn download_capped(
     let mut response = client.get(url).send().await.map_err(|e| {
         format!(
             "failed to download {label}: {}",
-            scrub_secrets(&e.to_string())
+            redact_text(&e.to_string())
         )
     })?;
     if !response.status().is_success() {
@@ -240,7 +240,7 @@ async fn download_capped(
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|e| format!("failed to read {label}: {}", scrub_secrets(&e.to_string())))?
+        .map_err(|e| format!("failed to read {label}: {}", redact_text(&e.to_string())))?
     {
         if out.len().saturating_add(chunk.len()) > MAX_DOWNLOAD_BYTES {
             return Err(format!("{label} exceeds 32 MiB download limit"));

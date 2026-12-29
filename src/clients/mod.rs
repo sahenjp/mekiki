@@ -1,7 +1,7 @@
 use crate::{
     cache::Cache,
     config::{PrivacyProfile, RuntimeConfig},
-    security::{net::SafeHttpClient, sanitize_untrusted, scrub_secrets, validate_repo_slug},
+    security::{net::SafeHttpClient, redact_text, sanitize_untrusted, validate_repo_slug},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -153,7 +153,7 @@ pub(crate) fn url_encode(value: &str) -> String {
 }
 pub fn clean(value: &str, max: usize) -> (String, bool) {
     // The sanitizer also rechecks boundaries exposed by truncation.
-    let s = sanitize_untrusted(&scrub_secrets(value), max);
+    let s = sanitize_untrusted(&redact_text(value), max);
     (s.text, s.injection_suspected)
 }
 fn normalized_url(raw: &str) -> String {
