@@ -18,14 +18,14 @@ concurrency:
 
 jobs:
   auto-merge:
-    name: Enable auto-merge for safe Dependabot PRs
+    name: Merge safe Dependabot PRs
     if: >-
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'pull_request'
     runs-on: ubuntu-latest
     steps:
-      - name: Merge or queue eligible Dependabot PRs
-        uses: actions/github-script@v9
+      - name: Merge eligible Dependabot PRs
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         with:
           script: |
             const run = context.payload.workflow_run;
@@ -47,10 +47,7 @@ jobs:
             function isBreakingBump(title, isCargo) {
               // Minor is optional for major-only action tags (7 to 8); suffixes cover Docker variants (1.89-bookworm).
               const m = title.match(/\bfrom\s+v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:[-+][^\s]+)?\s+to\s+v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:[-+][^\s]+)?(?:\s|$)/i);
-              if (!m) {
-                // Grouped updates are already constrained by dependabot.yml.
-                return !/\bgroup\b/i.test(title);
-              }
+              if (!m) return !/\bgroup\b/i.test(title);
               const [fromMaj, fromMin] = [Number(m[1]), Number(m[2])];
               const [toMaj, toMin] = [Number(m[4]), Number(m[5])];
               if (fromMaj !== toMaj) return true;
@@ -75,58 +72,49 @@ jobs:
                 core.info(`PR #${pr.number}: skipped (author=${pr.user?.login})`);
                 continue;
               }
-              if (pr.head.sha !== run.head_sha) {
-                core.info(`PR #${pr.number}: skipped (head sha moved)`);
+              if (pr.head.sha !== run.head_sha || pr.head.repo?.full_name !== context.payload.repository.full_name) {
+                core.info(`PR #${pr.number}: skipped (head mismatch)`);
                 continue;
               }
-              const isCargo = pr.head.ref.startsWith('dependabot/cargo/') || pr.labels.some((l) => l.name === 'rust');
-              if (isBreakingBump(pr.title, isCargo)) {
-                core.info(`PR #${pr.number}: skipped breaking/unclassified bump (${pr.title})`);
+              const request = { ...context.repo, pull_number: pr.number, per_page: 100 };
+              const commits = await github.paginate(github.rest.pulls.listCommits, request);
+              if (!commits.length || commits.length !== pr.commits || commits.at(-1).sha !== pr.head.sha ||
+                  commits.some(c => c.author?.login !== 'dependabot[bot]' || !c.commit.verification?.verified)) {
+                core.info(`PR #${pr.number}: skipped unverified commits`);
                 continue;
               }
-
-              const { data: checks } = await github.rest.checks.listForRef({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                ref: pr.head.sha,
-                per_page: 100,
-              });
-              const relevant = checks.check_runs.filter(
-                (c) => c.name !== 'Enable auto-merge for safe Dependabot PRs',
-              );
-              const failed = relevant.filter(
-                (c) => c.status === 'completed' && !okConclusions.has(c.conclusion),
-              );
-              if (failed.length > 0) {
-                core.info(`PR #${pr.number}: skipped due to failed checks (${failed.map((c) => c.name).join(', ')})`);
+              const isCargo = pr.head.ref.startsWith('dependabot/cargo/');
+              // PR titles are editable. Classify the signed commit subjects instead.
+              const subjects = commits.map(c => c.commit.message.split('\n', 1)[0]);
+              if (subjects.some(title => isBreakingBump(title, isCargo))) {
+                core.info(`PR #${pr.number}: skipped breaking/unclassified bump`);
                 continue;
               }
-              const pending = relevant.filter((c) => c.status !== 'completed');
-              if (pending.length > 0) {
-                if (pr.auto_merge) {
-                  core.info(`PR #${pr.number}: auto-merge already enabled, waiting on ${pending.map((c) => c.name).join(', ')}`);
+              if (isCargo && subjects.some(title => /\bgroup\b/i.test(title))) {
+                const files = await github.paginate(github.rest.pulls.listFiles, request);
+                const lock = files.find(f => f.filename === 'Cargo.lock');
+                // A grouped title cannot distinguish breaking pre-1.0 minor bumps.
+                const added = lock?.patch?.split('\n').filter(line => line.startsWith('+')) || [];
+                if (!added.length || added.length !== lock.additions ||
+                    added.some(line => /^\+version = "0\./.test(line))) {
+                  core.info(`PR #${pr.number}: grouped Cargo update requires manual review`);
                   continue;
                 }
-                try {
-                  await github.graphql(
-                    `mutation($id: ID!) {
-                      enablePullRequestAutoMerge(input: { pullRequestId: $id, mergeMethod: SQUASH }) {
-                        pullRequest { number }
-                      }
-                    }`,
-                    { id: pr.node_id },
-                  );
-                  core.info(`PR #${pr.number}: enabled squash auto-merge (${pr.title})`);
-                } catch (err) {
-                  // When only non-required checks remain, GitHub rejects enablePullRequestAutoMerge;
-                  // the subsequent workflow_run for CodeQL merges once everything is green.
-                  const msg = String(err.message || err);
-                  if (/clean status|unstable status/i.test(msg)) {
-                    core.info(`PR #${pr.number}: deferring merge until pending checks finish (${pending.map((c) => c.name).join(', ')})`);
-                  } else {
-                    throw err;
-                  }
-                }
+              }
+
+              const checks = await github.paginate(github.rest.checks.listForRef, {
+                ...context.repo, ref: pr.head.sha, per_page: 100,
+              });
+              // Only merge the inspected SHA. A later workflow run can retry pending checks.
+              const relevant = checks.filter(c => c.name !== 'Merge safe Dependabot PRs');
+              const required = ['hygiene', 'proofs', 'msrv', 'deny',
+                'Rust ubuntu-latest', 'Rust macos-latest', 'Rust windows-latest',
+                'Python bridge ubuntu-latest', 'Python bridge macos-latest', 'Python bridge windows-latest',
+                'Analyze (rust)', 'Analyze (python)', 'Analyze (actions)'];
+              const passed = new Set(relevant.filter(c => c.conclusion === 'success').map(c => c.name));
+              if (!required.every(name => passed.has(name)) ||
+                  relevant.some(c => c.status !== 'completed' || !okConclusions.has(c.conclusion))) {
+                core.info(`PR #${pr.number}: checks incomplete or unsuccessful`);
                 continue;
               }
 

@@ -188,7 +188,9 @@ fn render_item(idx: usize, item: &CompareItem) -> String {
     h.push_str(&meta_row("Stars", s.stars.to_string()));
     h.push_str(&meta_row("Forks", s.forks.to_string()));
     h.push_str(&meta_row("Open issues", s.open_issues.to_string()));
-    h.push_str(&meta_row("Merged PRs", s.merged_prs.to_string()));
+    let count = |v: Option<u64>| v.map_or_else(|| "unknown".to_owned(), |n| n.to_string());
+    h.push_str(&meta_row("Closed issues", count(s.closed_issues)));
+    h.push_str(&meta_row("Merged PRs", count(s.merged_prs)));
     h.push_str(&meta_row("Latest release", esc_opt(&s.latest_release)));
     h.push_str(&meta_row("License", escape_html(license.unwrap_or("-"))));
     h.push_str(&meta_row("Pushed", esc_opt(&s.pushed_at)));

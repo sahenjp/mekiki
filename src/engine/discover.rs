@@ -4,7 +4,7 @@ use crate::clients::{
 };
 use crate::config::{PrivacyProfile, RuntimeConfig};
 use crate::scoring::{ScoredCandidate, score_repo};
-use crate::security::{scrub_secrets, validate_query, validate_repo_slug, validate_safe_arg};
+use crate::security::{redact_text, validate_query, validate_repo_slug, validate_safe_arg};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -167,7 +167,7 @@ impl Engine {
                 }
                 Err(e) => warnings.push(format!(
                     "target repo fetch failed: {}",
-                    scrub_secrets(&e.to_string())
+                    redact_text(&e.to_string())
                 )),
             }
         }
@@ -273,7 +273,7 @@ fn unwrap_client<T>(
     match result {
         Ok(v) => v,
         Err(e) => {
-            warnings.push(format!("{label} failed: {}", scrub_secrets(&e.to_string())));
+            warnings.push(format!("{label} failed: {}", redact_text(&e.to_string())));
             Vec::new()
         }
     }
@@ -341,7 +341,7 @@ async fn backfill_repo_details(
         Err(e) => {
             warnings.push(format!(
                 "github slug backfill failed: {}",
-                scrub_secrets(&e.to_string())
+                redact_text(&e.to_string())
             ));
             Vec::new()
         }

@@ -7,9 +7,12 @@ use crate::engine::{
     AlternativesParams, CompareParams, DiscoverParams, Engine, EngineError, InlineArtifactParams,
     InspectParams, VerifyParams, scrutinize_artifact_inline,
 };
-use crate::security::scrub_secrets;
+use crate::security::redact_text;
 use serde_json::{Value, json};
+use std::future::Future;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
+use std::task::Poll;
 
 const MAX_INLINE: usize = 700 * 1024;
 const PROTOCOL_VERSION: &str = "2024-11-05";
@@ -20,27 +23,71 @@ pub async fn handle_jsonrpc_line(engine: &Engine, line: &str) -> Option<Value> {
         Err(e) => Some(json!({
             "jsonrpc": "2.0",
             "id": Value::Null,
-            "error": {"code": -32700, "message": format!("parse error: {}", scrub_secrets(&e.to_string()))}
+            "error": {"code": -32700, "message": format!("parse error: {}", redact_text(&e.to_string()))}
         })),
     }
 }
 
+/// Handles one JSON-RPC 2.0 message; `None` means it was a notification.
 pub async fn handle_request(engine: &Engine, req: Value) -> Option<Value> {
     let Some(obj) = req.as_object() else {
-        return Some(json!({
-            "jsonrpc": "2.0",
-            "id": Value::Null,
-            "error": {"code": -32600, "message": "invalid request: expected object"}
-        }));
+        return Some(invalid_request(Value::Null, "expected object"));
     };
-    obj.get("id")?;
-    let id = obj.get("id").cloned().unwrap_or(Value::Null);
-    let method = obj
-        .get("method")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
+    // The envelope is checked first so a malformed message is never dropped
+    // as if it were a notification.
+    let id = match obj.get("id") {
+        None => None,
+        Some(id @ (Value::Null | Value::Number(_) | Value::String(_))) => Some(id.clone()),
+        Some(_) => {
+            return Some(invalid_request(
+                Value::Null,
+                "id must be a string, number, or null",
+            ));
+        }
+    };
+    let echo_id = || id.clone().unwrap_or(Value::Null);
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Some(invalid_request(echo_id(), "jsonrpc must be \"2.0\""));
+    }
+    let Some(method) = obj.get("method").and_then(Value::as_str) else {
+        return Some(invalid_request(echo_id(), "method must be a string"));
+    };
+    let id = id?;
 
-    let outcome: Result<Value, (i64, String)> = match method {
+    let outcome = catch_panic(dispatch(engine, method, obj))
+        .await
+        .unwrap_or_else(|| Err((-32603, "internal error".to_owned())));
+
+    Some(match outcome {
+        Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+        Err((code, message)) => error_response(id, code, &message),
+    })
+}
+
+fn error_response(id: Value, code: i64, message: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+}
+
+fn invalid_request(id: Value, reason: &str) -> Value {
+    error_response(id, -32600, &format!("invalid request: {reason}"))
+}
+
+/// Polls `future`, returning `None` on panic instead of unwinding the transport.
+async fn catch_panic<F: Future>(future: F) -> Option<F::Output> {
+    let mut future = std::pin::pin!(future);
+    std::future::poll_fn(|cx| {
+        catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx)))
+            .map_or(Poll::Ready(None), |poll| poll.map(Some))
+    })
+    .await
+}
+
+async fn dispatch(
+    engine: &Engine,
+    method: &str,
+    obj: &serde_json::Map<String, Value>,
+) -> Result<Value, (i64, String)> {
+    match method {
         "initialize" => Ok(json!({
             "protocolVersion": PROTOCOL_VERSION,
             "capabilities": {"tools": {}},
@@ -49,16 +96,9 @@ pub async fn handle_request(engine: &Engine, req: Value) -> Option<Value> {
         })),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(tools_list()),
-        "tools/call" => Ok(call_tool(engine, obj).await),
-        _ => Err((-32601, format!("method not found: {method}"))),
-    };
-
-    Some(match outcome {
-        Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
-        Err((code, message)) => {
-            json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
-        }
-    })
+        "tools/call" => call_tool(engine, obj).await,
+        _ => Err((-32601, format!("method not found: {}", redact_text(method)))),
+    }
 }
 
 fn tool_annotations() -> Value {
@@ -118,7 +158,7 @@ fn tools_list() -> Value {
             },
             {
                 "name": "oss_verify",
-                "description": "Final anti-slopsquatting verification gate for a package or repository: registry existence, repository backlink, package age vs downloads, known vulnerabilities, OpenSSF Scorecard, license, and install hooks.",
+                "description": "Final anti-slopsquatting verification gate for a package or repository: registry existence, repository backlink, package age vs downloads, known vulnerabilities, OpenSSF Scorecard, license, and install hooks. Requires at least one of target, package, or repo.",
                 "inputSchema": input_schema(
                     json!({
                         "target": {"type": "string", "description": "Package name or owner/repo slug to verify"},
@@ -133,7 +173,7 @@ fn tools_list() -> Value {
             },
             {
                 "name": "oss_audit",
-                "description": "Batch-verify dependencies supplied inline as package pairs or as manifest content. Does not read filesystem paths.",
+                "description": "Batch-verify dependencies supplied inline as package pairs or as manifest content. Requires either packages, or manifest_type together with manifest_content. Does not read filesystem paths.",
                 "inputSchema": input_schema(
                     json!({
                         "packages": {"type": "array", "maxItems": 100, "items": {"type": "object", "properties": {"ecosystem": {"type": "string"}, "package": {"type": "string"}, "version": {"type": "string"}}, "required": ["ecosystem", "package"]}, "description": "Dependencies to verify inline"},
@@ -161,7 +201,7 @@ fn tools_list() -> Value {
             },
             {
                 "name":"oss_verify_paper",
-                "description":"Check a DOI, arXiv ID, PMID or title for retraction, withdrawal, trial registration and forensic findings. Discover papers with mode=discover or snowball citations with mode=refs and mode=cites.",
+                "description":"Check a DOI, arXiv ID, PMID or title for retraction, withdrawal, trial registration and forensic findings. Discover papers with mode=discover or snowball citations with mode=refs and mode=cites. Besides target, mode and privacy: verify (default) accepts only text and url; discover accepts only field and limit; refs and cites accept only limit.",
                 "inputSchema":input_schema(json!({
                     "target":{"type":"string"}, "mode":{"type":"string","enum":["verify","discover","refs","cites"]},
                     "field":{"type":"string"}, "limit":limit, "text":{"type":"string","maxLength":MAX_INLINE},
@@ -171,9 +211,9 @@ fn tools_list() -> Value {
             },
             {
                 "name":"oss_scrutinize_artifact",
-                "description":"Offline static forensic checks of inline text, CSV, code or base64 XLSX/PDF. Maximum 700 KiB of content. Labels only, no paths.",
+                "description":"Offline static forensic checks of inline text, JATS XML, CSV, code or base64 XLSX/PDF/image. Maximum 700 KiB of content. Labels only, no paths.",
                 "inputSchema":input_schema(json!({
-                    "kind":{"type":"string","enum":["text","csv","xlsx_base64","pdf_base64","code"]},
+                    "kind":{"type":"string","enum":["text","jats","csv","xlsx_base64","pdf_base64","image_base64","code"]},
                     "content":{"type":"string","maxLength":MAX_INLINE},
                     "profile":{"type":"string","enum":["general","paper","supply-chain"]},
                     "source":{"type":"string"}, "filename":{"type":"string"}, "privacy":privacy
@@ -181,7 +221,7 @@ fn tools_list() -> Value {
             },
             {
                 "name":"oss_verify_model",
-                "description":"Verify a Hugging Face model or dataset by id, or search by query. Check pickle weights, custom code, license and linked papers.",
+                "description":"Verify a Hugging Face model or dataset by id, or search by query. Check pickle weights, custom code, license and linked papers. Supply id to verify (no query or limit), or query to search (no id); mode=search requires query and mode=verify requires id. A query without mode searches.",
                 "inputSchema":input_schema(json!({
                     "id":{"type":"string"}, "query":{"type":"string"}, "kind":{"type":"string","enum":["model","dataset"]},
                     "mode":{"type":"string","enum":["verify","search"]}, "limit":limit, "privacy":privacy
@@ -230,26 +270,31 @@ fn input_schema(properties: Value, required: &[&str]) -> Value {
         "type": "object",
         "properties": properties,
         "required": required,
-        "additionalProperties": true
+        "additionalProperties": false
     })
 }
 
-async fn call_tool(engine: &Engine, req_obj: &serde_json::Map<String, Value>) -> Value {
+async fn call_tool(
+    engine: &Engine,
+    req_obj: &serde_json::Map<String, Value>,
+) -> Result<Value, (i64, String)> {
     let params = req_obj.get("params").cloned().unwrap_or_else(|| json!({}));
     let name = params
         .get("name")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let arguments = params
-        .get("arguments")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
+    let arguments = match params.get("arguments") {
+        None | Some(Value::Null) => json!({}),
+        Some(value @ Value::Object(_)) => value.clone(),
+        Some(_) => return Err((-32602, "arguments must be an object".to_owned())),
+    };
+    check_argument_names(name, &arguments).map_err(|message| (-32602, message))?;
 
     let scoped;
     let engine = match privacy_override(&arguments) {
         Ok(Some(profile)) => {
             if privacy_rank(profile) < privacy_rank(engine.cfg.privacy) {
-                return error_result("cannot relax configured privacy profile");
+                return Ok(error_result("cannot relax configured privacy profile"));
             }
             if profile == engine.cfg.privacy {
                 engine
@@ -261,7 +306,7 @@ async fn call_tool(engine: &Engine, req_obj: &serde_json::Map<String, Value>) ->
             }
         }
         Ok(None) => engine,
-        Err(msg) => return error_result(&msg),
+        Err(msg) => return Ok(error_result(&msg)),
     };
 
     let result: Result<Value, String> = match name {
@@ -279,10 +324,37 @@ async fn call_tool(engine: &Engine, req_obj: &serde_json::Map<String, Value>) ->
         _ => Err(format!("unknown tool: {name}")),
     };
 
-    match result {
+    Ok(match result {
         Ok(value) => ok_result(value),
         Err(msg) => error_result(&msg),
-    }
+    })
+}
+
+/// Rejects keys the tool does not declare, so a typo never drops a setting.
+fn check_argument_names(tool: &str, arguments: &Value) -> Result<(), String> {
+    let tools = tools_list();
+    let Some(properties) = tools["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|t| t["name"] == tool)
+        .and_then(|t| t["inputSchema"]["properties"].as_object())
+    else {
+        return Ok(());
+    };
+    let Some(unknown) = arguments
+        .as_object()
+        .and_then(|o| o.keys().find(|key| !properties.contains_key(*key)))
+    else {
+        return Ok(());
+    };
+    let shown: String = unknown.chars().take(64).collect();
+    let accepted: Vec<&str> = properties.keys().map(String::as_str).collect();
+    Err(format!(
+        "unknown argument `{}` for {tool} (accepted: {})",
+        redact_text(&shown),
+        accepted.join(", ")
+    ))
 }
 
 fn privacy_rank(profile: PrivacyProfile) -> u8 {
@@ -299,13 +371,9 @@ fn privacy_override(arguments: &Value) -> Result<Option<PrivacyProfile>, String>
         return Ok(None);
     };
     let raw = value.as_str().ok_or("invalid privacy profile")?;
-    match raw.to_ascii_lowercase().replace(['_', '-'], "").as_str() {
-        "strict" => Ok(Some(PrivacyProfile::Strict)),
-        "selfhosted" => Ok(Some(PrivacyProfile::SelfHosted)),
-        "standard" => Ok(Some(PrivacyProfile::Standard)),
-        "offline" => Ok(Some(PrivacyProfile::Offline)),
-        _ => Err(format!("invalid privacy profile: {raw}")),
-    }
+    PrivacyProfile::parse(raw)
+        .map(Some)
+        .map_err(|_| format!("invalid privacy profile: {raw}"))
 }
 
 fn parse_args<T: for<'de> serde::Deserialize<'de>>(arguments: Value) -> Result<T, String> {
@@ -487,17 +555,31 @@ async fn run_scrutiny(engine: &Engine, name: &str, args: Value) -> Result<Value,
     }
 }
 
+const MAX_AUDIT_PACKAGES: usize = 100;
+
 async fn run_audit(engine: &Engine, arguments: Value) -> Result<Value, String> {
-    let explicit_limit = arguments
-        .get("limit")
-        .and_then(Value::as_u64)
-        .map(|v| (v as usize).clamp(1, 100));
+    let explicit_limit = match arguments.get("limit") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .filter(|limit| (1..=MAX_AUDIT_PACKAGES as u64).contains(limit))
+                .ok_or_else(|| {
+                    format!("invalid argument: limit must be 1 to {MAX_AUDIT_PACKAGES}")
+                })? as usize,
+        ),
+    };
     let (source, mut targets, limit, mut truncated_count) =
         if let Some(items) = arguments.get("packages").and_then(Value::as_array) {
             if items.is_empty() {
                 return Err("oss_audit requires at least one package".to_owned());
             }
-            let limit = explicit_limit.unwrap_or_else(|| items.len().min(100));
+            if items.len() > MAX_AUDIT_PACKAGES {
+                return Err(format!(
+                    "invalid argument: packages supports at most {MAX_AUDIT_PACKAGES} entries"
+                ));
+            }
+            let limit = explicit_limit.unwrap_or(items.len());
             let mut targets = Vec::with_capacity(items.len());
             for item in items {
                 targets.push(
@@ -555,7 +637,7 @@ fn run_scan_skill(arguments: Value) -> Result<Value, String> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| scrub_secrets(&s.chars().take(128).collect::<String>()))
+        .map(|s| redact_text(&s.chars().take(128).collect::<String>()))
         .unwrap_or_else(|| "inline".to_owned());
 
     let files = if let Some(items) = arguments.get("files").and_then(Value::as_array) {
@@ -603,12 +685,13 @@ fn run_scan_skill(arguments: Value) -> Result<Value, String> {
         return Err("missing required argument: skill_content or files".to_owned());
     };
 
+    crate::skill_scan::validate_inline_paths(&files)?;
     let report = crate::skill_scan::scan_skill_files(&source, &files);
     serde_json::to_value(&report).map_err(|e| e.to_string())
 }
 
 fn engine_error_text(err: &EngineError) -> String {
-    scrub_secrets(&err.to_string())
+    redact_text(&err.to_string())
 }
 
 fn ok_result(value: Value) -> Value {
@@ -622,7 +705,23 @@ fn ok_result(value: Value) -> Value {
 
 fn error_result(message: &str) -> Value {
     json!({
-        "content": [{"type": "text", "text": scrub_secrets(message)}],
+        "content": [{"type": "text", "text": redact_text(message)}],
         "isError": true
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn panicking_futures_are_contained() {
+        assert_eq!(catch_panic(async { 7 }).await, Some(7));
+        let panicked = catch_panic(async {
+            tokio::task::yield_now().await;
+            panic!("handler bug");
+        })
+        .await;
+        assert_eq!(panicked, None::<()>);
+    }
 }

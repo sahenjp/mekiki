@@ -3,11 +3,9 @@ merge_queue:
 
 merge_protections_settings:
   auto_merge_conditions:
-    - or:
-        - and:
-            - author = dependabot[bot]
-            - dependabot-update-type != version-update:semver-major
-        - label = automerge
+    # Dependabot merges require the workflow's commit and lockfile checks.
+    - author != dependabot[bot]
+    - label = automerge
 
 merge_protections:
   - name: required-ci-and-codeql
@@ -22,20 +20,16 @@ merge_protections:
       - check-success = Python bridge windows-latest
       - check-success = msrv
       - check-success = hygiene
+      - check-success = proofs
       - check-success = deny
       - check-success = Analyze (rust)
       - check-success = Analyze (python)
       - check-success = Analyze (actions)
 
 queue_rules:
-  - name: dependabot-minor-patch
-    queue_conditions:
-      - author = dependabot[bot]
-      - dependabot-update-type != version-update:semver-major
-      - -conflict
-    merge_method: squash
   - name: automerge-label
     queue_conditions:
+      - author != dependabot[bot]
       - label = automerge
       - -conflict
     merge_method: squash

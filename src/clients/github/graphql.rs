@@ -1,7 +1,7 @@
 use crate::clients::{
     Cache, ClientError, ReleaseNote, RepoDetails, RepoSummary, cache_json, clean,
 };
-use crate::security::{SafeHttpClient, scrub_secrets};
+use crate::security::{SafeHttpClient, redact_text};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
@@ -103,13 +103,11 @@ fn summary_from_graphql(v: &Value, slug: &str) -> RepoSummary {
         closed_issues: v
             .get("closedIssues")
             .and_then(|x| x.get("totalCount"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
+            .and_then(Value::as_u64),
         merged_prs: v
             .get("mergedPrs")
             .and_then(|x| x.get("totalCount"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
+            .and_then(Value::as_u64),
         prompt_injection_suspected: false,
     }
 }
@@ -301,7 +299,7 @@ pub(super) fn ensure_graphql_data(body: &Value) -> Result<(), ClientError> {
     } else {
         msg
     };
-    Err(ClientError::Decode(scrub_secrets(&detail)))
+    Err(ClientError::Decode(redact_text(&detail)))
 }
 
 pub(super) fn graphql_search_document(q: &str, limit: usize) -> String {

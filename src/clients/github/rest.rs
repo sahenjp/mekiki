@@ -3,7 +3,7 @@ use crate::clients::{
     parse_cached, url_encode,
 };
 use crate::config::RuntimeConfig;
-use crate::security::{NetError, SafeHttpClient, scrub_secrets, validate_repo_slug};
+use crate::security::{NetError, SafeHttpClient, redact_text, validate_repo_slug};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -203,7 +203,7 @@ pub(super) fn npm_install_hooks(package_json: &str) -> Vec<String> {
 }
 
 pub(super) fn is_confirmed_repo_not_found(err: &NetError) -> bool {
-    matches!(err, NetError::Request(msg) if msg.starts_with("HTTP 404") || msg.contains("HTTP 404"))
+    err.is_not_found()
 }
 
 async fn rest_compare_repo(
@@ -522,11 +522,11 @@ pub async fn search_repos(
         match (raw_results, core_results) {
             (Ok(r), Ok(c)) => (r, Some(c)),
             (Ok(r), Err(e)) => {
-                tracing::warn!(error = %scrub_secrets(&e.to_string()), "github core search failed; using raw search results");
+                tracing::warn!(error = %redact_text(&e.to_string()), "github core search failed; using raw search results");
                 (r, None)
             }
             (Err(e), Ok(c)) => {
-                tracing::warn!(error = %scrub_secrets(&e.to_string()), "github raw search failed; using core search results");
+                tracing::warn!(error = %redact_text(&e.to_string()), "github raw search failed; using core search results");
                 (Vec::new(), Some(c))
             }
             (Err(e), Err(_)) => return Err(e),
@@ -554,6 +554,7 @@ pub async fn lookup_repo(
     cache: &Cache,
     slug: &str,
 ) -> Result<Option<RepoDetails>, ClientError> {
+    crate::clients::check_outbound(cfg, slug)?;
     validate_repo_slug(slug).map_err(|e| ClientError::Invalid(e.to_string()))?;
     let cache_key = format!("repo:{slug}");
     if let Some(details) = parse_cached(cache, &cache_key)? {
@@ -593,6 +594,7 @@ pub async fn batch_compare_repos(
     slugs: &[String],
 ) -> Result<Vec<RepoDetails>, ClientError> {
     for slug in slugs {
+        crate::clients::check_outbound(cfg, slug)?;
         validate_repo_slug(slug).map_err(|e| ClientError::Invalid(e.to_string()))?;
     }
     let mut slots: Vec<Option<RepoDetails>> = Vec::with_capacity(slugs.len());
@@ -602,7 +604,9 @@ pub async fn batch_compare_repos(
             Some(v) => slots.push(Some(v)),
             None => {
                 slots.push(None);
-                pending.push(slug.clone());
+                if !pending.contains(slug) {
+                    pending.push(slug.clone());
+                }
             }
         }
     }
@@ -637,21 +641,48 @@ pub async fn batch_compare_repos(
             }
         }
     }
-    for (i, slug) in slugs.iter().enumerate() {
-        if slots[i].is_some() {
-            continue;
-        }
-        if let Some(d) = fetched.remove(slug) {
-            cache_json(
-                cache,
-                &format!("repo:{slug}"),
-                "repo",
-                &d,
-                REPO_CACHE_TTL,
-                None,
-            )?;
-            slots[i] = Some(d);
-        }
+    for (slug, detail) in &fetched {
+        cache_json(
+            cache,
+            &format!("repo:{slug}"),
+            "repo",
+            detail,
+            REPO_CACHE_TTL,
+            None,
+        )?;
     }
-    Ok(slots.into_iter().flatten().collect())
+    Ok(merge_repo_slots(slugs, slots, &fetched))
+}
+
+fn merge_repo_slots(
+    slugs: &[String],
+    slots: Vec<Option<RepoDetails>>,
+    fetched: &HashMap<String, RepoDetails>,
+) -> Vec<RepoDetails> {
+    slugs
+        .iter()
+        .zip(slots)
+        .filter_map(|(slug, cached)| cached.or_else(|| fetched.get(slug).cloned()))
+        .collect()
+}
+
+#[test]
+fn repeated_cold_and_warm_repositories_keep_the_same_slots() {
+    let slugs = ["a/b", "a/c", "a/b"].map(str::to_owned);
+    let detail = RepoDetails::default();
+    let fetched = HashMap::from([(slugs[0].clone(), detail.clone())]);
+    let cold = merge_repo_slots(&slugs, vec![None; 3], &fetched);
+    let warm = merge_repo_slots(
+        &slugs,
+        vec![Some(detail.clone()), None, Some(detail)],
+        &HashMap::new(),
+    );
+    assert_eq!(cold.len(), 2);
+    assert_eq!(serde_json::json!(cold), serde_json::json!(warm));
+}
+
+#[test]
+fn rest_does_not_report_missing_triage_as_zero() {
+    let summary = summary_from_rest(&serde_json::json!({"open_issues_count":12}), "org/project");
+    assert_eq!((summary.closed_issues, summary.merged_prs), (None, None));
 }

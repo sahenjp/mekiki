@@ -1,8 +1,13 @@
 mod closure;
 pub mod code_llm;
+pub mod corpus;
+pub mod figures;
+pub mod jats;
 pub mod pdf;
+pub mod reagents;
 pub mod spreadsheet;
 pub mod stats;
+pub mod tables;
 
 use crate::security::prompt_guard::{PromptFinding, PromptSeverity, scan_prompt_injection};
 use crate::verify::VerifyStatus;
@@ -54,6 +59,17 @@ impl ScrutinyProfile {
                             | "pdf_launch_action"
                             | "pdf_embedded_file"
                             | "pdf_hidden_text_layer"
+                            | "pdf_xfa"
+                            | "pdf_xfa_form"
+                            | "pdf_rich_media"
+                            | "pdf_richmedia"
+                            | "pdf_additional_action"
+                            | "pdf_additional_actions"
+                            | "pdf_aa_action"
+                            | "pdf_encrypted_unexamined"
+                            | "jats_table_truncated"
+                            | "jats_incomplete"
+                            | "xlsx_missing_worksheet"
                     )
             }
         }
@@ -66,6 +82,8 @@ pub fn apply_profile(
     profile: ScrutinyProfile,
 ) -> ArtifactScrutinyReport {
     if profile == ScrutinyProfile::General {
+        let mut report = report;
+        report.refresh_summary();
         return report;
     }
     let (kept, dropped): (Vec<_>, Vec<_>) = report
@@ -85,23 +103,18 @@ pub fn apply_profile(
         report.extracted_refs,
         report.stats_checked,
     );
-    // A suppressed high-severity finding must never read as a clean pass.
+    scoped.reagents_checked = report.reagents_checked;
+    scoped.formulas_checked = report.formulas_checked;
     if scoped.verdict == VerifyStatus::Pass
-        && dropped.iter().any(|f| f.severity >= ForensicSeverity::High)
+        && (report.verdict != VerifyStatus::Pass
+            || dropped.iter().any(|f| f.severity >= ForensicSeverity::Low))
     {
         scoped.verdict = VerifyStatus::Warn;
-        scoped.recommended_action = "review_findings".to_owned();
-        scoped.summary = scoped.summary.replace("verdict=PASS", "verdict=WARN");
-    }
-    if !dropped.is_empty() {
-        scoped.summary.push_str(&format!(
-            " Profile {} suppressed {} finding(s).",
-            profile.as_str(),
-            dropped.len()
-        ));
+        scoped.recommended_action = "review_findings".into();
     }
     scoped.profile = profile;
     scoped.suppressed_findings = suppressed;
+    scoped.refresh_summary();
     scoped
 }
 
@@ -170,6 +183,10 @@ pub struct ArtifactScrutinyReport {
     pub findings: Vec<ForensicFinding>,
     pub extracted_refs: ExtractedRefs,
     pub stats_checked: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reagents_checked: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formulas_checked: Option<usize>,
     pub summary: String,
     #[serde(default)]
     pub profile: ScrutinyProfile,
@@ -208,7 +225,7 @@ pub(crate) fn prompt_guard_findings(text: &str, location_prefix: &str) -> Vec<Fo
 }
 
 fn prompt_finding_to_forensic(finding: PromptFinding, location_prefix: &str) -> ForensicFinding {
-    let excerpt = crate::security::dlp::scrub_secrets(&finding.excerpt);
+    let excerpt = crate::security::dlp::redact_text(&finding.excerpt);
     ForensicFinding {
         rule_id: finding.rule_id,
         category: "prompt_injection".to_owned(),
@@ -274,37 +291,9 @@ pub(crate) fn build_report(
         VerifyStatus::Warn => "review_findings",
         VerifyStatus::Fail => "reject",
     };
-    let critical = findings
-        .iter()
-        .filter(|f| f.severity == ForensicSeverity::Critical)
-        .count();
-    let high = findings
-        .iter()
-        .filter(|f| f.severity == ForensicSeverity::High)
-        .count();
-    let medium = findings
-        .iter()
-        .filter(|f| f.severity == ForensicSeverity::Medium)
-        .count();
-    let low = findings
-        .iter()
-        .filter(|f| f.severity == ForensicSeverity::Low)
-        .count();
-    let info = findings
-        .iter()
-        .filter(|f| f.severity == ForensicSeverity::Info)
-        .count();
-    let label = match verdict {
-        VerifyStatus::Pass => "PASS",
-        VerifyStatus::Warn => "WARN",
-        VerifyStatus::Fail => "FAIL",
-    };
-    let summary = format!(
-        "Audited {artifact_kind} artifact `{source}` with {} check(s): {} finding(s) ({critical} critical, {high} high, {medium} medium, {low} low, {info} info); risk_score={risk_score}/100; verdict={label}.",
-        checks_run.len(),
-        findings.len()
-    );
-    ArtifactScrutinyReport {
+    let mut report = ArtifactScrutinyReport {
+        reagents_checked: None,
+        formulas_checked: None,
         source: source.to_owned(),
         artifact_kind: artifact_kind.to_owned(),
         sha256,
@@ -315,10 +304,123 @@ pub(crate) fn build_report(
         findings,
         extracted_refs,
         stats_checked,
-        summary,
+        summary: String::new(),
         profile: ScrutinyProfile::General,
         suppressed_findings: BTreeMap::new(),
+    };
+    report.refresh_summary();
+    report
+}
+
+impl ArtifactScrutinyReport {
+    fn refresh_summary(&mut self) {
+        let Self {
+            findings,
+            checks_run,
+            artifact_kind,
+            source,
+            risk_score,
+            verdict,
+            ..
+        } = self;
+        let critical = findings
+            .iter()
+            .filter(|f| f.severity == ForensicSeverity::Critical)
+            .count();
+        let high = findings
+            .iter()
+            .filter(|f| f.severity == ForensicSeverity::High)
+            .count();
+        let medium = findings
+            .iter()
+            .filter(|f| f.severity == ForensicSeverity::Medium)
+            .count();
+        let low = findings
+            .iter()
+            .filter(|f| f.severity == ForensicSeverity::Low)
+            .count();
+        let info = findings
+            .iter()
+            .filter(|f| f.severity == ForensicSeverity::Info)
+            .count();
+        let label = match verdict {
+            VerifyStatus::Pass => "PASS",
+            VerifyStatus::Warn => "WARN",
+            VerifyStatus::Fail => "FAIL",
+        };
+        let summary = format!(
+            "Audited {artifact_kind} artifact `{source}` with {} check(s): {} finding(s) ({critical} critical, {high} high, {medium} medium, {low} low, {info} info); risk_score={risk_score}/100; verdict={label}.",
+            checks_run.len(),
+            findings.len()
+        );
+
+        self.summary = summary;
+        let count: usize = self.suppressed_findings.values().sum();
+        if count > 0 {
+            self.summary.push_str(&format!(
+                " Profile {} suppressed {count} finding(s).",
+                self.profile.as_str()
+            ));
+        }
     }
+}
+
+/// Adds findings to a finished report and recomputes its verdict.
+pub(crate) fn with_findings(
+    report: ArtifactScrutinyReport,
+    extra: Vec<ForensicFinding>,
+) -> ArtifactScrutinyReport {
+    let mut findings = report.findings;
+    findings.extend(extra);
+    let mut updated = build_report(
+        &report.source,
+        &report.artifact_kind,
+        report.sha256,
+        report.checks_run,
+        findings,
+        report.extracted_refs,
+        report.stats_checked,
+    );
+    updated.reagents_checked = report.reagents_checked;
+    updated.formulas_checked = report.formulas_checked;
+    updated.suppressed_findings = report.suppressed_findings;
+    if updated.verdict == VerifyStatus::Pass && report.verdict == VerifyStatus::Warn {
+        updated.verdict = VerifyStatus::Warn;
+        updated.recommended_action = "review_findings".into();
+    }
+    apply_profile(updated, report.profile)
+}
+
+fn image_report(
+    source: &str,
+    bytes: &[u8],
+    mut findings: Vec<ForensicFinding>,
+    limited: bool,
+) -> ArtifactScrutinyReport {
+    if limited {
+        findings.push(figures::limit_finding());
+    }
+    build_report(
+        source,
+        "image",
+        sha256_hex(bytes),
+        vec!["sha256".to_owned(), "figure_reuse".to_owned()],
+        findings,
+        ExtractedRefs::default(),
+        0,
+    )
+}
+
+/// Looks for regions copied within one raster image.
+pub fn scrutinize_image_bytes(
+    source: &str,
+    bytes: &[u8],
+) -> Result<ArtifactScrutinyReport, String> {
+    let figure = figures::Figure::decode(source, bytes)
+        .ok_or("image is undecodable, too large, or smaller than 48 pixels")?;
+    let comparison = figures::compare(&[figure]);
+    let findings = comparison.findings.into_iter().map(|f| f.2).collect();
+    Ok(image_report(source, bytes, findings, comparison.limited))
 }
 
 /// Audit plain scientific text, markdown, or document prose.
@@ -349,6 +451,77 @@ pub fn scrutinize_text(source: &str, text: &str) -> ArtifactScrutinyReport {
         refs,
         stats_checked,
     )
+}
+
+/// Audit a JATS/NLM article XML across paragraphs, tables, and reagents.
+pub fn scrutinize_jats(source: &str, xml: &str) -> ArtifactScrutinyReport {
+    let (report, _) = examine_jats(source, xml);
+    report
+}
+
+pub(crate) fn examine_jats(source: &str, xml: &str) -> (ArtifactScrutinyReport, jats::Article) {
+    let article = jats::parse_article(xml);
+    let prose = article.paragraphs.join("\n");
+    let (mut stats_checked, mut findings) = stats::scan_stat_claims(&prose);
+    for table in &article.tables {
+        let (checked, table_findings) = tables::scan_table(table);
+        stats_checked += checked;
+        findings.extend(table_findings);
+    }
+    let (reagent_checked, reagent_findings) =
+        reagents::scan_reagents(&article.paragraphs, &article.tables);
+    if article.truncated_rows
+        || article.truncated_cols
+        || article.truncated_spans
+        || article.truncated_budget
+    {
+        findings.push(ForensicFinding{
+            rule_id:"jats_table_truncated".into(),category:"jats".into(),severity:ForensicSeverity::Medium,
+            location:"article".into(),detail:"Table analysis was truncated at a resource limit.".into(),
+            evidence:serde_json::json!({"truncated_rows":article.truncated_rows,"truncated_cols":article.truncated_cols,"truncated_spans":article.truncated_spans,"truncated_budget":article.truncated_budget}),
+            remediation:"Review the complete tables separately.".into(),
+        });
+    }
+    if article.incomplete || !jats::is_article(xml) {
+        findings.push(ForensicFinding {
+            rule_id: "jats_incomplete".into(),
+            category: "jats".into(),
+            severity: ForensicSeverity::Medium,
+            location: "article".into(),
+            detail: "Input is not a complete JATS article.".into(),
+            evidence: serde_json::json!({}),
+            remediation: "Verify the article XML.".into(),
+        });
+    }
+    findings.extend(reagent_findings);
+    findings.extend(common_text_findings(&article.scan_text, ""));
+    let refs = extract_verifiable_refs(&article.scan_text);
+    let checks = vec![
+        "sha256".to_owned(),
+        "jats_parse".to_owned(),
+        "statcheck".to_owned(),
+        "grim".to_owned(),
+        "grimmer".to_owned(),
+        "percentage_closure".to_owned(),
+        "interval_closure".to_owned(),
+        "table_closure".to_owned(),
+        "reagent_forensics".to_owned(),
+        "llm_leakage".to_owned(),
+        "prompt_injection".to_owned(),
+        "secret_scrub".to_owned(),
+        "reference_extraction".to_owned(),
+    ];
+    let mut report = build_report(
+        source,
+        "jats",
+        sha256_hex(xml.as_bytes()),
+        checks,
+        findings,
+        refs,
+        stats_checked,
+    );
+    report.reagents_checked = Some(reagent_checked);
+    (report, article)
 }
 
 /// Audit a CSV/TSV table for numeric generation and duplication patterns.
@@ -421,17 +594,26 @@ pub fn render_forensic_sarif(report: &ArtifactScrutinyReport) -> serde_json::Val
         .findings
         .iter()
         .map(|finding| {
+            let origin = finding.evidence.get("source_file").and_then(|v| v.as_str());
+            let digest = finding
+                .evidence
+                .get("source_digest")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&report.sha256);
+            let location = origin
+                .and_then(|s| finding.location.strip_prefix(s)?.strip_prefix(": "))
+                .unwrap_or(&finding.location);
             let mut physical_location = serde_json::json!({
                 "artifactLocation": {
-                    "uri": artifact_uri,
+                    "uri": origin.unwrap_or(&artifact_uri),
                 },
             });
-            if let Some(line) = parse_line_location(&finding.location) {
+            if let Some(line) = parse_line_location(location) {
                 physical_location["region"] = serde_json::json!({ "startLine": line });
             }
             let fingerprint_input = format!(
                 "{}|{}|{}|{}",
-                report.sha256, finding.rule_id, finding.location, finding.detail
+                digest, finding.rule_id, finding.location, finding.detail
             );
             let fingerprint = sha256_hex(fingerprint_input.as_bytes());
             let rule_index = rule_indices
@@ -506,6 +688,37 @@ pub fn render_forensic_sarif(report: &ArtifactScrutinyReport) -> serde_json::Val
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scoped_warnings_counts_and_refreshed_summary() {
+        for text in ["M=2.1, N=5", "1/3 (40%)"] {
+            let report = apply_profile(scrutinize_text("a", text), ScrutinyProfile::SupplyChain);
+            assert_eq!(report.verdict, VerifyStatus::Warn);
+            assert!(report.summary.contains("verdict=WARN"));
+            assert!(report.findings.is_empty());
+        }
+        let mut r = scrutinize_jats("a", "<article><p>ACTGGACTTAACGTACGATC</p></article>");
+        assert_eq!(r.reagents_checked, Some(1));
+        assert_eq!(r.stats_checked, 0);
+        r.checks_run.push("extra".into());
+        let r = with_findings(r, vec![]);
+        assert!(
+            r.summary
+                .contains(&format!("{} check(s)", r.checks_run.len()))
+        );
+        let mut f = scrutinize_text("a", "1/3 (40%)").findings.remove(0);
+        for id in [
+            "pdf_xfa",
+            "pdf_rich_media",
+            "pdf_additional_action",
+            "pdf_encrypted_unexamined",
+            "jats_table_truncated",
+        ] {
+            f.rule_id = id.into();
+            assert!(ScrutinyProfile::SupplyChain.allows_finding(&f));
+        }
+    }
+
     use crate::forensics::code_llm::{scan_llm_leakage, scan_secret_exposure};
 
     #[test]
@@ -625,6 +838,45 @@ mod tests {
                 .findings
                 .iter()
                 .any(|f| f.rule_id == "stat_decision_error")
+        );
+    }
+
+    #[test]
+    fn jats_combines_prose_tables_and_reagents() {
+        let xml = "<article><p>Effect was t(10) = 1.50, p = 0.02.</p>\
+                   <table-wrap><label>Table 1</label><table>\
+                   <thead><tr><th>Factor</th><th>OR (95% CI)</th></tr></thead>\
+                   <tbody><tr><td>Age</td><td>0.72 (1.20-1.80)</td></tr></tbody></table></table-wrap>\
+                   <table-wrap><label>Table S1</label><table>\
+                   <thead><tr><th>Gene</th><th>siRNA sequence</th></tr></thead>\
+                   <tbody><tr><td>TP53</td><td>ACTGGACTTAACGTACGATC</td></tr>\
+                   <tr><td>Negative control</td><td>ACTGGACTTAACGTACGATC</td></tr></tbody></table></table-wrap></article>";
+        let report = scrutinize_jats("paper.xml", xml);
+        assert_eq!(report.artifact_kind, "jats");
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "stat_decision_error")
+        );
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "stat_ratio_ci_bounds_impossible")
+        );
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "reagent_control_targets_gene")
+        );
+        let paper = apply_profile(report, ScrutinyProfile::Paper);
+        assert!(
+            paper
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "reagent_control_targets_gene")
         );
     }
 }

@@ -188,21 +188,47 @@ fn contains_term(haystack: &str, term: &str) -> bool {
     })
 }
 
+/// Language named by a short or colloquial alias.
+fn language_alias(term: &str) -> Option<&'static str> {
+    Some(match term.to_ascii_lowercase().as_str() {
+        "golang" => "Go",
+        "py" => "Python",
+        "ts" => "TypeScript",
+        "js" => "JavaScript",
+        "rs" => "Rust",
+        _ => return None,
+    })
+}
+
+fn query_language(query: &str) -> Option<&'static str> {
+    crate::clients::github::infer_language_hint(query).or_else(|| {
+        query
+            .split(|c: char| !c.is_alphanumeric())
+            .find_map(language_alias)
+    })
+}
+
+/// `compare` scores each repository against its own slug, not a search query.
+fn is_own_slug(query: &str, summary: &RepoSummary) -> bool {
+    query.trim().eq_ignore_ascii_case(&summary.slug)
+}
+
 fn core_query_terms(query: &str, summary_language: Option<&str>) -> Vec<String> {
     let terms: Vec<String> = query
         .split(|c: char| !c.is_alphanumeric())
         .filter(|t| t.len() >= 2)
         .map(|t| t.to_lowercase())
         .collect();
-    let inferred_language = crate::clients::github::infer_language_hint(query);
+    let inferred_language = query_language(query);
     let filtered: Vec<String> = terms
         .iter()
         .filter(|t| {
+            let name = language_alias(t).unwrap_or(t);
             !crate::clients::github::is_search_filler(t)
                 && !summary_language
-                    .is_some_and(|lang| crate::clients::github::language_token_eq(t, lang))
+                    .is_some_and(|lang| crate::clients::github::language_token_eq(name, lang))
                 && !inferred_language
-                    .is_some_and(|lang| crate::clients::github::language_token_eq(t, lang))
+                    .is_some_and(|lang| crate::clients::github::language_token_eq(name, lang))
         })
         .cloned()
         .collect();
@@ -237,7 +263,7 @@ fn fit_score(summary: &RepoSummary, query: &str) -> f64 {
         })
         .sum::<f64>();
     let fit = 5.0 * credit / terms.len() as f64;
-    let language_bonus = crate::clients::github::infer_language_hint(query).is_some_and(|hint| {
+    let language_bonus = query_language(query).is_some_and(|hint| {
         summary
             .language
             .as_deref()
@@ -267,13 +293,18 @@ fn maintenance_score(summary: &RepoSummary) -> f64 {
             _ => 1.5,
         },
     };
-    let closed_activity = summary.closed_issues + summary.merged_prs;
-    let triage = if closed_activity + summary.open_issues == 0 {
-        3.0
-    } else {
-        (closed_activity as f64 / (closed_activity + summary.open_issues) as f64 * 5.0)
-            .clamp(0.5, 5.0)
-    };
+    let triage = summary
+        .closed_issues
+        .zip(summary.merged_prs)
+        .map_or(3.0, |(issues, prs)| {
+            let closed = issues as f64 + prs as f64;
+            let total = closed + summary.open_issues as f64;
+            if total == 0.0 {
+                3.0
+            } else {
+                (closed / total * 5.0).clamp(0.5, 5.0)
+            }
+        });
     (0.5 * push + 0.3 * release + 0.2 * triage).clamp(0.0, 5.0)
 }
 
@@ -316,18 +347,25 @@ fn adoption_score(summary: &RepoSummary, registry: Option<&RegistryInfo>) -> f64
 }
 
 fn community_score(summary: &RepoSummary, detail: Option<&RepoDetails>) -> f64 {
-    let activity = summary.open_issues + summary.closed_issues + summary.merged_prs;
-    let mut score = tier_score(
-        activity,
-        &[
-            (10_000, 5.0),
-            (1_000, 4.5),
-            (200, 4.0),
-            (50, 3.5),
-            (10, 3.0),
-            (1, 2.0),
-        ],
-    );
+    let mut score = summary
+        .closed_issues
+        .zip(summary.merged_prs)
+        .map_or(3.0, |(issues, prs)| {
+            tier_score(
+                summary
+                    .open_issues
+                    .saturating_add(issues)
+                    .saturating_add(prs),
+                &[
+                    (10_000, 5.0),
+                    (1_000, 4.5),
+                    (200, 4.0),
+                    (50, 3.5),
+                    (10, 3.0),
+                    (1, 2.0),
+                ],
+            )
+        });
     if summary.topics.len() >= 3 {
         score += 0.25;
     }
@@ -454,7 +492,7 @@ pub fn score_repo(
         total_score = (total_score - penalty).max(0.0);
     }
     let core_term_count = core_query_terms(query, summary.language.as_deref()).len();
-    if !query.contains('/') && core_term_count >= 2 && breakdown.fit < 3.5 {
+    if !is_own_slug(query, summary) && core_term_count >= 2 && breakdown.fit < 3.5 {
         let relevance_multiplier = 0.50 + 0.50 * (breakdown.fit / 5.0);
         total_score = (total_score * relevance_multiplier * 100.0).round() / 100.0;
     }

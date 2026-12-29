@@ -42,6 +42,8 @@ pub struct PaperSummary {
     pub is_retracted: Option<bool>,
     pub retraction_notices: Vec<String>,
     pub correction_notices: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub updates_to: Vec<String>,
     pub expression_of_concern: bool,
     pub withdrawn: bool,
     pub clinical_trial_ids: Vec<String>,
@@ -167,7 +169,7 @@ fn union_vec(target: &mut Vec<String>, extra: Vec<String>, cap: usize) {
 }
 
 fn is_not_found(err: &ClientError) -> bool {
-    matches!(err, ClientError::Network(NetError::Request(message)) if message.trim().eq_ignore_ascii_case("HTTP 404"))
+    matches!(err, ClientError::Network(net_err) if net_err.is_not_found())
 }
 
 fn doi_regex() -> &'static regex::Regex {
@@ -289,44 +291,47 @@ fn crossref_authors(work: &Value) -> Vec<String> {
         .collect()
 }
 
-/// Crossref exposes retraction and erratum links in `update-to`, so a work that
-/// was retracted upstream is reported even when the retraction lives at another DOI.
 fn crossref_notices(work: &Value, summary: &mut PaperSummary) {
-    for update in work
-        .get("update-to")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        let kind = update
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let doi = update
-            .get("DOI")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let label = format!("{kind} {doi}").trim().to_owned();
-        if label.is_empty() {
-            continue;
-        }
-        let (label, flagged) = clean(&label, NOTICE_MAX);
-        summary.prompt_injection_suspected |= flagged;
-        if label.trim().is_empty() {
-            continue;
-        }
-        if kind.contains("retract") {
-            summary.is_retracted = Some(true);
-            summary.retraction_notices.push(label);
-        } else if kind.contains("withdraw") {
-            summary.withdrawn = true;
-            summary.retraction_notices.push(label);
-        } else if kind.contains("concern") {
-            summary.expression_of_concern = true;
-            summary.correction_notices.push(label);
-        } else if kind.contains("correct") || kind.contains("erratum") {
-            summary.correction_notices.push(label);
+    for relation in ["updated-by", "update-to"] {
+        for update in work
+            .get(relation)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .take(MAX_NOTICES)
+        {
+            let kind = update
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let doi = update
+                .get("DOI")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let label = format!("{kind} {doi}").trim().to_owned();
+            if label.is_empty() {
+                continue;
+            }
+            let (label, flagged) = clean(&label, NOTICE_MAX);
+            summary.prompt_injection_suspected |= flagged;
+            if label.trim().is_empty() {
+                continue;
+            }
+            if relation == "update-to" {
+                summary.updates_to.push(label);
+            } else if kind.contains("retract") {
+                summary.is_retracted = Some(true);
+                summary.retraction_notices.push(label);
+            } else if kind.contains("withdraw") {
+                summary.withdrawn = true;
+                summary.retraction_notices.push(label);
+            } else if kind.contains("concern") {
+                summary.expression_of_concern = true;
+                summary.correction_notices.push(label);
+            } else if kind.contains("correct") || kind.contains("erratum") {
+                summary.correction_notices.push(label);
+            }
         }
     }
     summary.retraction_notices.truncate(MAX_NOTICES);
@@ -469,6 +474,16 @@ fn clean_doi(raw: &str) -> (Option<String>, bool) {
     (valid.then_some(text), flagged)
 }
 
+fn openalex_arxiv_id(body: &Value) -> Option<String> {
+    path_str(body, &["primary_location", "landing_page_url"])
+        .and_then(|raw| url::Url::parse(raw).ok())
+        .filter(|url| {
+            url.host_str()
+                .is_some_and(|host| host == "arxiv.org" || host.ends_with(".arxiv.org"))
+        })
+        .and_then(|url| detect_arxiv_id(url.path()))
+}
+
 pub fn parse_openalex_work(body: &Value) -> Option<PaperSummary> {
     let raw_title = body
         .get("title")
@@ -484,9 +499,7 @@ pub fn parse_openalex_work(body: &Value) -> Option<PaperSummary> {
         .unwrap_or((None, false));
     san.injection |= doi_flagged;
     let pmid = path_str(body, &["ids", "pmid"]).and_then(detect_pmid);
-    let arxiv_id = path_str(body, &["primary_location", "landing_page_url"])
-        .filter(|url| url.to_ascii_lowercase().contains("arxiv.org"))
-        .and_then(detect_arxiv_id);
+    let arxiv_id = openalex_arxiv_id(body);
     let authors: Vec<String> = body
         .get("authorships")
         .and_then(Value::as_array)
@@ -826,11 +839,8 @@ pub fn parse_europe_pmc_hit(hit: &Value) -> Option<PaperSummary> {
             path_str(hit, &["bookOrReportDetails", "publisher"]),
             VENUE_MAX,
         ),
-        url: san.opt(
-            path_str(hit, &["fullTextUrlList", "fullTextUrl", "url"]),
-            URL_MAX,
-        ),
-        pdf_url: san.opt(epmc_pdf_url(hit).as_deref(), URL_MAX),
+        url: san.opt(epmc_url(hit, "html"), URL_MAX),
+        pdf_url: san.opt(epmc_url(hit, "pdf"), URL_MAX),
         open_access: epmc_flag(path_str(hit, &["isOpenAccess"])),
         cited_by_count: path_u64(hit, &["citedByCount"]),
         license: san.opt(path_str(hit, &["license"]), VENUE_MAX),
@@ -869,28 +879,28 @@ pub fn parse_europe_pmc_hit(hit: &Value) -> Option<PaperSummary> {
     Some(summary)
 }
 
-fn epmc_pdf_url(hit: &Value) -> Option<String> {
+fn epmc_url<'a>(hit: &'a Value, style_name: &str) -> Option<&'a str> {
     hit.get("fullTextUrlList")
         .and_then(|list| list.get("fullTextUrl"))
         .and_then(Value::as_array)?
         .iter()
-        .find(|entry| {
-            entry
-                .get("documentStyle")
-                .and_then(Value::as_str)
-                .is_some_and(|style| style.eq_ignore_ascii_case("pdf"))
+        .filter(|entry| {
+            entry["documentStyle"]
+                .as_str()
+                .is_some_and(|style| style.eq_ignore_ascii_case(style_name))
         })
-        .and_then(|entry| entry.get("url"))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
+        .find_map(|entry| entry["url"].as_str().filter(|url| !url.trim().is_empty()))
 }
 
 pub fn parse_clinical_trial(body: &Value) -> Option<ClinicalTrialInfo> {
+    if body.get("error").is_some() {
+        return None;
+    }
     let protocol = body.get("protocolSection")?;
     let mut san = Sanitizer::default();
     let nct_id = path_str(protocol, &["identificationModule", "nctId"])
-        .and_then(normalize_nct_id)
-        .or_else(|| path_str(protocol, &["identificationModule", "nctId"]).map(str::to_owned))?;
+        .filter(|id| id.len() == 11)
+        .and_then(normalize_nct_id)?;
     let title = san
         .opt(
             path_str(protocol, &["identificationModule", "briefTitle"]),
@@ -1022,6 +1032,7 @@ fn merge_paper(base: &mut PaperSummary, other: PaperSummary) {
         other.correction_notices,
         MAX_NOTICES,
     );
+    union_vec(&mut base.updates_to, other.updates_to, MAX_NOTICES);
     base.expression_of_concern |= other.expression_of_concern;
     base.withdrawn |= other.withdrawn;
     union_vec(
@@ -1033,9 +1044,26 @@ fn merge_paper(base: &mut PaperSummary, other: PaperSummary) {
     base.prompt_injection_suspected |= other.prompt_injection_suspected;
 }
 
+fn same_paper(a: &PaperSummary, b: &PaperSummary) -> bool {
+    let mut shared = false;
+    for (left, right) in [
+        (&a.doi, &b.doi),
+        (&a.arxiv_id, &b.arxiv_id),
+        (&a.pmid, &b.pmid),
+    ] {
+        if let (Some(l), Some(r)) = (left, right) {
+            if !l.eq_ignore_ascii_case(r) {
+                return false;
+            }
+            shared = true;
+        }
+    }
+    shared || titles_match(&a.title, &b.title)
+}
+
 fn merge_candidates(base: &mut PaperSummary, candidates: Vec<PaperSummary>) {
     for candidate in candidates {
-        if titles_match(&base.title, &candidate.title) {
+        if same_paper(base, &candidate) {
             merge_paper(base, candidate);
         }
     }
@@ -1047,11 +1075,7 @@ fn merge_all(parts: Vec<PaperSummary>) -> Option<PaperSummary> {
     let mut iter = parts.into_iter();
     let mut base = iter.next()?;
     for part in iter {
-        let same_identity = match (base.doi.as_deref(), part.doi.as_deref()) {
-            (Some(left), Some(right)) => left == right,
-            _ => titles_match(&base.title, &part.title),
-        };
-        if same_identity {
+        if same_paper(&base, &part) {
             merge_paper(&mut base, part);
         }
     }
@@ -1061,44 +1085,27 @@ fn merge_all(parts: Vec<PaperSummary>) -> Option<PaperSummary> {
 #[derive(Default)]
 struct Evidence {
     parts: Vec<PaperSummary>,
-    attempted: usize,
-    succeeded: usize,
     first_error: Option<ClientError>,
 }
 
 impl Evidence {
     fn one(&mut self, result: Result<Option<PaperSummary>, NetError>) {
-        self.attempted += 1;
-        match result {
-            Ok(Some(paper)) => {
-                self.succeeded += 1;
-                self.parts.push(paper);
-            }
-            Ok(None) => self.succeeded += 1,
-            Err(error) => self.fail(error),
-        }
+        self.many(result.map(|paper| paper.into_iter().collect()));
     }
 
     fn many(&mut self, result: Result<Vec<PaperSummary>, NetError>) {
-        self.attempted += 1;
         match result {
-            Ok(papers) => {
-                self.succeeded += 1;
-                self.parts.extend(papers);
+            Ok(papers) => self.parts.extend(papers),
+            Err(error) if !error.is_not_found() && self.first_error.is_none() => {
+                self.first_error = Some(ClientError::Network(error))
             }
-            Err(error) => self.fail(error),
-        }
-    }
-
-    fn fail(&mut self, error: NetError) {
-        if self.first_error.is_none() {
-            self.first_error = Some(ClientError::Network(error));
+            Err(_) => {}
         }
     }
 
     /// A partial outage must not be reported as "no such paper".
     fn finish(self) -> Result<Option<PaperSummary>, ClientError> {
-        if self.succeeded == 0
+        if self.parts.is_empty()
             && let Some(error) = self.first_error
         {
             return Err(error);
@@ -1267,6 +1274,7 @@ pub async fn lookup_paper(
     if !online(cfg.privacy) {
         return Ok(None);
     }
+    check_outbound(cfg, raw)?;
     let client = client(cfg)?;
     let doi = detect_doi(raw);
     let arxiv_id = detect_arxiv_id(raw);
@@ -1285,6 +1293,11 @@ pub async fn lookup_paper(
         evidence.one(crossref.map(|body| parse_crossref_work(&body)));
         evidence.one(openalex.map(|body| parse_openalex_work(&body)));
         evidence.many(epmc.map(|body| epmc_items(&body)));
+        evidence.parts.retain(|p| {
+            p.doi
+                .as_deref()
+                .is_some_and(|id| id.eq_ignore_ascii_case(doi))
+        });
     } else if let Some(arxiv_id) = arxiv_id.as_deref() {
         let id_url = arxiv_id_url(arxiv_id);
         let openalex_url = openalex_search_url(arxiv_id, 5);
@@ -1294,10 +1307,14 @@ pub async fn lookup_paper(
         );
         evidence.many(arxiv.map(|xml| parse_arxiv_atom(&xml)));
         evidence.many(openalex.map(|body| openalex_items(&body)));
+        evidence
+            .parts
+            .retain(|p| p.arxiv_id.as_deref() == Some(arxiv_id));
     } else if let Some(pmid) = pmid.as_deref() {
         let epmc_url = epmc_search_url(&format!("EXT_ID:{pmid} AND SRC:MED"), 5);
         let epmc = client.get_json::<Value>(&epmc_url, None).await;
         evidence.many(epmc.map(|body| epmc_items(&body)));
+        evidence.parts.retain(|p| p.pmid.as_deref() == Some(pmid));
     } else {
         let openalex_url = openalex_search_url(raw, 3);
         let crossref_url = crossref_search_url(raw, 3);
@@ -1321,7 +1338,7 @@ pub async fn lookup_paper(
 
     // Second pass: title searches fill gaps and surface retraction notices that
     // only live in a source keyed by another identifier.
-    if paper.title.len() >= 12 {
+    if paper.title.len() >= 12 && check_outbound(cfg, &paper.title).is_ok() {
         let query = format!("\"{}\"", paper.title);
         let crossref_url = crossref_search_url(&query, 5);
         let epmc_url = epmc_search_url(&query, 5);
@@ -1387,6 +1404,7 @@ pub async fn discover_papers(
             clean(field, 64).0
         ));
     }
+    check_outbound(cfg, &effective)?;
     let client = client(cfg)?;
     let openalex_url = openalex_search_url(&effective, limit);
     let crossref_url = crossref_search_url(&effective, limit);
@@ -1441,13 +1459,21 @@ async fn resolve_openalex_work(
             .await?;
         return Ok(parse_openalex_work_id(&body).map(|id| (id, parse_referenced_works(&body))));
     }
+    let arxiv_id = detect_arxiv_id(raw);
+    let limit = if arxiv_id.is_some() { 5 } else { 1 };
     let body = client
-        .get_json::<Value>(&openalex_search_url(raw, 1), None)
+        .get_json::<Value>(&openalex_search_url(raw, limit), None)
         .await?;
     let Some(first) = body
         .get("results")
         .and_then(Value::as_array)
-        .and_then(|items| items.first())
+        .and_then(|items| {
+            items.iter().find(|item| {
+                arxiv_id
+                    .as_ref()
+                    .is_none_or(|id| openalex_arxiv_id(item).as_ref() == Some(id))
+            })
+        })
     else {
         return Ok(None);
     };
@@ -1551,13 +1577,14 @@ pub async fn lookup_clinical_trial(
             ..Default::default()
         });
     }
+    check_outbound(cfg, &nct)?;
     let client = client(cfg)?;
     let url = format!("https://clinicaltrials.gov/api/v2/studies/{nct}");
     match client.get_json::<Value>(&url, None).await {
         Ok(body) => {
-            let mut info = parse_clinical_trial(&body).unwrap_or_default();
-            info.nct_id = nct;
-            info.exists = true;
+            let info = parse_clinical_trial(&body)
+                .filter(|info| info.nct_id == nct)
+                .ok_or_else(|| ClientError::Decode("invalid clinical trial identity".into()))?;
             cache_json(cache, &key, "scholar", &info, TRIAL_TTL, None)?;
             Ok(info)
         }
@@ -1599,7 +1626,7 @@ mod tests {
         "subject": ["Pharmacology", "Infectious Diseases"],
         "abstract": "<jats:p>Background: Severe acute respiratory syndrome.</jats:p>",
         "link": [{"content-type": "application/pdf", "URL": "https://example.org/paper.pdf"}],
-        "update-to": [{"type": "retraction", "DOI": "10.1056/NEJMc2100001"}]
+        "updated-by": [{"type": "retraction", "DOI": "10.1056/NEJMc2100001"}]
       }
     }"#;
 
@@ -1797,6 +1824,10 @@ mod tests {
         assert_eq!(paper.open_access, Some(true));
         assert_eq!(paper.cited_by_count, Some(10023));
         assert_eq!(
+            paper.url.as_deref(),
+            Some("https://europepmc.org/article/MED/33301246")
+        );
+        assert_eq!(
             paper.pdf_url.as_deref(),
             Some("https://europepmc.org/articles/PMC7787219?pdf=render")
         );
@@ -1907,5 +1938,64 @@ mod tests {
         let paper = parse_crossref_work(&serde_json::from_str::<Value>(hostile).expect("json"))
             .expect("parsed");
         assert!(paper.prompt_injection_suspected);
+    }
+}
+
+#[test]
+fn recognizes_http_not_found_with_reason_phrase() {
+    let error = |s: &str| ClientError::Network(crate::security::net::NetError::Request(s.into()));
+    assert!(is_not_found(&error("HTTP 404 Not Found")));
+    assert!(!is_not_found(&error("HTTP 500 Internal Server Error")));
+}
+
+#[test]
+fn incoming_updates_only_and_conflicting_identifiers() {
+    let mut original = PaperSummary {
+        title: "A shared scientific paper title".into(),
+        doi: Some("10.1234/a".into()),
+        ..Default::default()
+    };
+    let mut notice = PaperSummary {
+        doi: Some("10.1234/b".into()),
+        ..original.clone()
+    };
+    crossref_notices(
+        &serde_json::json!({"update-to":[{"type":"retraction","DOI":"10.1234/a"}]}),
+        &mut notice,
+    );
+    assert_eq!(notice.is_retracted, None);
+    assert_eq!(notice.updates_to.len(), 1);
+    crossref_notices(
+        &serde_json::json!({"updated-by":[{"type":"retraction","DOI":"10.1234/b"}]}),
+        &mut original,
+    );
+    assert_eq!(original.is_retracted, Some(true));
+    merge_candidates(&mut notice, vec![original.clone()]);
+    assert_eq!(notice.is_retracted, None);
+    assert_eq!(
+        merge_all(vec![notice, original]).unwrap().is_retracted,
+        None
+    );
+}
+
+#[test]
+fn mixed_miss_and_failure_is_incomplete() {
+    let mut evidence = Evidence::default();
+    evidence.one(Ok(None));
+    evidence.many(Err(NetError::Request(
+        "HTTP 503 Service Unavailable".into(),
+    )));
+    assert!(evidence.finish().is_err());
+}
+
+#[test]
+fn openalex_arxiv_identity_comes_from_the_article_url() {
+    for (url, id) in [
+        ("https://arxiv.org/abs/2103.00020v2", Some("2103.00020")),
+        ("https://example.org/arxiv.org/abs/2103.00020", None),
+        ("https://arxiv.org/?q=2103.00020", None),
+    ] {
+        let body = serde_json::json!({"primary_location":{"landing_page_url":url}});
+        assert_eq!(openalex_arxiv_id(&body).as_deref(), id);
     }
 }

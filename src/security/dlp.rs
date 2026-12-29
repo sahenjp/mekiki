@@ -1,11 +1,11 @@
+use super::prompt_guard::{fold_for_detection, is_invisible_char};
 use crate::config::DlpPolicy;
 use regex::Regex;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::OnceLock;
 use thiserror::Error;
 
-const QUERY_SECRET_PATTERN: &str = r"(?i)[?&](?:token|api_key|apikey|access_token|secret)=[^&\s]+";
-const URL_USERINFO_PATTERN: &str = r"(?i)\bhttps?://[^/\s@]+@";
+const MAX_VERSION_LEN: usize = 128;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum DlpError {
@@ -27,46 +27,179 @@ pub enum DlpError {
     InvalidSlug,
     #[error("invalid repository file path")]
     InvalidPath,
+    #[error("query contains invisible or control characters")]
+    HiddenChars,
+    #[error("invalid package version")]
+    InvalidVersion,
 }
-fn patterns() -> &'static [Regex] {
-    static P: OnceLock<Vec<Regex>> = OnceLock::new();
+#[derive(Clone, Copy)]
+enum Redact {
+    Whole,
+    // Keeps `name=` so the redacted text still says what was removed.
+    Value,
+    Userinfo,
+    // `sk-` also prefixes ordinary kebab-case names, which have no digit or capital.
+    MixedOnly,
+}
+
+struct SecretRule {
+    pattern: Regex,
+    redact: Redact,
+    // Scrub-only rules are too broad to reject a query on.
+    rejects: bool,
+}
+
+fn secret_rules() -> &'static [SecretRule] {
+    static P: OnceLock<Vec<SecretRule>> = OnceLock::new();
     P.get_or_init(|| {
+        use Redact::{MixedOnly, Userinfo, Value, Whole};
         [
-            r"gh[pour]_[A-Za-z0-9_\-]+",
-            r"github_pat_[A-Za-z0-9_\-]+",
-            r"ghs_[A-Za-z0-9_\-]+",
-            r"npm_[A-Za-z0-9]{20,}",
-            r"pypi-[A-Za-z0-9_\-]{20,}",
-            r"hf_[A-Za-z0-9]{20,}",
-            r"dop_v1_[A-Za-z0-9]{20,}",
-            r"whsec_[A-Za-z0-9]{16,}",
-            r"shpat_[A-Za-z0-9]{16,}",
-            r"\b(?:sk|rk)[-_](?:live|test|proj|ant)[-_][A-Za-z0-9]{16,}",
-            r"\bsk-[A-Za-z0-9_-]{20,}",
-            r"AKIA[0-9A-Z]{16}",
-            r"ASIA[0-9A-Z]{16}",
-            r"AIza[0-9A-Za-z_-]{35}",
-            r"xox[baprs]-[A-Za-z0-9-]+",
-            r"glpat-[A-Za-z0-9_\-]+",
-            r"(?is)-----BEGIN [A-Z ]*PRIVATE KEY-----",
-            r"eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+",
-            r"(?i)Authorization\s*:\s*Bearer\s+\S+",
-            r"(?i)Authorization\s*:\s*Basic\s+\S+",
-            r"(?i)\bx-api-key\s*:\s*\S{8,}",
-            r"(?i)\bBearer\s+[A-Za-z0-9._\-]{16,}",
-            QUERY_SECRET_PATTERN,
-            URL_USERINFO_PATTERN,
+            // PEM blocks go first so their bodies are removed with the header.
+            (
+                r"(?s)-----BEGIN [A-Z0-9 ]+-----.*?(?:-----END [A-Z0-9 ]+-----|\z)",
+                Whole,
+                false,
+            ),
+            (r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----", Whole, true),
+            (r"gh[pour]_[A-Za-z0-9_\-]+", Whole, true),
+            (r"github_pat_[A-Za-z0-9_\-]+", Whole, true),
+            (r"ghs_[A-Za-z0-9_\-]+", Whole, true),
+            (r"npm_[A-Za-z0-9]{20,}", Whole, true),
+            (r"pypi-[A-Za-z0-9_\-]{20,}", Whole, true),
+            (r"hf_[A-Za-z0-9]{20,}", Whole, true),
+            (r"dop_v1_[A-Za-z0-9]{20,}", Whole, true),
+            (r"whsec_[A-Za-z0-9]{16,}", Whole, true),
+            (r"shpat_[A-Za-z0-9]{16,}", Whole, true),
+            (
+                r"\b(?:sk|rk)[-_](?:live|test|proj|ant)[-_][A-Za-z0-9]{16,}",
+                Whole,
+                true,
+            ),
+            (r"\bsk-[A-Za-z0-9_-]{20,}", MixedOnly, true),
+            (r"AKIA[0-9A-Z]{16}", Whole, true),
+            (r"ASIA[0-9A-Z]{16}", Whole, true),
+            (r"AIza[0-9A-Za-z_-]{35}", Whole, true),
+            (r"xox[baprs]-[A-Za-z0-9-]+", Whole, true),
+            (r"glpat-[A-Za-z0-9_\-]+", Whole, true),
+            (r"(?i)\b0x[0-9a-f]{64}\b", Whole, true),
+            (r"(?i)\bapi_key_[0-9a-f]{32,}", Whole, true),
+            (
+                r"eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+",
+                Whole,
+                true,
+            ),
+            (r"(?i)Authorization\s*:\s*Bearer\s+\S+", Whole, true),
+            (r"(?i)Authorization\s*:\s*Basic\s+\S+", Whole, true),
+            (r"(?i)\bx-api-key\s*:\s*\S{8,}", Whole, true),
+            (r"(?i)\bBearer\s+[A-Za-z0-9._\-]{16,}", Whole, true),
+            (
+                r"(?i)[?&](?:token|api_key|apikey|access_token|refresh_token|secret|client_secret|password|passwd)=[^&\s]+",
+                Value,
+                true,
+            ),
+            // Upper case only: `max_tokens=100` in a query is not a credential.
+            (
+                r#"\b(?:[A-Z0-9]+_)*(?:PASSWORD|PASSWD|SECRET|SECRET_KEY|ACCESS_KEY|PRIVATE_KEY|API_KEY|APIKEY|TOKEN)=(?:"[^"\n]*"|'[^'\n]*'|[^\s&"']+)"#,
+                Value,
+                true,
+            ),
+            (
+                r#"(?i)\b(?:db|database|mysql|postgres|redis)_(?:password|passwd)=(?:"[^"\n]*"|'[^'\n]*'|[^\s&"']+)"#,
+                Value,
+                true,
+            ),
+            // Greedy up to the last `@` so passwords containing `@` are fully covered.
+            (r#"(?i)\bhttps?://[^/\s?#"<>]*@"#, Userinfo, true),
+            (
+                r#"(?i)\b[a-z][a-z0-9+.-]*://[^/\s?#"<>:@]*:[^/\s?#"<>]*@"#,
+                Userinfo,
+                true,
+            ),
+            // `ssh://git@host` carries no secret, so it is scrubbed but not rejected.
+            (
+                r#"(?i)\b[a-z][a-z0-9+.-]*://[^/\s?#"<>]*@"#,
+                Userinfo,
+                false,
+            ),
         ]
-        .iter()
-        .map(|p| Regex::new(p).unwrap())
+        .into_iter()
+        .map(|(pattern, redact, rejects)| SecretRule {
+            pattern: Regex::new(pattern).expect("valid secret regex"),
+            redact,
+            rejects,
+        })
         .collect()
     })
 }
+
+fn has_digit_or_uppercase(token: &str) -> bool {
+    token
+        .chars()
+        .any(|c| c.is_ascii_digit() || c.is_ascii_uppercase())
+}
+
+fn contains_secret(value: &str) -> bool {
+    secret_rules()
+        .iter()
+        .filter(|rule| rule.rejects)
+        .any(|rule| match rule.redact {
+            Redact::MixedOnly => rule
+                .pattern
+                .find_iter(value)
+                .any(|m| has_digit_or_uppercase(&m.as_str()[3..])),
+            _ => rule.pattern.is_match(value),
+        })
+}
+
+fn url_pattern() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    // Stops before `?` and `#` so paths smuggled in a query string are still seen.
+    R.get_or_init(|| {
+        Regex::new(r#"(?i)\bhttps?://[^/\s?#"'<>,;]+[^\s?#"'<>,;]*"#).expect("valid url regex")
+    })
+}
+
+// A path segment such as `/usr/` inside a web URL is not a local path.
+fn contains_local_path(value: &str) -> bool {
+    local_path_pattern().is_match(&url_pattern().replace_all(value, " "))
+}
+
+fn percent_decode_once(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let decoded = (bytes[i] == b'%')
+            .then(|| bytes.get(i + 1..i + 3))
+            .flatten()
+            .filter(|pair| pair.iter().all(u8::is_ascii_hexdigit))
+            .and_then(|pair| std::str::from_utf8(pair).ok())
+            .and_then(|pair| u8::from_str_radix(pair, 16).ok());
+        match decoded {
+            Some(byte) => {
+                out.push(byte);
+                i += 3;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn has_hidden_chars(value: &str) -> bool {
+    value
+        .chars()
+        .any(|c| c.is_control() || is_invisible_char(c))
+}
+
 fn local_path_pattern() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
         Regex::new(
-            r"(?i)(?:[/]home/|/users/|/etc/|/var/|/tmp/|/root/|/private/|/proc/|/sys/|/opt/|/usr/|/mnt/|/volumes/|~/|~\\|\b[a-z]:[/\\]|\\\\[a-z0-9_.-]+\\)",
+            r"(?i)(?:[/]home/|/users/|/etc/|/var/|/tmp/|/root/|/private/|/proc/|/sys/|/opt/|/usr/|/mnt/|/volumes/|~/|~\\|\$\{?home\}?[/\\]\.|\b[a-z]:[/\\]|\\\\[a-z0-9_.-]+\\)",
         )
         .unwrap()
     })
@@ -184,6 +317,10 @@ fn is_commit_hash_only_query(value: &str) -> bool {
             continue;
         }
         if word.len() >= 7 && word.chars().all(|c| c.is_ascii_hexdigit()) {
+            // Longer blobs such as 64-hex keys are never commit hashes here.
+            if word.len() >= 32 && word.len() != 40 {
+                return false;
+            }
             has_hash = true;
             continue;
         }
@@ -232,25 +369,46 @@ pub fn validate_safe_arg(value: &str, cfg: &DlpPolicy) -> Result<String, DlpErro
     if value.chars().count() > cfg.max_query_len {
         return Err(DlpError::TooLong);
     }
-    if patterns().iter().any(|r| r.is_match(value)) {
+    let raw = value.trim();
+    let decoded = percent_decode_once(raw);
+    if has_hidden_chars(raw) || has_hidden_chars(&decoded) {
+        return Err(DlpError::HiddenChars);
+    }
+    // Each view catches an encoding that would slip past the others.
+    let mut views = vec![raw.to_owned()];
+    for view in [
+        fold_for_detection(raw),
+        fold_for_detection(&decoded),
+        decoded,
+    ] {
+        if !views.contains(&view) {
+            views.push(view);
+        }
+    }
+    let any = |check: &dyn Fn(&str) -> bool| views.iter().any(|v| check(v));
+    if any(&contains_secret) {
         return Err(DlpError::Secret);
     }
-    if cfg.block_local_paths && local_path_pattern().is_match(value) {
+    if cfg.block_local_paths && any(&contains_local_path) {
         return Err(DlpError::LocalPath);
     }
-    if cfg.block_emails && contains_email(value) {
+    if cfg.block_emails && any(&contains_email) {
         return Err(DlpError::Email);
     }
-    if cfg.block_private_ips && (contains_private_ipv6(value) || contains_private_ipv4(value)) {
+    if cfg.block_private_ips && any(&|v| contains_private_ipv6(v) || contains_private_ipv4(v)) {
         return Err(DlpError::PrivateIp);
     }
-    if cfg.block_high_entropy {
-        if hex_secret_violation(value, cfg) {
-            return Err(DlpError::HighEntropy);
-        }
-        for word in value.split_whitespace() {
+    if cfg.block_high_entropy && any(&|v| high_entropy_violation(v, cfg)) {
+        return Err(DlpError::HighEntropy);
+    }
+    Ok(raw.to_owned())
+}
+
+fn high_entropy_violation(value: &str, cfg: &DlpPolicy) -> bool {
+    hex_secret_violation(value, cfg)
+        || value.split_whitespace().any(|word| {
             let normalized = word.trim_matches(|c: char| !c.is_ascii_alphanumeric());
-            if normalized.len() >= cfg.high_entropy_min_len
+            normalized.len() >= cfg.high_entropy_min_len
                 && !cfg
                     .allowlist_tokens
                     .iter()
@@ -259,13 +417,41 @@ pub fn validate_safe_arg(value: &str, cfg: &DlpPolicy) -> Result<String, DlpErro
                 && normalized.chars().any(|c| c.is_ascii_lowercase())
                 && normalized.chars().any(|c| c.is_ascii_digit())
                 && entropy(normalized) >= cfg.high_entropy_threshold
-            {
-                return Err(DlpError::HighEntropy);
-            }
-        }
-    }
-    Ok(value.trim().to_owned())
+        })
 }
+
+/// Validates a package version, where `10.0.0.1` is a release and not an IP.
+pub fn validate_version(raw: &str) -> Result<(), DlpError> {
+    static VERSION: OnceLock<Regex> = OnceLock::new();
+    let version = VERSION.get_or_init(|| {
+        Regex::new(r"^[vV]?[0-9]{1,14}(?:\.[0-9A-Za-z_]+)*(?:[-+~!.][0-9A-Za-z_.+-]+)?$")
+            .expect("valid version regex")
+    });
+    let value = raw.trim();
+    if value.is_empty() {
+        return Err(DlpError::Empty);
+    }
+    if value.len() > MAX_VERSION_LEN {
+        return Err(DlpError::TooLong);
+    }
+    if has_hidden_chars(value) {
+        return Err(DlpError::HiddenChars);
+    }
+    if contains_secret(value) {
+        return Err(DlpError::Secret);
+    }
+    if hex_token_pattern()
+        .find_iter(value)
+        .any(|m| entropy(m.as_str()) >= 3.3)
+    {
+        return Err(DlpError::HighEntropy);
+    }
+    if !version.is_match(value) {
+        return Err(DlpError::InvalidVersion);
+    }
+    Ok(())
+}
+
 pub fn validate_repo_slug(slug: &str) -> Result<(String, String), DlpError> {
     if slug.chars().count() > 140
         || slug.contains("..")
@@ -292,28 +478,40 @@ pub fn validate_repo_file_path(path: &str) -> Result<String, DlpError> {
     }
     Ok(path.to_string())
 }
-pub fn scrub_secrets(text: &str) -> String {
+/// Redacts secret patterns, PEM blocks, and URL credentials from text.
+pub fn redact_text(text: &str) -> String {
     let mut out = text.to_string();
-    for r in patterns() {
-        out = if r.as_str() == QUERY_SECRET_PATTERN {
-            r.replace_all(&out, |caps: &regex::Captures<'_>| {
-                let matched = caps.get(0).unwrap().as_str();
-                let value_start = matched.find('=').unwrap() + 1;
-                format!("{}[REDACTED]", &matched[..value_start])
+    for rule in secret_rules() {
+        if !rule.pattern.is_match(&out) {
+            continue;
+        }
+        out = rule
+            .pattern
+            .replace_all(&out, |caps: &regex::Captures<'_>| {
+                let matched = &caps[0];
+                let keep = |end: Option<usize>| &matched[..end.unwrap_or(0)];
+                match rule.redact {
+                    Redact::Whole => "[REDACTED]".to_owned(),
+                    Redact::Value => {
+                        format!("{}[REDACTED]", keep(matched.find('=').map(|i| i + 1)))
+                    }
+                    Redact::Userinfo => {
+                        format!("{}[REDACTED]@", keep(matched.find("://").map(|i| i + 3)))
+                    }
+                    Redact::MixedOnly if has_digit_or_uppercase(&matched[3..]) => {
+                        "[REDACTED]".to_owned()
+                    }
+                    Redact::MixedOnly => matched.to_owned(),
+                }
             })
-            .into_owned()
-        } else if r.as_str() == URL_USERINFO_PATTERN {
-            r.replace_all(&out, |caps: &regex::Captures<'_>| {
-                let matched = caps.get(0).unwrap().as_str();
-                let scheme_end = matched.find("://").unwrap() + 3;
-                format!("{}[REDACTED]@", &matched[..scheme_end])
-            })
-            .into_owned()
-        } else {
-            r.replace_all(&out, "[REDACTED]").into_owned()
-        };
+            .into_owned();
     }
     out
+}
+
+/// Public alias for `redact_text`.
+pub fn scrub_secrets(text: &str) -> String {
+    redact_text(text)
 }
 
 #[cfg(test)]
@@ -351,6 +549,150 @@ mod tests {
         }
         policy.block_private_ips = false;
         assert!(validate_safe_arg("[::1]", &policy).is_ok());
+    }
+
+    // Joined at runtime so no source line looks like a real credential.
+    fn join(parts: &[&str]) -> String {
+        parts.concat()
+    }
+
+    fn check(value: &str) -> Result<String, DlpError> {
+        validate_safe_arg(value, &Policy::default().unwrap().dlp)
+    }
+
+    #[test]
+    fn hidden_characters_are_rejected_in_every_view() {
+        for value in [
+            "se\u{200B}rde",
+            "serde\u{202E}",
+            "se\x00rde",
+            "se\nrde",
+            "serde%00",
+            "se%E2%80%8Brde",
+        ] {
+            assert_eq!(check(value), Err(DlpError::HiddenChars), "{value:?}");
+        }
+        assert_eq!(check("  serde\n").unwrap(), "serde");
+    }
+
+    #[test]
+    fn encoded_and_lookalike_values_are_rejected() {
+        assert_eq!(check("%2Fetc%2Fpasswd"), Err(DlpError::LocalPath));
+        assert_eq!(check("alice%40corp.com"), Err(DlpError::Email));
+        assert_eq!(check("10%2E0%2E0%2E1"), Err(DlpError::PrivateIp));
+        let fullwidth = join(&["\u{FF47}\u{FF48}p_", "abcdefghijklmnop"]);
+        assert_eq!(check(&fullwidth), Err(DlpError::Secret));
+        assert!(check("100% coverage c%23").is_ok());
+    }
+
+    #[test]
+    fn extended_secret_shapes_are_rejected_and_scrubbed() {
+        let hex32 = "0123456789abcdef".repeat(2);
+        let hex64 = "0123456789abcdef".repeat(4);
+        for value in [
+            join(&["0x", &hex64]),
+            join(&["api_key_", &hex32]),
+            join(&["x.test/?pass", "word=hunter2"]),
+            join(&["x.test/?a=1&client_", "secret=hunter2"]),
+            join(&["DB_PASS", "WORD=hunter2"]),
+            join(&["GITHUB_TO", "KEN=\"hunter2\""]),
+            join(&["postgres://admin:hunter2", "@db.test/app"]),
+            join(&["redis://:hunter2", "@cache.test"]),
+        ] {
+            assert_eq!(check(&value), Err(DlpError::Secret), "{value}");
+            let redacted = redact_text(&value);
+            assert!(!redacted.contains("hunter2"), "{redacted}");
+            assert!(!redacted.contains(&hex32), "{redacted}");
+            assert_eq!(redact_text(&redacted), redacted);
+            assert_eq!(scrub_secrets(&value), redacted);
+        }
+        for benign in [
+            "what does max_tokens=100 mean",
+            "git+ssh://git@github.test/a/b",
+            "set PASSWORD_MIN_LENGTH=12",
+        ] {
+            assert_ne!(check(benign), Err(DlpError::Secret), "{benign}");
+        }
+    }
+
+    #[test]
+    fn only_sha1_length_hashes_are_exempt() {
+        let hex40 = "0123456789abcdef0123456789abcdef01234567";
+        let hex64 = "0123456789abcdef".repeat(4);
+        assert!(check(hex40).is_ok());
+        assert!(check(&format!("git commit {hex40}")).is_ok());
+        for value in [hex64.clone(), format!("git sha256 {hex64}")] {
+            assert_eq!(check(&value), Err(DlpError::HighEntropy), "{value}");
+        }
+    }
+
+    #[test]
+    fn scrub_removes_whole_pem_blocks_and_all_userinfo() {
+        let key = join(&[
+            "before\n-----BEGIN RSA ",
+            "PRIVATE KEY-----\nMIIBODY\n-----END RSA ",
+            "PRIVATE KEY-----\nafter",
+        ]);
+        assert_eq!(scrub_secrets(&key), "before\n[REDACTED]\nafter");
+        let cut_off = join(&["x -----BEGIN OPENSSH ", "PRIVATE KEY-----\nMIIBODY"]);
+        assert_eq!(scrub_secrets(&cut_off), "x [REDACTED]");
+        for (input, expected) in [
+            (
+                "amqp://user:p@ss@mq.test/v?x=a@b",
+                "amqp://[REDACTED]@mq.test/v?x=a@b",
+            ),
+            ("ssh://git@host.test/r", "ssh://[REDACTED]@host.test/r"),
+            ("https://host.test/a@b", "https://host.test/a@b"),
+        ] {
+            assert_eq!(scrub_secrets(input), expected);
+        }
+    }
+
+    #[test]
+    fn path_and_key_checks_avoid_known_false_positives() {
+        for benign in [
+            "https://github.test/a/b/tree/main/usr/lib",
+            "see https://docs.test/var/opt",
+            "sk-image-processing-toolkit",
+        ] {
+            assert!(check(benign).is_ok(), "{benign}");
+        }
+        assert_eq!(
+            scrub_secrets("sk-image-processing-toolkit"),
+            "sk-image-processing-toolkit"
+        );
+        let key = join(&["sk-", "Abcdefghij0123456789"]);
+        assert_eq!(check(&key), Err(DlpError::Secret));
+        for path in [
+            "$HOME/.ssh/id_rsa",
+            "${HOME}/.ssh/",
+            "https://docs.test/?file=/etc/passwd",
+            "file:///etc/passwd",
+            "https://docs.test and /etc/passwd",
+        ] {
+            assert_eq!(check(path), Err(DlpError::LocalPath), "{path}");
+        }
+    }
+
+    #[test]
+    fn versions_are_not_mistaken_for_addresses() {
+        for ok in [
+            "10.0.0.1",
+            "192.168.1.1",
+            "v1.2.3",
+            "1.0.0.RELEASE",
+            "2.0.0rc1",
+            "1!2.0",
+            "v0.0.0-20210101000000-abcdefabcdef",
+            "2.0.0+incompatible",
+            "20210101",
+        ] {
+            assert_eq!(validate_version(ok), Ok(()), "{ok}");
+        }
+        let hex64 = "0123456789abcdef".repeat(4);
+        for bad in ["", "latest", "1.0 && ls", "1.0/../x", &hex64, "1.0\u{200B}"] {
+            assert!(validate_version(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

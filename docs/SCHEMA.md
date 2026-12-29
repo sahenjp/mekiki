@@ -2,7 +2,7 @@
 
 This document is the stability contract for machine-readable output produced by `mekiki`: CLI `--json` output and the JSON returned by the MCP tools `oss_discover`, `oss_compare`, `oss_inspect`, `oss_verify`, `oss_alternatives`, `oss_audit`, `oss_scan_skill`, `oss_verify_paper`, `oss_scrutinize_artifact`, `oss_verify_model`, and `oss_verify_advisory`. Consumers should be able to build against this document without reading the source.
 
-The contract has its own version, independent of the crate version. Current contract version: **1.5.0** (additive, non-breaking over 1.4.0). Version 1.5.0 adds the `profile` input and the `profile` and `suppressed_findings` fields of `ArtifactScrutinyReport`. Version 1.4.0 added four tool documents (`paper` / `oss_verify_paper`, `scrutinize` / `oss_scrutinize_artifact`, `model` / `oss_verify_model`, `advisory` / `oss_verify_advisory`), three additive `DoctorReport` fields, and the widened ecosystem and manifest coverage described below. The compatibility policy is defined in [Compatibility policy](#compatibility-policy).
+The contract has its own version, independent of the crate version. Current contract version: **1.5.0** (additive, non-breaking over 1.4.0). Version 1.5.0 covers scrutiny profiles, `suppressed_findings`, optional `reagents_checked` and `formulas_checked` counters, JATS and raster inputs, and the generic directory `CorpusReport`. Version 1.4.0 added four tool documents (`paper` / `oss_verify_paper`, `scrutinize` / `oss_scrutinize_artifact`, `model` / `oss_verify_model`, `advisory` / `oss_verify_advisory`), three additive `DoctorReport` fields, and the widened ecosystem and manifest coverage described below. The compatibility policy is defined in [Compatibility policy](#compatibility-policy).
 
 The `mekiki` release itself is versioned with CalVer (`YYYY.M.PATCH`, for example `2026.12.4`). That is independent of this contract version: the contract keeps its own SemVer and continues to follow the additive, non-breaking discipline defined in [Compatibility policy](#compatibility-policy).
 
@@ -10,13 +10,13 @@ The `mekiki` release itself is versioned with CalVer (`YYYY.M.PATCH`, for exampl
 
 ### CLI
 
-Every command accepts `--json` and then prints a single pretty-printed JSON document to stdout. Human-rendered output goes to stdout without `--json`, and progress notes (such as a written HTML report path) go to stderr, never into the JSON document. On error, the CLI prints a plain-text error message, exits non-zero, and prints no partial JSON.
+Report commands with `--json` normally print one JSON document on stdout. Diagnostics go to stderr. A completed report can accompany a nonzero exit code. See the command-specific rules below, including the silent allow paths for `hook`.
 
-Two CLI-specific additions to the shared documents:
+CLI output with report files:
 
 - `mekiki compare --html <path> --json`: the JSON document is the standard `CompareResult`; the HTML path is reported on stderr only.
 - `mekiki report <repos> --out <path> --json`: the JSON document is the standard `CompareResult` plus one extra string field, `report_path`, holding the written HTML path.
-- `mekiki audit <manifest> --sarif <path> --json`: the JSON document is the standard `AuditReport`; the SARIF path is reported on stderr only.
+- `mekiki audit <manifest> --sarif <path> --json` writes SARIF separately and prints the standard `AuditReport`.
 
 ### MCP
 
@@ -32,15 +32,15 @@ Tools are called through `tools/call` and return the same documents as the CLI. 
 
 A failed call returns `"isError": true` with a plain-text, secret-scrubbed message and no document. Error text is not part of this contract and may change between versions.
 
-The `initialize` response carries an `instructions` field: a short text describing the intended selection workflow (discover, compare, inspect, verify, scan skills), so a connecting agent knows how the tools are meant to be combined. Every entry in `tools/list` carries an `annotations` object with `readOnlyHint: true`; all eleven tools are read-only. `oss_audit`, `oss_scan_skill`, `oss_scrutinize_artifact`, `oss_verify_paper`, `oss_verify_model`, and `oss_verify_advisory` additionally set `openWorldHint: false`, because each accepts inline content and performs no open-ended retrieval on the caller's behalf. Both fields are advisory metadata for the harness, not part of the per-call document contract.
+The `initialize` response includes workflow `instructions`. All eleven entries in `tools/list` advertise `readOnlyHint: true`. Only the two local-only tools, `oss_scan_skill` and `oss_scrutinize_artifact`, set `openWorldHint: false`. The other nine may contact upstreams. These annotations describe tools, not report fields.
 
 ## Conventions
 
 - Object keys are `snake_case`.
-- Every field listed in the tables below is always present in the document. Fields marked **nullable** hold JSON `null` when the value is unknown; they are never omitted.
+- Fields are present unless marked optional. Fields marked **nullable** hold JSON `null` when the value is unknown; they are never omitted.
 - Fields marked **optional** may be absent entirely in some contexts (only CLI additions and forward-compatible additions).
 - Dates are RFC 3339 UTC strings when known, `null` when not.
-- Numbers are never fabricated. Unknown counts, dates, licenses, and CVE statuses appear as `null` or in `warnings`, never as zero or empty placeholders.
+- Numbers are never fabricated. Unknown counts, dates, licenses, and CVE statuses appear as `null` (`number | null` for nullable numeric fields such as `closed_issues`, `merged_prs`, `points`, and `num_comments` when unavailable from upstream REST/HN responses) or in `warnings`, never as zero or empty placeholders.
 - Untrusted upstream text (READMEs, issues, release notes, search snippets) is sanitized before it enters any document, and `prompt_injection_suspected` flags appear alongside the content that triggered them.
 - Every MCP tool accepts an optional per-call `privacy` argument (`strict`, `self-hosted`, `standard`, `offline`), which may only tighten the configured profile.
 
@@ -132,8 +132,8 @@ Example:
 | `latest_release` | string, nullable | Tag or name of the latest release |
 | `latest_release_published_at` | string, nullable | |
 | `open_issues` | number | |
-| `closed_issues` | number | |
-| `merged_prs` | number | |
+| `closed_issues` | number, nullable | `null` when unavailable from upstream REST responses |
+| `merged_prs` | number, nullable | `null` when unavailable from upstream REST responses |
 | `prompt_injection_suspected` | boolean | True when fetched text contained injection-like patterns |
 
 ### ScoredCandidate
@@ -141,13 +141,20 @@ Example:
 | Field | Type | Notes |
 |---|---|---|
 | `summary` | RepoSummary | |
-| `total_score` | number | Weighted sum of the breakdown |
+| `total_score` | number | Adjusted score in 0..100, calculated below |
 | `breakdown.maintenance` | number | |
 | `breakdown.adoption` | number | |
 | `breakdown.community` | number | |
 | `breakdown.readiness` | number | |
 | `breakdown.fit` | number | |
 | `risk_flags` | array of string | |
+
+Each dimension scores 0..5. Divide the weighted sum by the sum of the profile weights, multiply by 20 and round to two decimal places (zero total weight gives 0). Two adjustments follow in order.
+
+1. For `minimal-deps` with more than 50 known transitive dependencies, subtract `min(15, 0.1 * (count - 50))`, flooring the result at zero.
+2. If the trimmed query differs from the repository slug (ASCII case-insensitive), has at least two core terms and `fit < 3.5`, multiply by `0.50 + 0.50 * (fit / 5)` and round again to two decimals.
+
+Core terms are lowercase alphanumeric tokens of at least two UTF-8 bytes. The filter removes search filler and language tokens matching the repository or inferred query language. If that removes every term, the original tokens are used.
 
 ### RegistryInfo
 
@@ -186,8 +193,8 @@ Example:
 |---|---|---|
 | `title` | string | |
 | `url` | string, nullable | |
-| `points` | number | |
-| `num_comments` | number | |
+| `points` | number, nullable | `null` when unavailable from upstream HN responses |
+| `num_comments` | number, nullable | `null` when unavailable from upstream HN responses |
 | `created_at` | string, nullable | |
 
 ### SearchHit
@@ -302,7 +309,7 @@ Input (`VerifyParams`):
 
 Audits a batch of dependencies in one pass, verifying each package with the same pipeline as `verify`.
 
-On the CLI, `mekiki audit <manifest>` reads a manifest or lockfile file. Accepted formats are the 25 listed in [Audit manifest and lockfile formats](#audit-manifest-and-lockfile-formats). The optional `--limit` flag caps how many packages are verified, in file order; it accepts 1 to 200 and defaults to 50.
+On the CLI, `mekiki audit <manifest>` reads a manifest or lockfile. Accepted formats are the 25 listed in [Audit manifest and lockfile formats](#audit-manifest-and-lockfile-formats). The optional `--limit` flag caps how many packages are verified, in file order. It defaults to 50 and is clamped to 1..200.
 
 Over MCP, `oss_audit` never reads a filesystem path. The call supplies one of:
 
@@ -318,8 +325,12 @@ The optional `limit` argument accepts 1 to 100. It defaults to 50 for manifest a
 | `passed` | number | Packages whose worst check was `Pass` |
 | `warned` | number | Packages whose worst check was `Warn` |
 | `failed` | number | Packages whose worst check was `Fail`, or that could not be verified |
-| `truncated_count` | number | Number of packages that remained unverified because the audit hit the `limit` cap; `0` when everything in the source was verified |
+| `truncated_count` | number | Entries omitted by the limit. Zero does not guarantee every source was verifiable |
 | `results` | array of VerifyReport | One full verification report per audited package |
+
+Manifest parsing collects non-registry dependencies (such as Git, path, URL or custom-registry sources) in `ParsedManifest.unverified_sources`. This is internal. The JSON report appends these as `results` entries within the limit, with `target` set to a `kind:name` label, `ecosystem: "unverified-source"`, `status: "Warn"` and the `unverified_source` check and risk flag. They contribute to `warned`. Excess markers contribute to `truncated_count`.
+
+By default, a successful `audit` command exits 0 even when results include warnings or failures. Pass `--fail-on fail` or `--fail-on warn` on the CLI to exit 1 when matching verdicts (or truncated packages under `warn`) are present.
 
 The inline `packages` entries are `AuditTarget` objects: `ecosystem` (string), `package` (string), and an optional `version` (string) that pins the verification to a specific release.
 
@@ -327,7 +338,7 @@ If the manifest cannot be read or parsed, the CLI exits non-zero with a plain-te
 
 #### Audit manifest and lockfile formats
 
-`mekiki audit` and `oss_audit` accept 25 manifest and lockfile formats. The `manifest_type` argument takes the literal file name for named formats, and the file name as written for the two wildcard families. Packages are extracted in file order and deduplicated per `(ecosystem, package)` pair.
+`mekiki audit` and `oss_audit` accept 25 manifest and lockfile formats. The `manifest_type` argument takes the literal file name for named formats, and the file name as written for the two wildcard families. Packages are extracted in file order and deduplicated by `(ecosystem, package, version)`.
 
 | Format | Kind | Ecosystem |
 |---|---|---|
@@ -357,15 +368,15 @@ If the manifest cannot be read or parsed, the CLI exits non-zero with a plain-te
 | `build.zig.zon` | manifest | `github` (resolved from each vendored `.url`) |
 | `*.opam` | manifest | `opam` |
 
-A format whose dependencies cannot be resolved to a known registry is still listed with a `Fail` status and an explanatory check detail. It is never dropped silently, because a silent drop would make an audit look cleaner than it is.
+An unverified source marker means that registry verification was unavailable for that dependency. Review the original source before accepting it.
 
 ### `scan-skill` / `oss_scan_skill`
 
 Performs an offline static scan of an AI agent skill (`SKILL.md`, `AGENTS.md`, `CLAUDE.md`, helper scripts) for prompt injection, hidden Unicode/HTML/ANSI smuggling, Base64-encoded payloads, exfiltration instructions, remote exec setup steps, risky script constructs, unexpected dotfiles/binaries, and typosquatted install commands.
 
-On the CLI, `mekiki scan-skill <path>` scans a regular file or directory (refusing symlinks, depth <= 5, <= 100 files, <= 512 KiB/file, <= 4 MiB total). Optional flags: `--sarif <path>` (SARIF 2.1.0), `--fail-on <low|medium|high|critical>` (default `high`, exits `2` on threshold hit), and `--verify-sha256 <hex>` (exits `2` on digest mismatch).
+On the CLI, `mekiki scan-skill <path>` scans a regular file or directory (refusing symlinks, depth <= 5, <= 100 directories, <= 100 files, <= 512 KiB/file, <= 4 MiB total). Optional flags: `--sarif <path>` (SARIF 2.1.0), `--fail-on <low|medium|high|critical>` (default `high`, exits `2` on threshold hit), and `--verify-sha256 <hex>` (exits `2` on digest mismatch).
 
-Over MCP, `oss_scan_skill` never reads filesystem paths and sets `openWorldHint: false`. Supply either `skill_content` (max 256 KiB) or `files` (max 50 `{ "path": "...", "content": "..." }` entries, max 1 MiB total), plus optional `source`.
+Over MCP, `oss_scan_skill` never reads filesystem paths and sets `openWorldHint: false`. Supply either `skill_content` (max 256 KiB) or `files` (max 50 `{ "path": "...", "content": "..." }` entries, max 256 KiB each and 1 MiB total), plus optional `source`.
 
 | Field | Type | Notes |
 |---|---|---|
@@ -477,12 +488,12 @@ A literature discovery result set, used when a question is literature-shaped rat
 
 Citation snowballing. One call walks the citation graph in one direction from a single seed instead of searching by phrase, which is how a field is traced when its vocabulary is still unknown.
 
-Input (`PaperCitationParams`):
+Citation parameters for `oss_verify_paper`
 
 | Field | Type | Notes |
 |---|---|---|
 | `target` | string | DOI, OpenAlex work ID, or title. An arXiv ID or PMID is treated as free text |
-| `direction` | string, optional | `refs` (default) for works the seed cites, `cites` for works that cite the seed. The MCP argument `mode` is accepted as an alias |
+| `mode` | string | `refs` for works the seed cites or `cites` for works that cite the seed. The result names this field `direction` |
 | `limit` | number, optional | Cap on the returned list, clamped into range rather than refused |
 
 `PaperCitationResult`:
@@ -502,57 +513,54 @@ A citation list is a lead list. Membership says nothing about a paper's retracti
 
 ### `scrutinize` / `oss_scrutinize_artifact`
 
-Deterministic, offline forensic scrutiny of a quantitative artifact: a stats block, a spreadsheet, a PDF, a code file, or text produced by an LLM. Recomputed statistics are compared against the reported values, so a mismatch is arithmetic, not opinion.
+The CLI checks for directories first (see below). A local file is limited to 16 MiB. `--kind auto` selects by extension, falling back to text. Explicit file kinds are `text`, `jats`, `csv`, `xlsx`, `pdf`, `image` and `code`. Only a single local JATS article supports `--gencode PATH` for an additional check against a GENCODE transcript FASTA (plain or `.gz`).
 
-On the CLI, `mekiki scrutinize <path>` reads a local file. `mekiki scrutinize <url>` additionally extracts the page or PDF through the configured crawl endpoint.
+URL scrutiny is CLI-only. `mekiki scrutinize https://example.org/article --json` (or `--kind url`) uses RustCrawl and returns `UrlScrutinyReport`. It checks extracted text, without scanning the original PDF bytes.
 
-Over MCP, `oss_scrutinize_artifact` never reads filesystem paths and sets `openWorldHint: false`. It takes one of two input shapes.
-
-`InlineArtifactParams`:
+Over MCP, `oss_scrutinize_artifact` takes inline content only. The server handles `privacy` separately from `InlineArtifactParams`. The tool accepts no URL or filesystem path and makes no network request.
 
 | Field | Type | Notes |
 |---|---|---|
-| `kind` | string | `text`, `csv`, `xlsx_base64`, `pdf_base64`, or `code` |
-| `content` | string | Inline text/CSV/code or base64-encoded XLSX/PDF bytes |
-| `source` | string, optional | Label used in the report's `source` field |
-| `filename` | string, optional | File name hint used for format detection |
-| `profile` | string, optional | `general` (default), `paper`, or `supply-chain`; any other value is an error |
+| `kind` | string | Required. `text`, `jats`, `csv`, `code`, `xlsx_base64`, `pdf_base64` or `image_base64` |
+| `content` | string | Required. Inline text, XML, CSV/TSV or code, or base64 for the three binary kinds. Maximum 700 KiB in UTF-8 before base64 decoding |
+| `source` | string, optional | Report label, default `inline` |
+| `filename` | string, optional | Code filename hint, defaulting to the source label |
+| `profile` | string, optional | `general` (default), `paper` or `supply-chain` |
+| `privacy` | string, optional | Standard per-call privacy restriction |
 
-`UrlScrutinyParams`:
-
-| Field | Type | Notes |
-|---|---|---|
-| `url` | string | A public URL that must pass the allowlist and privacy policy |
-| `max_bytes` | number, optional | Upper bound on extracted bytes, subject to the built-in cap |
-| `profile` | string, optional | Same values as above |
+If supplied, each label must be nonempty and at most 255 bytes, without path separators, colons or control characters. The labels `.` and `..` are rejected.
 
 The result is an `ArtifactScrutinyReport`:
 
 | Field | Type | Notes |
 |---|---|---|
-| `source` | string | Path as given, URL, or inline label |
-| `artifact_kind` | string | `text`, `csv`, `xlsx`, `pdf`, or `code` |
-| `sha256` | string | Deterministic digest of the scrutinized bytes |
+| `source` | string | Cleaned basename, relative file label, directory label, URL or inline label |
+| `artifact_kind` | string | `text`, `jats`, `csv`, `xlsx`, `pdf`, `image`, `code` or `corpus` (directory aggregate) |
+| `sha256` | string | SHA-256 of the examined bytes, or of the directory listing defined in the SARIF section for `corpus` |
 | `verdict` | VerifyStatus | `Pass`, `Warn`, or `Fail` |
 | `recommended_action` | string | `accept`, `review_findings`, or `reject` |
 | `risk_score` | number | Saturated 0..100 |
 | `checks_run` | array of string | Which forensic families actually executed |
 | `findings` | array of ForensicFinding | One entry per detected issue |
 | `extracted_refs` | ExtractedRefs | Identifiers recovered from the artifact |
-| `stats_checked` | number | Number of recomputed statistics |
+| `stats_checked` | number | Statistical claims checked, including JATS table checks. Zero for image, code, CSV and XLSX reports |
+| `reagents_checked` | number, optional | Oligonucleotide occurrences examined in JATS, including zero when none were found |
+| `formulas_checked` | number, optional | Formula cells counted in XLSX, including zero for a workbook without formulas |
 | `summary` | string | One-line human summary |
 | `profile` | string | Profile the findings were narrowed to |
 | `suppressed_findings` | object, optional | Count per `rule_id` that the profile left out; absent when nothing was suppressed |
 
-The verdict covers the findings that remain. If the profile suppressed a high or critical finding, the verdict is at least `Warn`. `--fail-on` looks only at the remaining findings.
+The `general` profile keeps all findings. `paper` drops `secret_exposure`. `supply-chain` retains prompt injection, exposed secrets and selected PDF safety and incomplete-analysis rules. The score uses retained findings (Info 0, Low 5, Medium 15, High 35, Critical 60, capped at 100). High or Critical gives `Fail`, Low or Medium gives `Warn`, otherwise `Pass`. Filtering an existing non-pass report cannot produce `Pass`. In that case the minimum is `Warn` even if the remaining score is zero. Counts of suppressed rules appear separately.
+
+The optional CLI flag `--fail-on low|medium|high|critical` defaults to `high`. Exit 2 requires a retained finding at or above the threshold or an Imozuru quote mismatch. A warning alone, including a warning about coverage, need not trigger it.
 
 `ForensicFinding`:
 
 | Field | Type | Notes |
 |---|---|---|
-| `rule_id` | string | Stable rule identifier, for example `stat_decision_error`, `grim_inconsistent`, `column_linear_ramp`, or `pdf_active_javascript` |
-| `category` | string | `stats_closure`, `spreadsheet`, `pdf_xray`, `code_synthesis`, `llm_leakage`, `prompt_injection`, or `quote_integrity` |
-| `severity` | string | `info`, `low`, `medium`, `high`, or `critical` |
+| `rule_id` | string | Stable rule identifier, for example `stat_decision_error`, `stat_grim_inconsistency`, `column_linear_ramp`, or `pdf_active_javascript` |
+| `category` | string | `stats_closure`, `spreadsheet`, `pdf_xray`, `code_synthesis`, `llm_leakage`, `prompt_injection`, `jats`, `image_forensics` or `reagent_forensics`. Imozuru quote mismatches use `quote_integrity` in SARIF |
+| `severity` | string | `Info`, `Low`, `Medium`, `High` or `Critical` (PascalCase in JSON) |
 | `location` | string | Where the finding applies, such as a table and line |
 | `detail` | string | Human-readable evidence |
 | `evidence` | value | Structured evidence object, shape varies per rule |
@@ -574,7 +582,7 @@ The verdict covers the findings that remain. If the profile suppressed a high or
 
 | Field | Type | Notes |
 |---|---|---|
-| `url` | string | The URL as given |
+| `url` | string | The validated URL |
 | `status` | VerifyStatus | Worst of the extraction, forensics, and downstream verifications |
 | `recommended_action` | string | `accept`, `review_warnings`, or `reject` |
 | `document` | CrawlDocument, nullable | Extracted title, content, language, links, and hash; null when extraction failed |
@@ -585,20 +593,45 @@ The verdict covers the findings that remain. If the profile suppressed a high or
 | `warnings` | array of string | Degradations, such as an unavailable crawl endpoint |
 | `summary` | string | One-line human summary |
 
-Extraction is capped. When a cap applies the report says so instead of pretending the document ended there, and the verdict is computed over what was actually extracted.
+`CrawlDocument` contains `url`, `content`, `links` (up to 128 strings), `spa_hint` and `prompt_injection_suspected` (booleans), nullable strings `title`, `lang`, `xxh64`, `simhash64`, and nullable numeric `elapsed_ms`. The extraction request is capped at 128 KiB without a truncation flag or page count. The engine attempts up to three paper, three advisory and three trial lookups from the extracted references. When extraction fails, the CLI prints the report with null `document` and `forensics` and exits 1.
+
+#### Generic directory / `CorpusReport`
+
+Any top-level entry named `sources`, `map.md`, `extracts.json` or `digest.json` selects Imozuru mode first. Otherwise a local directory selects generic offline scrutiny even with an explicit `--kind`. Both directory modes are CLI-only.
+
+| Field | Type | Notes |
+|---|---|---|
+| `directory` | string | Cleaned directory name |
+| `verdict` | VerifyStatus | Worst of the file and cross-file verdicts, with a warning floor for incomplete coverage as described below |
+| `recommended_action` | string | `accept`, `review_findings` or `reject` |
+| `files_examined` | number | Number of successful file reports |
+| `files_skipped` | array of SkippedFile | Each object has `file` (relative label) and `reason` (string) |
+| `figures_compared` | number | Figures included in comparison, including extracted PDF images |
+| `files` | array of ArtifactScrutinyReport | Per-file results, including within-file figure matches |
+| `cross_file` | ArtifactScrutinyReport | Kind `corpus`. Includes cross-file figure matches and comparison limit findings |
+| `summary` | string | Human-readable counts and verdict |
+
+Traversal uses sorted entries, ignores dot-prefixed names and skips symlinks. The root has depth 0. Limits are depth 6, 2,000 candidate files, 16 MiB per file and 400 figures per comparison batch. Extensions are case-insensitive:
+
+- PDF and data: `.pdf`, `.xlsx`, `.csv`, `.tsv`.
+- JATS articles: `.xml`, `.nxml`.
+- Figures: `.png`, `.jpg`, `.jpeg`, `.tif`, `.tiff`, `.gif`, `.bmp`, `.webp`.
+- Code and text: `.py`, `.r`, `.jl`, `.txt`, `.md`.
+
+Unreadable directories, traversal limits and skipped supported files raise an otherwise passing verdict to `Warn`, except for images smaller than 48 pixels on either side and non-article XML. Unsupported extensions alone do not raise the verdict. An empty directory or one containing only unsupported files, small images or non-article XML yields an error. SARIF and the severity threshold use a merged report that includes both file and cross-file findings.
 
 #### `imozuru` topic directory / `ImozuruAuditReport`
 
-When the target of `mekiki scrutinize` is a local directory holding any of `sources/`, `map.md`, `extracts.json`, or `digest.json`, the corpus mode takes over automatically and the result is `ImozuruAuditReport` instead of a single-artifact report. `--kind` is not needed, `--sarif` still writes a SARIF log, and `--fail-on` still sets the exit-code threshold. This mode is CLI-only, because `oss_scrutinize_artifact` never reads filesystem paths.
+When the target of `mekiki scrutinize` is a local directory holding any of `sources/`, `map.md`, `extracts.json`, or `digest.json`, Imozuru mode takes over automatically and the result is `ImozuruAuditReport` instead of a single-artifact report. `--kind` is not needed, `--sarif` still writes a SARIF log, and `--fail-on` still sets the exit-code threshold. This mode is CLI-only, because `oss_scrutinize_artifact` never reads filesystem paths.
 
 | Field | Type | Notes |
 |---|---|---|
 | `topic_dir` | string | The directory as given |
-| `verdict` | VerifyStatus | `Fail` when any quote mismatch exists, `Warn` when any per-file verdict, paper, advisory, trial, or warning is `Warn` |
+| `verdict` | VerifyStatus | Worst file, paper and advisory verdict. A quote mismatch or missing trial gives `Fail`. Warnings and suspected trial injection give at least `Warn` |
 | `recommended_action` | string | `accept`, `review_warnings`, or `reject` |
 | `files_scanned` | number | Files examined under `sources/` |
-| `quotes_checked` | number | Quotes compared against the cited source line |
-| `quotes_matched` | number | Quotes found verbatim |
+| `quotes_checked` | number | Quotes checked against the cited range and up to two surrounding lines on each side |
+| `quotes_matched` | number | Quotes matched after normalizing whitespace and checking ellipsis-separated fragments in order |
 | `quote_mismatches` | array of QuoteMismatch | One entry per quote that did not match |
 | `source_reports` | array of ArtifactScrutinyReport | One report per examined source file |
 | `extracted_refs` | ExtractedRefs | Identifiers merged across the corpus, capped per kind |
@@ -619,23 +652,33 @@ When the target of `mekiki scrutinize` is a local directory holding any of `sour
 | `text` | string | The declared quote, truncated for the report |
 | `reason` | string | Why the comparison did not succeed |
 
-Per-file evidence reuses the existing records instead of introducing parallel ones: each source file is an `ArtifactScrutinyReport`, and online cross-verification reuses `PaperVerifyReport`, `AdvisoryVerifyReport`, and `ClinicalTrialInfo`. Cross-verification is skipped under the `offline` privacy profile, and the report says so through `warnings` rather than implying the identifiers were checked. Symlinks are refused, and scanning is capped by depth, file count, per-file size, and total size; a cap that applies is reported instead of silently truncating the verdict.
+Per-file evidence reuses the existing records instead of introducing parallel ones: each source file is an `ArtifactScrutinyReport`, and online cross-verification reuses `PaperVerifyReport`, `AdvisoryVerifyReport`, and `ClinicalTrialInfo`. Under `offline`, cross-verification is skipped. Empty verification arrays do not confirm any identifiers. Symlinks are refused, and scanning is capped by depth, file count, per-file size, and total size; a cap that applies is reported instead of silently truncating the verdict.
 
 The corpus document keeps the same envelope conventions as the rest of this contract: fields are additive within 1.x, and consumers must tolerate unknown fields and unknown enum-like values.
 
 #### SARIF 2.1.0 output for `scrutinize --sarif`
 
-`mekiki scrutinize <artifact> --sarif <file>` writes a SARIF 2.1.0 log alongside the normal output, following the same structure and status mapping as `audit --sarif` above.
+`mekiki scrutinize <artifact> --sarif <file>` writes a SARIF 2.1.0 log alongside the normal output, using the severity mapping below.
 
-A corpus audit writes a separate driver, `mekiki-imozuru`, with the same 2.1.0 envelope. Forensic findings keep their `rule_id`, and a quote that did not match is reported as `imozuru_quote_mismatch` at `level: error`. Every result carries a `partialFingerprints` entry under `mekikiForensic/v1`, and the run `properties` carry `topicDir`, `verdict`, `recommendedAction`, `filesScanned`, `quotesChecked`, `quotesMatched`, `quoteMismatchCount`, and `extractedRefs`.
+An Imozuru audit writes a separate driver, `mekiki-imozuru`, with the same 2.1.0 envelope. Forensic findings keep their `rule_id`, and a quote that did not match is reported as `imozuru_quote_mismatch` at `level: error`. Every result carries a `partialFingerprints` entry under `mekikiForensic/v1`, and the run `properties` carry `topicDir`, `verdict`, `recommendedAction`, `filesScanned`, `quotesChecked`, `quotesMatched`, `quoteMismatchCount`, and `extractedRefs`.
 
 | SARIF field | Value |
 |---|---|
 | `ruleId` | The forensic `rule_id`, or `imozuru_quote_mismatch` |
 | `level` | `error` for `high` and `critical` and for quote mismatches, `warning` for `medium`, `note` for `info` and `low` |
-| `message.text` | `[<severity>][<category>] <location>: <detail>` |
-| `locations[0].physicalLocation.artifactLocation.uri` | `report.source` (single artifact) or `sources/<file>` (corpus mode) |
-| `partialFingerprints.mekikiForensic/v1` | Digest of the artifact/file hash, rule, location, detail, and severity, so an unchanged finding stays stable across runs |
+| `message.text` | `[<severity>][<category>] <location>: <detail>` for findings, `[high][quote_integrity] <location> (<file>/<line>): <reason>` for quote mismatches |
+| `locations[0].physicalLocation.artifactLocation.uri` | Single artifact source, relative file label for directory findings, directory label for cross-file findings, or `sources/<file>` for Imozuru (topic directory for a mismatch without a file) |
+| `partialFingerprints["mekikiForensic/v1"]` | Lowercase hexadecimal SHA-256 of the UTF-8 text below, with literal pipe separators |
+
+| Result | Fingerprint input |
+|---|---|
+| Single artifact | `sha256\|rule_id\|location\|detail` |
+| Generic directory, per file | `source_digest\|rule_id\|source_file: location\|detail` |
+| Generic directory, cross-file | `cross_file.sha256\|rule_id\|location\|detail` |
+| Imozuru source | `sha256\|rule_id\|location\|detail\|severity` (lowercase severity) |
+| Imozuru quote mismatch | `topic_dir\|location\|file\|line\|reason` |
+
+The generic merge records `source_file` and `source_digest` in each per-file finding's evidence. It strips the file prefix for line-number parsing only. The cross-file digest hashes the ordered concatenation of each examined file's `<sha256>  <source>\n` (two spaces and a newline).
 
 ### `model` / `oss_verify_model`
 
@@ -723,7 +766,7 @@ An unknown identifier yields `status: Fail` with an `advisory_unknown` risk flag
 | `version` | string | Running binary version |
 | `github_token_present` | boolean | Whether `GITHUB_TOKEN` / `GH_TOKEN` or `gh auth login` credentials were found |
 | `privacy` | string | Active profile |
-| `cache_stats` | object | `total` (number) and `fresh` (number) cache entries |
+| `cache_stats` | object | `entries` (total count) and `fresh_entries` (unexpired count) |
 | `search_url_configured` | boolean | Whether a search endpoint is configured |
 | `search_url_ready` | boolean, nullable | Whether the endpoint answered its readiness probe; `null` when not configured |
 | `crawl_url_configured` | boolean | Whether a crawl endpoint is configured |
@@ -734,22 +777,22 @@ An unknown identifier yields `status: Fail` with an `advisory_unknown` risk flag
 
 ### `hook` (CLI only)
 
-`mekiki hook` has no MCP tool. It reads the command to inspect either from stdin (one shell command line, or the hook JSON document for Claude Code / Codex / Gemini CLI / Cursor, extracting `tool_input.command`, `tool_input.cmd`, `tool_input.args`, or `command`) or from the `--command <command>` CLI flag, which takes precedence over stdin. It extracts package names from install commands across npm, crates, PyPI, RubyGems, Go, Packagist, and NuGet, including the wrapper runners `npx`, `bunx`, `pnpm dlx`, `yarn dlx`, `npm exec`, `pipx`, `uvx`, and `cargo binstall`, and verifies them. For `pip` / `uv` `-r` / `--requirement` installs, existing regular requirement files up to 2 MiB are inspected (up to 50 packages and nested `-r` depth 4, refusing symlinks); missing files warn in fail-open mode or skip when absent on disk, while symlinks/oversized files block under `--fail-closed`.
+`mekiki hook` has no MCP tool. It reads the command to inspect either from stdin (one shell command line, or the hook JSON document for Claude Code / Codex / Gemini CLI / Cursor, extracting `tool_input.command`, `tool_input.cmd`, `tool_input.args`, or `command`) or from the `--command <command>` CLI flag, which takes precedence over stdin. It extracts package names from install commands across npm, crates, PyPI, RubyGems, Go, Packagist, and NuGet, including the wrapper runners `npx`, `bunx`, `pnpm dlx`, `yarn dlx`, `npm exec`, `pipx`, `uvx`, and `cargo binstall`, and verifies them. For `pip` / `uv` `-r` / `--requirement` installs, existing regular requirement files up to 2 MiB are inspected (up to 50 packages and nested `-r` depth 4, refusing symlinks); absent files are skipped. Symlinks and oversized files produce warnings by default and block under `--fail-closed`.
 
 Exit-code contract:
 
 | Outcome | Default (`text`) or `--json` | `--format claude-code` / `codex` / `cursor` / `gemini-cli` |
 |---|---|---|
-| Allowed | exit `0` | exit `0`; `cursor` emits `{"permission":"allow"}` and `gemini-cli` emits `{"decision":"allow"}` |
+| Allowed | exit `0`. Evaluated commands emit `HookDecision` with `--json` | exit `0`; `cursor` emits `{"permission":"allow"}` and `gemini-cli` emits `{"decision":"allow"}` |
 | Blocked | exit `2`; stderr carries a multi-line block message, or with `--json` stdout carries the `HookDecision` document | exit `0`; stdout carries the client-specific deny envelope |
 | Internal error or malformed hook JSON | exit `0` (fail-open) with a plain-text warning on stderr, no document | exit `0`; machine formats emit allow on fail-open or the client deny envelope under `--fail-closed` |
 
-With `--json`, stdout carries one `HookDecision` document:
+In text mode with `--json`, evaluated installs emit one `HookDecision` on stdout whether allowed or blocked. No JSON is emitted for input errors or early allows, including an absent command or a plan with neither targets nor policy blocks. Client formats use their own envelopes.
 
 | Field | Type | Notes |
 |---|---|---|
-| `allowed` | boolean | False when at least one package was blocked |
-| `blocked` | array of BlockedPackage | The packages that triggered the block; empty when allowed |
+| `allowed` | boolean | False when a package or policy check blocked the command |
+| `blocked` | array of BlockedPackage | Package and policy blocks, empty when allowed |
 | `warnings` | array of string | Warning-grade findings that did not block on their own |
 | `checked` | array of VerifyReport | One full verification report per extracted package |
 
@@ -795,6 +838,8 @@ With `--format gemini-cli` (or `gemini`), stdout carries `{"decision":"allow"}` 
 - `runs[0].tool.driver`: `"name": "mekiki"`, the binary `"version"`, `"informationUri": "https://github.com/sahenjp/mekiki"`, and a `"rules"` array with one entry per distinct `ruleId` appearing in the results (`id`, `shortDescription.text`).
 - `runs[0].results`: exactly one entry per package whose status is not `Pass`, in package order. Each result names the package's worst check: the first `Fail` check, otherwise the first `Warn` check. Packages with status `Pass` are omitted.
 
+When `truncated_count` is positive, `runs[0].invocations[0].toolExecutionNotifications` includes a warning with the omitted count.
+
 Status mapping:
 
 | Package status | SARIF `level` | Emitted |
@@ -810,12 +855,12 @@ Each result carries:
 | `ruleId` | `mekiki/<check>`, the worst check name of the package |
 | `level` | Per the mapping table, from the package status |
 | `message.text` | `<target> (<ecosystem>): <worst check detail>` |
-| `locations[0].physicalLocation.artifactLocation.uri` | `report.source`, the audit source as given |
+| `locations[0].physicalLocation.artifactLocation.uri` | URI derived from `report.source` with normalized separators and percent encoding |
 | `partialFingerprints.package` | `"<ecosystem>/<target>"` |
 
 ## Ecosystem keys
 
-Ecosystem identifiers used across documents. There are 15 keys, and every document that carries an `ecosystem` field draws from this closed set.
+Ecosystem identifiers used across documents. There are 15 supported keys. Audit warnings may also carry the synthetic marker `unverified-source`.
 
 | Key | Registry or system | Package name shape |
 |---|---|---|

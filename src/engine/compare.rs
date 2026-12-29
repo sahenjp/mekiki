@@ -24,6 +24,7 @@ impl Engine {
             )));
         }
         for slug in &params.repos {
+            validate_safe_arg(slug, &self.cfg.policy.dlp)?;
             validate_repo_slug(slug)
                 .map_err(|_| EngineError::Invalid(format!("invalid repository slug: {slug}")))?;
         }
@@ -34,6 +35,19 @@ impl Engine {
 
         let details =
             clients::github::batch_compare_repos(&self.cfg, &self.cache, &params.repos).await?;
+        let mut warnings: Vec<_> = unauthenticated_github_warning(&self.cfg)
+            .into_iter()
+            .collect();
+        for slug in &params.repos {
+            if !details
+                .iter()
+                .any(|d| d.summary.slug.eq_ignore_ascii_case(slug))
+            {
+                warnings.push(format!(
+                    "Repository omitted: {slug} (not found, unavailable or uncached)"
+                ));
+            }
+        }
         let count = details.len();
         let policy = self.cfg.policy.clone();
         let mut set = tokio::task::JoinSet::new();
@@ -56,16 +70,27 @@ impl Engine {
                             clients::depsdev::signal(&cfg, &cache, e, &package, Some(&slug)),
                             clients::registries::lookup(&cfg, &cache, e, &package),
                         );
-                        (
-                            d.ok().flatten(),
-                            r.ok().filter(|ri| registry_matches(ri, &slug)),
-                        )
+                        let registry = Some(r?).filter(|ri| registry_matches(ri, &slug));
+                        let deps = d?.and_then(|signal| {
+                            if registry.is_some() {
+                                Some(signal)
+                            } else if signal.osc_score.is_some() || !signal.osc_checks.is_empty() {
+                                Some(clients::depsdev::DepsDevSignal {
+                                    ecosystem: "github".into(),
+                                    package: slug.clone(),
+                                    osc_score: signal.osc_score,
+                                    osc_checks: signal.osc_checks,
+                                    ..Default::default()
+                                })
+                            } else {
+                                None
+                            }
+                        });
+                        (deps, registry)
                     }
                     None if package_validated => (
                         clients::depsdev::signal(&cfg, &cache, "github", &package, Some(&slug))
-                            .await
-                            .ok()
-                            .flatten(),
+                            .await?,
                         None,
                     ),
                     None => (None, None),
@@ -79,7 +104,7 @@ impl Engine {
                     &profile,
                     &policy,
                 );
-                (
+                Ok::<_, clients::ClientError>((
                     idx,
                     CompareItem {
                         detail,
@@ -89,21 +114,18 @@ impl Engine {
                         registry,
                         scored,
                     },
-                )
+                ))
             });
         }
         let mut slots: Vec<Option<CompareItem>> = (0..count).map(|_| None).collect();
         while let Some(res) = set.join_next().await {
-            if let Ok((idx, item)) = res {
-                slots[idx] = Some(item);
-            }
+            let (idx, item) =
+                res.map_err(|_| clients::ClientError::Decode("comparison worker failed".into()))??;
+            slots[idx] = Some(item);
         }
         let mut items: Vec<CompareItem> = slots.into_iter().flatten().collect();
         items.sort_by(|a, b| b.scored.total_score.total_cmp(&a.scored.total_score));
         let summary_markdown = compare_markdown(&profile, self.cfg.privacy, &items);
-        let warnings = unauthenticated_github_warning(&self.cfg)
-            .into_iter()
-            .collect();
         Ok(CompareResult {
             profile,
             privacy: self.cfg.privacy,
@@ -117,9 +139,9 @@ impl Engine {
 pub fn compare_markdown(profile: &str, privacy: PrivacyProfile, items: &[CompareItem]) -> String {
     let mut md = format!("# OSS comparison (profile: {profile}, privacy: {privacy:?})\n\n");
     md.push_str(
-        "| # | Repository | Score | Stars | License | Latest | Downloads | Deps | CVEs | Scorecard | Risk flags |\n",
+        "| # | Repository | Score | Stars | Closed issues | Merged PRs | License | Latest | Downloads | Deps | CVEs | Scorecard | Risk flags |\n",
     );
-    md.push_str("|---|---|---:|---:|---|---|---:|---:|---:|---:|---|\n");
+    md.push_str("|---|---|---:|---:|---:|---:|---|---|---:|---:|---:|---:|---|\n");
     let mut ordered: Vec<&CompareItem> = items.iter().collect();
     ordered.sort_by(|a, b| b.scored.total_score.total_cmp(&a.scored.total_score));
     for (i, item) in ordered.into_iter().enumerate() {
@@ -162,11 +184,17 @@ pub fn compare_markdown(profile: &str, privacy: PrivacyProfile, items: &[Compare
             item.scored.risk_flags.join(", ")
         };
         md.push_str(&format!(
-            "| {} | {} | {:.1} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
+            "| {} | {} | {:.1} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
             i + 1,
             markdown_cell(&summary.slug),
             item.scored.total_score,
             summary.stars,
+            summary
+                .closed_issues
+                .map_or_else(|| "unknown".into(), |v| v.to_string()),
+            summary
+                .merged_prs
+                .map_or_else(|| "unknown".into(), |v| v.to_string()),
             markdown_cell(license),
             markdown_cell(latest.unwrap_or("-")),
             downloads,

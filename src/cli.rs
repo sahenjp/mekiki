@@ -7,15 +7,18 @@ use crate::engine::{
 };
 use crate::forensics::{self, ArtifactScrutinyReport, ForensicSeverity};
 use crate::hook::{
-    BlockedPackage, HookDecision, HookPackage, evaluate_hook_reports,
+    BlockedPackage, HookDecision, HookPackage, UNPARSED_ECOSYSTEM, evaluate_hook_reports,
     extract_install_plan_with_policy, format_block_message, format_claude_code_deny,
     parse_hook_stdin,
 };
-use crate::mcp::http::{DaemonState, build_router, load_or_create_token, token_file_path};
+use crate::mcp::http::{
+    DaemonState, HEADER_READ_TIMEOUT, SHUTDOWN_GRACE, build_router, load_or_create_token,
+    token_file_path,
+};
 use crate::scoring::ScoredCandidate;
-use crate::security::{scrub_secrets, validate_repo_slug};
+use crate::security::{redact_text, validate_repo_slug};
 use crate::verify::{VerifyCheck, VerifyReport, VerifyStatus};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -171,16 +174,24 @@ pub enum Command {
     /// Checks a local artifact offline or extracts a public page via RustCrawl.
     Scrutinize {
         target: String,
-        #[arg(long,default_value="auto",value_parser=["auto","text","csv","xlsx","pdf","code","url"])]
+        #[arg(long,default_value="auto",value_parser=["auto","text","jats","csv","xlsx","pdf","code","image","url"])]
         kind: String,
         #[arg(long,default_value="general",value_parser=["general","paper","supply-chain"])]
         profile: String,
+        #[arg(long, value_name = "PATH")]
+        gencode: Option<PathBuf>,
         #[arg(long)]
         sarif: Option<PathBuf>,
         #[arg(long,default_value="high",value_parser=["low","medium","high","critical"])]
         fail_on: String,
     },
     /// Audit dependencies listed in a manifest file
+    // `--fail-on` goes through the builder so the public variant keeps its fields.
+    #[command(arg(clap::Arg::new("fail_on")
+        .long("fail-on")
+        .value_name("VERDICT")
+        .value_parser(["fail", "warn"])
+        .help("Exit 1 on this verdict or worse (warn also covers skipped packages)")))]
     Audit {
         #[arg(value_name = "PATH")]
         path: PathBuf,
@@ -243,15 +254,11 @@ pub enum CacheAction {
 }
 
 fn parse_privacy(raw: &str) -> Result<PrivacyProfile, String> {
-    match raw.to_ascii_lowercase().replace(['_', '-'], "").as_str() {
-        "strict" => Ok(PrivacyProfile::Strict),
-        "selfhosted" => Ok(PrivacyProfile::SelfHosted),
-        "standard" => Ok(PrivacyProfile::Standard),
-        "offline" => Ok(PrivacyProfile::Offline),
-        _ => Err(format!(
+    PrivacyProfile::parse(raw).map_err(|_| {
+        format!(
             "invalid privacy profile: {raw} (expected strict, self-hosted, standard, or offline)"
-        )),
-    }
+        )
+    })
 }
 
 pub async fn run() -> ExitCode {
@@ -263,15 +270,27 @@ pub async fn run() -> ExitCode {
         )
         .init();
 
-    let cli = Cli::parse();
-    let json = cli.json;
-    let cfg = match build_config(&cli) {
-        Ok(c) => c,
-        Err(e) => return fail(&e.to_string()),
+    let matches = Cli::command().get_matches();
+    let cli = match Cli::from_arg_matches(&matches) {
+        Ok(cli) => cli,
+        Err(e) => e.exit(),
     };
-    let engine = match Engine::new(cfg) {
-        Ok(e) => e,
-        Err(e) => return fail(&scrub_secrets(&e.to_string())),
+    let audit_fail_on = matches
+        .subcommand_matches("audit")
+        .and_then(|audit| audit.get_one::<String>("fail_on"));
+    let json = cli.json;
+    let engine = build_config(&cli)
+        .map_err(|e| e.to_string())
+        .and_then(|cfg| Engine::new(cfg).map_err(|e| e.to_string()));
+    let engine = match engine {
+        Ok(engine) => engine,
+        Err(e) => {
+            let message = redact_text(&e);
+            return match &cli.command {
+                Command::Hook { format, .. } => hook_setup_error(&message, format, json),
+                _ => fail(&message),
+            };
+        }
     };
 
     match cli.command {
@@ -355,7 +374,7 @@ pub async fn run() -> ExitCode {
                         Err(e) => {
                             return fail(&format!(
                                 "failed to write HTML report to {path}: {}",
-                                scrub_secrets(&e.to_string())
+                                redact_text(&e.to_string())
                             ));
                         }
                     }
@@ -408,10 +427,10 @@ pub async fn run() -> ExitCode {
                     }
                     Err(e) => fail(&format!(
                         "failed to write HTML report to {out}: {}",
-                        scrub_secrets(&e.to_string())
+                        redact_text(&e.to_string())
                     )),
                 },
-                Err(e) => fail(&scrub_secrets(&e.to_string())),
+                Err(e) => fail(&redact_text(&e.to_string())),
             }
         }
         Command::Inspect {
@@ -660,17 +679,21 @@ pub async fn run() -> ExitCode {
             target,
             kind,
             profile,
+            gencode,
             sarif,
             fail_on,
         } => {
             scrutinize(
                 &engine,
                 target,
-                &kind,
-                &profile,
-                sarif.as_deref(),
-                &fail_on,
-                json,
+                ScrutinizeOptions {
+                    kind: &kind,
+                    profile: &profile,
+                    gencode: gencode.as_deref(),
+                    sarif: sarif.as_deref(),
+                    fail_on: &fail_on,
+                    json,
+                },
             )
             .await
         }
@@ -684,14 +707,19 @@ pub async fn run() -> ExitCode {
                 Some(c) => c,
                 None => match read_hook_stdin() {
                     Ok(c) => c,
-                    Err(e) => return hook_input_error(&e, fail_closed, &format),
+                    Err(e) => {
+                        // Oversized input is denied in every mode, like a long command.
+                        let deny = fail_closed || e == HOOK_STDIN_TOO_LARGE;
+                        return hook_input_error(&e, deny, &format, json);
+                    }
                 },
             };
             let command = match parse_hook_stdin(&raw) {
                 Ok(Some(c)) => c,
-                Ok(None) => return hook_allow(&format),
-                Err(e) => return hook_input_error(&e, fail_closed, &format),
+                Ok(None) => return hook_pass(&format, json, Vec::new()),
+                Err(e) => return hook_input_error(&e, fail_closed, &format, json),
             };
+            let cwd = hook_payload_cwd(&raw);
             let mut plan = extract_install_plan_with_policy(&command, &engine.cfg.policy.hook);
             let mut seen: std::collections::BTreeSet<_> = plan
                 .targets
@@ -703,7 +731,7 @@ pub async fn run() -> ExitCode {
             let mut manifest_loaded = LoadedHookRequirements::default();
             for manifest in &plan.manifest_files {
                 collect_hook_requirements(
-                    std::path::Path::new(&manifest.path),
+                    &hook_manifest_path(&manifest.path, cwd.as_deref()),
                     0,
                     &mut manifest_visited,
                     &mut manifest_loaded,
@@ -717,22 +745,24 @@ pub async fn run() -> ExitCode {
                     .filter(|t| seen.insert((t.ecosystem.clone(), t.package.to_ascii_lowercase()))),
             );
             plan.policy_blocks.extend(manifest_loaded.policy_blocks);
-            for err in manifest_errors {
-                if fail_closed {
-                    return hook_input_error(&err, true, &format);
-                }
+            if fail_closed && let Some(err) = manifest_errors.first() {
+                return hook_input_error(err, true, &format, json);
+            }
+            for err in &manifest_errors {
                 eprintln!("warning: {err}");
             }
             if plan.targets.is_empty() && plan.policy_blocks.is_empty() {
-                return hook_allow(&format);
+                return hook_pass(&format, json, manifest_errors);
             }
             let reports = match verify_hook_packages(&engine, plan.targets).await {
                 Ok(r) => r,
                 Err(e) => {
-                    return hook_input_error(&scrub_secrets(&e.to_string()), fail_closed, &format);
+                    let message = redact_text(&e.to_string());
+                    return hook_input_error(&message, fail_closed, &format, json);
                 }
             };
             let mut decision = evaluate_hook_reports(reports, strict, fail_closed);
+            decision.warnings.extend(manifest_errors);
             decision.blocked.extend(plan.policy_blocks);
             decision.allowed = decision.blocked.is_empty();
             emit_hook_decision(&decision, &format, json)
@@ -744,7 +774,7 @@ pub async fn run() -> ExitCode {
                     return fail(&format!(
                         "failed to read manifest {}: {}",
                         path.display(),
-                        scrub_secrets(&e.to_string())
+                        redact_text(&e.to_string())
                     ));
                 }
             };
@@ -761,7 +791,7 @@ pub async fn run() -> ExitCode {
                     return fail(&format!(
                         "failed to read manifest {}: {}",
                         path.display(),
-                        scrub_secrets(&e.to_string())
+                        redact_text(&e.to_string())
                     ));
                 }
             };
@@ -787,7 +817,7 @@ pub async fn run() -> ExitCode {
                         return fail(&format!(
                             "failed to write SARIF report {}: {}",
                             sarif_path.display(),
-                            scrub_secrets(&e.to_string())
+                            redact_text(&e.to_string())
                         ));
                     }
                     if json {
@@ -798,9 +828,20 @@ pub async fn run() -> ExitCode {
                     } else {
                         print!("{}", crate::audit::render_audit_markdown(&report));
                     }
-                    ExitCode::SUCCESS
+                    let (warned, failed) = report.effective_counts();
+                    let gated = match audit_fail_on.map(String::as_str) {
+                        Some("fail") => failed > 0,
+                        // Unaudited overflow cannot count as a clean result.
+                        Some("warn") => failed > 0 || warned > 0 || report.truncated_count > 0,
+                        _ => false,
+                    };
+                    if gated {
+                        ExitCode::FAILURE
+                    } else {
+                        ExitCode::SUCCESS
+                    }
                 }
-                Err(e) => fail(&scrub_secrets(&e.to_string())),
+                Err(e) => fail(&redact_text(&e.to_string())),
             }
         }
         Command::ScanSkill {
@@ -811,7 +852,7 @@ pub async fn run() -> ExitCode {
         } => {
             let report = match crate::skill_scan::scan_skill_path(&path) {
                 Ok(r) => r,
-                Err(e) => return fail(&scrub_secrets(&e)),
+                Err(e) => return fail(&redact_text(&e)),
             };
             if let Some(sarif_path) = sarif {
                 if let Err(e) = std::fs::write(
@@ -821,7 +862,7 @@ pub async fn run() -> ExitCode {
                     return fail(&format!(
                         "failed to write SARIF report {}: {}",
                         sarif_path.display(),
-                        scrub_secrets(&e.to_string())
+                        redact_text(&e.to_string())
                     ));
                 }
                 if json {
@@ -956,7 +997,7 @@ mekiki mcp"#;
                                 }
                                 ExitCode::SUCCESS
                             }
-                            Err(e) => fail(&scrub_secrets(&e)),
+                            Err(e) => fail(&redact_text(&e)),
                         }
                     } else {
                         if json {
@@ -980,7 +1021,7 @@ mekiki mcp"#;
                         ExitCode::SUCCESS
                     }
                 }
-                Err(e) => fail(&scrub_secrets(&e)),
+                Err(e) => fail(&redact_text(&e)),
             }
         }
         Command::Doctor => {
@@ -1051,16 +1092,19 @@ fn audit_file_size_limit(path: &std::path::Path) -> usize {
 fn read_hook_stdin() -> Result<String, String> {
     use std::io::Read as _;
 
-    let mut input = String::new();
+    let mut input = Vec::new();
     std::io::stdin()
-        .take(1024 * 1024 + 1)
-        .read_to_string(&mut input)
+        .take(MAX_HOOK_STDIN_BYTES as u64 + 1)
+        .read_to_end(&mut input)
         .map_err(|e| format!("failed to read hook stdin: {e}"))?;
-    if input.len() > 1024 * 1024 {
-        return Err("hook stdin exceeds 1 MiB limit".to_owned());
+    if input.len() > MAX_HOOK_STDIN_BYTES {
+        return Err(HOOK_STDIN_TOO_LARGE.to_owned());
     }
-    Ok(input)
+    String::from_utf8(input).map_err(|e| format!("failed to read hook stdin: {e}"))
 }
+
+const MAX_HOOK_STDIN_BYTES: usize = 1024 * 1024;
+const HOOK_STDIN_TOO_LARGE: &str = "hook stdin exceeds 1 MiB limit";
 
 #[derive(Default)]
 struct LoadedHookRequirements {
@@ -1100,7 +1144,7 @@ fn read_requirements_checked(path: &std::path::Path) -> Result<Option<String>, S
     let read_error = |e: std::io::Error| {
         format!(
             "failed to read requirements: {}",
-            scrub_secrets(&e.to_string())
+            redact_text(&e.to_string())
         )
     };
     let metadata = match std::fs::symlink_metadata(path) {
@@ -1170,12 +1214,12 @@ fn collect_hook_requirements(
     if is_remote_req_source(&path_str) {
         out.policy_blocks.push(BlockedPackage {
             ecosystem: "pypi".to_owned(),
-            package: scrub_secrets(&path_str),
+            package: redact_text(&path_str),
             status: VerifyStatus::Fail,
             risk_flags: vec!["unverified_remote_install".to_owned()],
             summary: format!(
                 "remote requirements `{}` bypasses mekiki registry verification",
-                scrub_secrets(&path_str)
+                redact_text(&path_str)
             ),
         });
         return;
@@ -1191,7 +1235,14 @@ fn collect_hook_requirements(
     }
     let content = match read_requirements_checked(path) {
         Ok(Some(c)) => c,
-        Ok(None) => return,
+        // Unchecked packages: the file may be created before the installer runs.
+        Ok(None) => {
+            errors.push(format!(
+                "requirements file not found: {}",
+                redact_text(&path_str)
+            ));
+            return;
+        }
         Err(e) => {
             errors.push(e);
             return;
@@ -1233,12 +1284,12 @@ fn collect_hook_requirements(
             if is_remote_req_source(nested) {
                 out.policy_blocks.push(BlockedPackage {
                     ecosystem: "pypi".to_owned(),
-                    package: scrub_secrets(nested),
+                    package: redact_text(nested),
                     status: VerifyStatus::Fail,
                     risk_flags: vec!["unverified_remote_install".to_owned()],
                     summary: format!(
                         "remote requirements `{}` bypasses mekiki registry verification",
-                        scrub_secrets(nested)
+                        redact_text(nested)
                     ),
                 });
             } else {
@@ -1262,12 +1313,12 @@ fn collect_hook_requirements(
         ) {
             out.policy_blocks.push(BlockedPackage {
                 ecosystem: "pypi".to_owned(),
-                package: scrub_secrets(override_url),
+                package: redact_text(override_url),
                 status: VerifyStatus::Fail,
                 risk_flags: vec!["custom_registry_override".to_owned()],
                 summary: format!(
                     "custom registry override `{}` in requirements file bypasses mekiki registry verification",
-                    scrub_secrets(override_url)
+                    redact_text(override_url)
                 ),
             });
             continue;
@@ -1277,12 +1328,12 @@ fn collect_hook_requirements(
         {
             out.policy_blocks.push(BlockedPackage {
                 ecosystem: "pypi".to_owned(),
-                package: scrub_secrets(editable),
+                package: redact_text(editable),
                 status: VerifyStatus::Fail,
                 risk_flags: vec!["unverified_remote_install".to_owned()],
                 summary: format!(
                     "remote URL install `{}` in requirements file bypasses mekiki registry verification",
-                    scrub_secrets(editable)
+                    redact_text(editable)
                 ),
             });
             continue;
@@ -1295,12 +1346,12 @@ fn collect_hook_requirements(
         {
             out.policy_blocks.push(BlockedPackage {
                 ecosystem: "pypi".to_owned(),
-                package: scrub_secrets(line),
+                package: redact_text(line),
                 status: VerifyStatus::Fail,
                 risk_flags: vec!["unverified_remote_install".to_owned()],
                 summary: format!(
                     "remote URL install `{}` in requirements file bypasses mekiki registry verification",
-                    scrub_secrets(line)
+                    redact_text(line)
                 ),
             });
         }
@@ -1323,6 +1374,14 @@ fn emit_hook_decision(decision: &HookDecision, format: &str, json: bool) -> Exit
             Err(e) => return fail(&e.to_string()),
         }
     } else if decision.allowed {
+        if format == "text" {
+            // Parse gaps let the command through, so say what was not inspected.
+            for report in &decision.checked {
+                if report.ecosystem == UNPARSED_ECOSYSTEM {
+                    eprintln!("warning: {}", report.summary);
+                }
+            }
+        }
         return hook_allow(format);
     } else {
         let message = format_block_message(decision);
@@ -1346,24 +1405,89 @@ fn emit_hook_decision(decision: &HookDecision, format: &str, json: bool) -> Exit
     }
 }
 
-fn hook_input_error(message: &str, fail_closed: bool, format: &str) -> ExitCode {
-    if !fail_closed {
-        eprintln!("warning: {message}");
-        return hook_allow(format);
-    }
+/// Allows the command; `--json` still receives a full decision document.
+fn hook_pass(format: &str, json: bool, warnings: Vec<String>) -> ExitCode {
     let decision = HookDecision {
+        allowed: true,
+        blocked: Vec::new(),
+        warnings,
+        checked: Vec::new(),
+    };
+    emit_hook_decision(&decision, format, json)
+}
+
+fn hook_denial(source: &str, message: &str) -> HookDecision {
+    HookDecision {
         allowed: false,
         blocked: vec![BlockedPackage {
             ecosystem: "hook".to_owned(),
-            package: "stdin".to_owned(),
+            package: source.to_owned(),
             status: VerifyStatus::Fail,
             risk_flags: Vec::new(),
             summary: message.to_owned(),
         }],
         warnings: Vec::new(),
         checked: Vec::new(),
-    };
-    emit_hook_decision(&decision, format, false)
+    }
+}
+
+fn hook_input_error(message: &str, fail_closed: bool, format: &str, json: bool) -> ExitCode {
+    if !fail_closed {
+        eprintln!("warning: {message}");
+        return hook_pass(format, json, vec![message.to_owned()]);
+    }
+    emit_hook_decision(&hook_denial("stdin", message), format, json)
+}
+
+/// Denies with exit 2: hook hosts treat exit 1 as non-blocking.
+fn hook_setup_error(message: &str, format: &str, json: bool) -> ExitCode {
+    let decision = hook_denial("config", message);
+    // The exit code below overrides the per-format one.
+    let _ = emit_hook_decision(&decision, format, json);
+    // Hosts that block on exit 2 read the reason from stderr.
+    if format != "text" || json {
+        eprint!("{}", format_block_message(&decision));
+    }
+    ExitCode::from(2)
+}
+
+/// Working directory the host reports for the command being checked.
+fn hook_payload_cwd(raw: &str) -> Option<PathBuf> {
+    let payload: serde_json::Value = serde_json::from_str(raw.trim()).ok()?;
+    let text =
+        |value: &serde_json::Value| value.as_str().filter(|s| !s.is_empty()).map(PathBuf::from);
+    let session = payload.get("cwd").and_then(text);
+    let tool = payload.get("tool_input").and_then(|input| {
+        [
+            "cwd",
+            "workdir",
+            "working_directory",
+            "dir_path",
+            "directory",
+        ]
+        .iter()
+        .find_map(|key| input.get(key).and_then(text))
+    });
+    match (session, tool) {
+        (Some(session), Some(tool)) => Some(session.join(tool)),
+        (session, tool) => tool.or(session),
+    }
+}
+
+/// Anchors a requirements path where the shell would have opened it.
+fn hook_manifest_path(path: &str, cwd: Option<&std::path::Path>) -> PathBuf {
+    if is_remote_req_source(path) {
+        return PathBuf::from(path);
+    }
+    if let Some(rest) = path.strip_prefix("~/")
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest);
+    }
+    match cwd {
+        Some(cwd) => cwd.join(path),
+        None => PathBuf::from(path),
+    }
 }
 
 async fn verify_hook_packages(
@@ -1402,19 +1526,24 @@ async fn verify_hook_packages(
             Err(err) => {
                 let redacted_target = match &err {
                     EngineError::Validation(_) => "[REDACTED]".to_owned(),
-                    _ => scrub_secrets(&package),
+                    _ => redact_text(&package),
                 };
+                let summary = format!(
+                    "target verification failed: {}",
+                    redact_text(&err.to_string())
+                );
                 VerifyReport {
                     target: redacted_target,
                     ecosystem,
                     resolved_repo: None,
                     status: VerifyStatus::Fail,
-                    checks: Vec::new(),
+                    checks: vec![VerifyCheck {
+                        name: "validation".to_owned(),
+                        status: VerifyStatus::Fail,
+                        detail: summary.clone(),
+                    }],
                     risk_flags: vec!["target_invalid".to_owned()],
-                    summary: format!(
-                        "target verification failed: {}",
-                        scrub_secrets(&err.to_string())
-                    ),
+                    summary,
                 }
             }
         };
@@ -1482,7 +1611,7 @@ async fn serve(engine: Engine, port: u16, idle_timeout: u64, host: &str) -> Exit
         Err(e) => {
             return fail(&format!(
                 "token path setup failed: {}",
-                scrub_secrets(&e.to_string())
+                redact_text(&e.to_string())
             ));
         }
     };
@@ -1491,7 +1620,7 @@ async fn serve(engine: Engine, port: u16, idle_timeout: u64, host: &str) -> Exit
         Err(e) => {
             return fail(&format!(
                 "token setup failed: {}",
-                scrub_secrets(&e.to_string())
+                redact_text(&e.to_string())
             ));
         }
     };
@@ -1507,9 +1636,14 @@ async fn serve(engine: Engine, port: u16, idle_timeout: u64, host: &str) -> Exit
     let state = Arc::new(DaemonState::new(engine, token, actual_port));
     let router = build_router(Arc::clone(&state));
     let shutdown = shutdown_signal(state, idle_timeout);
-    if let Err(e) = axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown)
-        .await
+    if let Err(e) = crate::mcp::http::serve(
+        listener,
+        router,
+        HEADER_READ_TIMEOUT,
+        SHUTDOWN_GRACE,
+        shutdown,
+    )
+    .await
     {
         return fail(&format!("daemon error: {e}"));
     }
@@ -1547,6 +1681,9 @@ async fn idle_watchdog(state: Arc<DaemonState>, idle_timeout: u64) {
     }
     loop {
         tokio::time::sleep(Duration::from_secs(5)).await;
+        if state.in_flight() > 0 {
+            continue;
+        }
         let last = state.last_activity.load(Ordering::Relaxed);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1812,12 +1949,12 @@ fn finish<T: Serialize>(
             }
             ExitCode::SUCCESS
         }
-        Err(e) => fail(&scrub_secrets(&e.to_string())),
+        Err(e) => fail(&redact_text(&e.to_string())),
     }
 }
 
 fn fail(message: &str) -> ExitCode {
-    eprintln!("error: {}", scrub_secrets(message));
+    eprintln!("error: {}", redact_text(message));
     ExitCode::FAILURE
 }
 
@@ -1991,7 +2128,44 @@ fn read_artifact(path: &std::path::Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn local_artifact(path: &std::path::Path, kind: &str) -> Result<ArtifactScrutinyReport, String> {
+fn verify_reagents_with_gencode(
+    gencode_path: &std::path::Path,
+    article: &forensics::jats::Article,
+) -> Result<Vec<forensics::ForensicFinding>, String> {
+    let read_error = |e: std::io::Error| format!("Cannot read GENCODE reference: {e}");
+    let meta = gencode_path.symlink_metadata().map_err(read_error)?;
+    if !meta.is_file() {
+        return Err("Expected a regular GENCODE FASTA file. Symlinks are refused".into());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(gencode_path).map_err(read_error)?;
+    if !file.metadata().map_err(read_error)?.is_file() {
+        return Err("Expected a regular GENCODE FASTA file".into());
+    }
+    let is_gz = gencode_path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("gz"));
+    if is_gz {
+        let reader = flate2::read::MultiGzDecoder::new(file);
+        forensics::reagents::verify_targets(&article.paragraphs, &article.tables, reader)
+            .map_err(read_error)
+    } else {
+        forensics::reagents::verify_targets(&article.paragraphs, &article.tables, file)
+            .map_err(read_error)
+    }
+}
+
+fn local_artifact(
+    path: &std::path::Path,
+    kind: &str,
+    gencode: Option<&std::path::Path>,
+) -> Result<ArtifactScrutinyReport, String> {
     let bytes = read_artifact(path)?;
     let source =
         crate::clients::clean(&path.file_name().unwrap_or_default().to_string_lossy(), 255).0;
@@ -2005,7 +2179,9 @@ fn local_artifact(path: &std::path::Path, kind: &str) -> Result<ArtifactScrutiny
         {
             "xlsx" => "xlsx",
             "pdf" => "pdf",
+            "png" | "jpg" | "jpeg" | "tif" | "tiff" | "gif" | "bmp" | "webp" => "image",
             "csv" | "tsv" => "csv",
+            "xml" | "nxml" => "xml",
             "py" | "r" | "jl" => "code",
             _ => "text",
         }
@@ -2014,13 +2190,44 @@ fn local_artifact(path: &std::path::Path, kind: &str) -> Result<ArtifactScrutiny
     };
     match kind {
         "pdf" => forensics::scrutinize_pdf_bytes(&source, &bytes),
+        "image" => forensics::scrutinize_image_bytes(&source, &bytes),
         "xlsx" => forensics::scrutinize_xlsx_bytes(&source, &bytes),
         _ => {
             let text = std::str::from_utf8(&bytes).map_err(|_| "Expected UTF-8 text")?;
+            // Only articles get the JATS parser; it would skip other XML's text.
+            let kind = match kind {
+                "xml" if forensics::jats::is_article(text) => "jats",
+                "xml" => "text",
+                other => other,
+            };
             Ok(match kind {
-                "csv" => forensics::scrutinize_csv(&source, text),
-                "code" => forensics::scrutinize_code(&source, &source, text),
-                _ => forensics::scrutinize_text(&source, text),
+                "jats" => {
+                    let (mut report, article) = forensics::examine_jats(&source, text);
+                    if let Some(ref_path) = gencode {
+                        let extra = verify_reagents_with_gencode(ref_path, &article)?;
+                        report.checks_run.push("reagent_gencode".to_owned());
+                        report = forensics::with_findings(report, extra);
+                    }
+                    report
+                }
+                "code" => {
+                    if gencode.is_some() {
+                        eprintln!("warning: --gencode only applies to JATS article XML files");
+                    }
+                    forensics::scrutinize_code(&source, &source, text)
+                }
+                "csv" => {
+                    if gencode.is_some() {
+                        eprintln!("warning: --gencode only applies to JATS article XML files");
+                    }
+                    forensics::scrutinize_csv(&source, text)
+                }
+                _ => {
+                    if gencode.is_some() {
+                        eprintln!("warning: --gencode only applies to JATS article XML files");
+                    }
+                    forensics::scrutinize_text(&source, text)
+                }
             })
         }
     }
@@ -2040,26 +2247,47 @@ fn render_findings(report: &ArtifactScrutinyReport) -> String {
     out
 }
 
-async fn scrutinize(
-    engine: &Engine,
-    target: String,
-    kind: &str,
-    profile: &str,
-    sarif: Option<&std::path::Path>,
-    fail_on: &str,
+struct ScrutinizeOptions<'a> {
+    kind: &'a str,
+    profile: &'a str,
+    gencode: Option<&'a std::path::Path>,
+    sarif: Option<&'a std::path::Path>,
+    fail_on: &'a str,
     json: bool,
-) -> ExitCode {
+}
+
+async fn scrutinize(engine: &Engine, target: String, opts: ScrutinizeOptions<'_>) -> ExitCode {
+    let ScrutinizeOptions {
+        kind,
+        profile,
+        gencode,
+        sarif,
+        fail_on,
+        json,
+    } = opts;
     let profile = forensics::ScrutinyProfile::parse(profile).unwrap_or_default();
     {
         let path = std::path::Path::new(&target);
         if crate::imozuru::is_imozuru_topic_dir(path) {
+            if gencode.is_some() {
+                eprintln!("warning: --gencode only applies to JATS article XML files");
+            }
             return scrutinize_imozuru(engine, path, profile, sarif, fail_on, json).await;
+        }
+        if path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            if gencode.is_some() {
+                eprintln!("warning: --gencode only applies to single JATS article XML files");
+            }
+            return scrutinize_corpus(path, profile, sarif, fail_on, json);
         }
     }
     let url_report;
     let local_report;
     let report = if kind == "url" || target.starts_with("http://") || target.starts_with("https://")
     {
+        if gencode.is_some() {
+            eprintln!("warning: --gencode only applies to local JATS article XML files");
+        }
         url_report = match engine
             .scrutinize_url(UrlScrutinyParams {
                 url: target,
@@ -2098,7 +2326,7 @@ async fn scrutinize(
         };
         report
     } else {
-        local_report = match local_artifact(std::path::Path::new(&target), kind) {
+        local_report = match local_artifact(std::path::Path::new(&target), kind, gencode) {
             Ok(r) => forensics::apply_profile(r, profile),
             Err(e) => return fail(&e),
         };
@@ -2110,6 +2338,42 @@ async fn scrutinize(
         }
         &local_report
     };
+    conclude(report, sarif, fail_on)
+}
+
+fn scrutinize_corpus(
+    dir: &std::path::Path,
+    profile: forensics::ScrutinyProfile,
+    sarif: Option<&std::path::Path>,
+    fail_on: &str,
+    json: bool,
+) -> ExitCode {
+    let report = match forensics::corpus::scrutinize_corpus(dir, profile, read_artifact) {
+        Ok(report) => report,
+        Err(e) => return fail(&e),
+    };
+    let code = finish(Ok(&report), json, |r| {
+        let mut out = format!("{}\n{}", r.summary, render_findings(&r.cross_file));
+        for file in r.files.iter().filter(|f| !f.findings.is_empty()) {
+            out.push_str(&format!("{}\n{}", file.source, render_findings(file)));
+        }
+        for skipped in &r.files_skipped {
+            out.push_str(&format!("skipped: {} ({})\n", skipped.file, skipped.reason));
+        }
+        out
+    });
+    if code != ExitCode::SUCCESS {
+        return code;
+    }
+    conclude(&report.merged(), sarif, fail_on)
+}
+
+/// Writes SARIF when requested and maps findings to the exit code.
+fn conclude(
+    report: &ArtifactScrutinyReport,
+    sarif: Option<&std::path::Path>,
+    fail_on: &str,
+) -> ExitCode {
     if let Some(path) = sarif
         && let Err(e) = std::fs::write(path, forensics::render_forensic_sarif(report).to_string())
     {
@@ -2146,6 +2410,10 @@ async fn scrutinize_imozuru(
         .collect();
     if engine.cfg.privacy != PrivacyProfile::Offline {
         cross_verify_imozuru(engine, &mut report).await;
+    } else if has_online_refs(&report.extracted_refs) {
+        report
+            .warnings
+            .push("Online cross-verification of references skipped in offline mode".into());
     }
     crate::imozuru::refresh_verdict(&mut report);
     if let Some(path) = sarif {
@@ -2216,19 +2484,40 @@ async fn scrutinize_imozuru(
     }
 }
 
+fn has_online_refs(refs: &forensics::ExtractedRefs) -> bool {
+    [
+        &refs.dois,
+        &refs.arxiv_ids,
+        &refs.pmids,
+        &refs.cve_ids,
+        &refs.ghsa_ids,
+        &refs.nct_ids,
+    ]
+    .iter()
+    .any(|ids| !ids.is_empty())
+}
+
 async fn cross_verify_imozuru(engine: &Engine, report: &mut crate::imozuru::ImozuruAuditReport) {
     let mut paper_targets = Vec::new();
+    // Bare digits are ambiguous to the paper lookup, so PMIDs carry a prefix.
+    let pmids = report
+        .extracted_refs
+        .pmids
+        .iter()
+        .map(|id| format!("pmid:{id}"));
     for target in report
         .extracted_refs
         .dois
         .iter()
         .chain(&report.extracted_refs.arxiv_ids)
+        .cloned()
+        .chain(pmids)
     {
         if paper_targets.len() >= 5 {
             break;
         }
-        if !paper_targets.contains(target) {
-            paper_targets.push(target.clone());
+        if !paper_targets.contains(&target) {
+            paper_targets.push(target);
         }
     }
     for target in paper_targets {

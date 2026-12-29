@@ -1,5 +1,5 @@
 use crate::config::{PrivacyProfile, RuntimeConfig};
-use crate::security::{SafeHttpClient, scrub_secrets};
+use crate::security::{SafeHttpClient, redact_text};
 #[cfg(any(unix, windows))]
 use rand::Rng;
 use serde::Serialize;
@@ -7,12 +7,17 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Read;
+#[cfg(any(unix, windows))]
+use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 const RELEASE_API: &str = "https://api.github.com/repos/sahenjp/mekiki/releases/latest";
 const RELEASE_DOWNLOAD_BASE: &str = "https://github.com/sahenjp/mekiki/releases/download";
 const MAX_DOWNLOAD_BYTES: usize = 32 * 1024 * 1024;
+/// Bounds the whole archive stream, including members that are skipped.
+const MAX_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_REDIRECT_HOPS: usize = 5;
 const ALLOWED_DOWNLOAD_HOSTS: &[&str] = &[
     "github.com",
     "objects.githubusercontent.com",
@@ -126,7 +131,7 @@ pub async fn check_latest_release(cfg: &RuntimeConfig) -> Result<ReleaseCheck, S
         .map_err(|e| {
         format!(
             "update client setup failed: {}",
-            scrub_secrets(&e.to_string())
+            redact_text(&e.to_string())
         )
     })?;
     let body = client
@@ -135,7 +140,7 @@ pub async fn check_latest_release(cfg: &RuntimeConfig) -> Result<ReleaseCheck, S
         .map_err(|e| {
             format!(
                 "failed to check latest release: {}",
-                scrub_secrets(&e.to_string())
+                redact_text(&e.to_string())
             )
         })?;
     release_from_response(&body)
@@ -169,16 +174,21 @@ fn release_from_response(body: &Value) -> Result<ReleaseCheck, String> {
     })
 }
 
+fn is_allowed_download_host(host: Option<&str>) -> bool {
+    host.is_some_and(|host| {
+        ALLOWED_DOWNLOAD_HOSTS
+            .iter()
+            .any(|allowed| host.eq_ignore_ascii_case(allowed))
+    })
+}
+
 fn update_download_client(cfg: &RuntimeConfig) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .https_only(true)
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            let host = attempt
-                .url()
-                .host_str()
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            if ALLOWED_DOWNLOAD_HOSTS.contains(&host.as_str()) {
+            if attempt.previous().len() >= MAX_REDIRECT_HOPS {
+                attempt.error("too many redirects")
+            } else if is_allowed_download_host(attempt.url().host_str()) {
                 attempt.follow()
             } else {
                 attempt.stop()
@@ -191,7 +201,7 @@ fn update_download_client(cfg: &RuntimeConfig) -> Result<reqwest::Client, String
         let certs = crate::security::net::load_ca_bundle(path).map_err(|e| {
             format!(
                 "update CA bundle setup failed: {}",
-                scrub_secrets(&e.to_string())
+                redact_text(&e.to_string())
             )
         })?;
         for cert in certs {
@@ -211,7 +221,7 @@ async fn download_capped(
     let mut response = client.get(url).send().await.map_err(|e| {
         format!(
             "failed to download {label}: {}",
-            scrub_secrets(&e.to_string())
+            redact_text(&e.to_string())
         )
     })?;
     if !response.status().is_success() {
@@ -230,7 +240,7 @@ async fn download_capped(
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|e| format!("failed to read {label}: {}", scrub_secrets(&e.to_string())))?
+        .map_err(|e| format!("failed to read {label}: {}", redact_text(&e.to_string())))?
     {
         if out.len().saturating_add(chunk.len()) > MAX_DOWNLOAD_BYTES {
             return Err(format!("{label} exceeds 32 MiB download limit"));
@@ -238,38 +248,6 @@ async fn download_capped(
         out.extend_from_slice(&chunk);
     }
     Ok(out)
-}
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(prefix: &str) -> Result<Self, String> {
-        let base = std::env::temp_dir();
-        for attempt in 0..100u32 {
-            let nonce = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let path = base.join(format!(
-                "{prefix}-{}-{nonce:x}-{attempt}",
-                std::process::id()
-            ));
-            match fs::create_dir(&path) {
-                Ok(()) => return Ok(Self { path }),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(format!("failed to create temporary directory: {e}")),
-            }
-        }
-        Err("failed to allocate a temporary directory".to_owned())
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
 }
 
 fn binary_name() -> &'static str {
@@ -312,20 +290,27 @@ fn read_binary_limited(reader: impl Read) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn write_extracted_binary(bytes: &[u8], dir: &Path) -> Result<PathBuf, String> {
-    let out = dir.join(binary_name());
-    fs::write(&out, bytes).map_err(|e| format!("failed to write extracted binary: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&out, fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("failed to mark extracted binary executable: {e}"))?;
-    }
-    Ok(out)
+/// Fails once more than `remaining` bytes have been read.
+struct CappedReader<R> {
+    inner: R,
+    remaining: u64,
 }
 
-fn extract_tar_gz(archive: &[u8], dir: &Path) -> Result<PathBuf, String> {
-    let decoder = flate2::read::GzDecoder::new(std::io::Cursor::new(archive));
+impl<R: Read> Read for CappedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.inner.read(buf)?;
+        self.remaining = self.remaining.checked_sub(read as u64).ok_or_else(|| {
+            std::io::Error::other("release archive exceeds the decompressed size limit")
+        })?;
+        Ok(read)
+    }
+}
+
+fn extract_tar_gz(archive: &[u8], limit: u64) -> Result<Vec<u8>, String> {
+    let decoder = CappedReader {
+        inner: flate2::read::GzDecoder::new(std::io::Cursor::new(archive)),
+        remaining: limit,
+    };
     let mut archive = tar::Archive::new(decoder);
     let entries = archive
         .entries()
@@ -345,8 +330,7 @@ fn extract_tar_gz(archive: &[u8], dir: &Path) -> Result<PathBuf, String> {
                 path.display()
             ));
         }
-        let bytes = read_binary_limited(&mut entry)?;
-        return write_extracted_binary(&bytes, dir);
+        return read_binary_limited(&mut entry);
     }
     Err("release archive did not contain the mekiki binary".to_owned())
 }
@@ -357,7 +341,7 @@ fn zip_raw_path_is_unsafe(name: &str) -> bool {
         || name.split(['/', '\\']).any(|part| part == "..")
 }
 
-fn extract_zip(archive: &[u8], dir: &Path) -> Result<PathBuf, String> {
+fn extract_zip(archive: &[u8]) -> Result<Vec<u8>, String> {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(archive))
         .map_err(|e| format!("failed to read release archive: {e}"))?;
     for index in 0..archive.len() {
@@ -385,8 +369,7 @@ fn extract_zip(archive: &[u8], dir: &Path) -> Result<PathBuf, String> {
                 path.display()
             ));
         }
-        let bytes = read_binary_limited(&mut file)?;
-        return write_extracted_binary(&bytes, dir);
+        return read_binary_limited(&mut file);
     }
     Err("release archive did not contain the mekiki binary".to_owned())
 }
@@ -404,12 +387,10 @@ fn replace_error(target: &Path, action: &str, error: std::io::Error) -> String {
 }
 
 #[cfg(any(unix, windows))]
-fn stage_binary(new_binary: &Path, target: &Path) -> Result<PathBuf, String> {
+fn stage_binary(binary: &[u8], target: &Path) -> Result<PathBuf, String> {
     let dir = target
         .parent()
         .ok_or_else(|| "current executable has no parent directory".to_owned())?;
-    let mut source =
-        fs::File::open(new_binary).map_err(|e| replace_error(target, "read update for", e))?;
     let mut nonce = [0u8; 16];
     rand::rng().fill_bytes(&mut nonce);
     let path = dir.join(format!(".mekiki-update-{}", hex::encode(nonce)));
@@ -423,8 +404,8 @@ fn stage_binary(new_binary: &Path, target: &Path) -> Result<PathBuf, String> {
     let mut staged = options
         .open(&path)
         .map_err(|e| replace_error(target, "stage update beside", e))?;
-    let result = std::io::copy(&mut source, &mut staged)
-        .map(|_| ())
+    let result = staged
+        .write_all(binary)
         .map_err(|e| replace_error(target, "stage update beside", e));
     #[cfg(unix)]
     let result = result.and_then(|()| {
@@ -432,6 +413,12 @@ fn stage_binary(new_binary: &Path, target: &Path) -> Result<PathBuf, String> {
         staged
             .set_permissions(fs::Permissions::from_mode(0o755))
             .map_err(|e| replace_error(target, "mark update executable for", e))
+    });
+    // Flush to disk before the rename can expose a partial file after a crash.
+    let result = result.and_then(|()| {
+        staged
+            .sync_all()
+            .map_err(|e| replace_error(target, "flush update beside", e))
     });
     drop(staged);
     if result.is_err() {
@@ -441,7 +428,7 @@ fn stage_binary(new_binary: &Path, target: &Path) -> Result<PathBuf, String> {
 }
 
 #[cfg(unix)]
-fn replace_current_exe(new_binary: &Path) -> Result<PathBuf, String> {
+fn replace_current_exe(new_binary: &[u8]) -> Result<PathBuf, String> {
     let target =
         std::env::current_exe().map_err(|e| format!("failed to locate current executable: {e}"))?;
     let tmp = stage_binary(new_binary, &target)?;
@@ -453,7 +440,7 @@ fn replace_current_exe(new_binary: &Path) -> Result<PathBuf, String> {
 }
 
 #[cfg(windows)]
-fn replace_current_exe(new_binary: &Path) -> Result<PathBuf, String> {
+fn replace_current_exe(new_binary: &[u8]) -> Result<PathBuf, String> {
     let target =
         std::env::current_exe().map_err(|e| format!("failed to locate current executable: {e}"))?;
     let old = target.with_file_name(format!(
@@ -483,7 +470,7 @@ fn replace_current_exe(new_binary: &Path) -> Result<PathBuf, String> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn replace_current_exe(_new_binary: &Path) -> Result<PathBuf, String> {
+fn replace_current_exe(_new_binary: &[u8]) -> Result<PathBuf, String> {
     Err(format!(
         "self-update is unsupported on this platform. {}",
         install_guidance()
@@ -519,13 +506,12 @@ pub async fn apply_update(cfg: &RuntimeConfig, release: &ReleaseCheck) -> Result
     let digest = Sha256::digest(&archive);
     verify_sha256_manifest(&sums, &filename, &hex::encode(digest))?;
 
-    let temp = TempDir::new("mekiki-update")?;
-    let extracted = if archive_ext == "zip" {
-        extract_zip(&archive, &temp.path)?
+    let binary = if archive_ext == "zip" {
+        extract_zip(&archive)?
     } else {
-        extract_tar_gz(&archive, &temp.path)?
+        extract_tar_gz(&archive, MAX_DECOMPRESSED_BYTES)?
     };
-    replace_current_exe(&extracted)
+    replace_current_exe(&binary)
 }
 
 #[cfg(test)]
@@ -586,15 +572,13 @@ mod tests {
     fn stages_updates_at_distinct_paths_beside_the_executable() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("mekiki");
-        let source = dir.path().join("checked-binary");
         let predictable = dir
             .path()
             .join(format!(".mekiki-update-{}", std::process::id()));
         fs::write(&target, b"current").unwrap();
-        fs::write(&source, b"verified").unwrap();
         fs::write(&predictable, b"sentinel").unwrap();
-        let first = stage_binary(&source, &target).unwrap();
-        let second = stage_binary(&source, &target).unwrap();
+        let first = stage_binary(b"verified", &target).unwrap();
+        let second = stage_binary(b"verified", &target).unwrap();
         assert_ne!(first, second);
         assert_ne!(first, predictable);
         assert_eq!(first.parent(), Some(dir.path()));
@@ -602,6 +586,35 @@ mod tests {
         assert_eq!(fs::read(second).unwrap(), b"verified");
         assert_eq!(fs::read(predictable).unwrap(), b"sentinel");
         assert_eq!(fs::read(target).unwrap(), b"current");
+    }
+
+    fn tar_gz(members: &[(&str, &[u8])]) -> Vec<u8> {
+        let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut builder = tar::Builder::new(encoder);
+        for (name, data) in members {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o755);
+            builder.append_data(&mut header, name, *data).unwrap();
+        }
+        builder.into_inner().unwrap().finish().unwrap()
+    }
+
+    #[test]
+    fn skipped_members_count_against_the_decompression_cap() {
+        let padding = vec![0u8; 64 * 1024];
+        let binary = format!("release/{}", binary_name());
+        let archive = tar_gz(&[("release/README", &padding), (&binary, b"verified")]);
+        assert_eq!(extract_tar_gz(&archive, 1 << 20).unwrap(), b"verified");
+        let error = extract_tar_gz(&archive, 32 * 1024).unwrap_err();
+        assert!(error.contains("decompressed size limit"), "{error}");
+    }
+
+    #[test]
+    fn redirects_stay_on_release_hosts() {
+        assert!(is_allowed_download_host(Some("GitHub.com")));
+        assert!(!is_allowed_download_host(Some("github.com.example")));
+        assert!(!is_allowed_download_host(None));
     }
 
     #[test]

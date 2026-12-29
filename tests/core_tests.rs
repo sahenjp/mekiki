@@ -99,8 +99,8 @@ fn fixture_summary() -> RepoSummary {
         latest_release: Some("v1.2.0".into()),
         latest_release_published_at: Some(days_ago_rfc3339(60)),
         open_issues: 8,
-        closed_issues: 40,
-        merged_prs: 15,
+        closed_issues: Some(40),
+        merged_prs: Some(15),
         ..Default::default()
     }
 }
@@ -964,8 +964,8 @@ fn relevance_gated_scoring_prefers_canonical_exact_match() {
     canonical.stars = 3_500;
     canonical.forks = 180;
     canonical.open_issues = 20;
-    canonical.closed_issues = 180;
-    canonical.merged_prs = 120;
+    canonical.closed_issues = Some(180);
+    canonical.merged_prs = Some(120);
 
     let mut off_topic = fixture_summary();
     off_topic.slug = "mega/runtime".into();
@@ -975,8 +975,8 @@ fn relevance_gated_scoring_prefers_canonical_exact_match() {
     off_topic.stars = 25_000;
     off_topic.forks = 2_000;
     off_topic.open_issues = 20;
-    off_topic.closed_issues = 5_000;
-    off_topic.merged_prs = 4_000;
+    off_topic.closed_issues = Some(5_000);
+    off_topic.merged_prs = Some(4_000);
 
     let query = "fast rust csv parser";
     let canonical_score = score_repo(
@@ -2382,4 +2382,417 @@ fn explicit_origins_are_independent_and_checked_in_full() {
         assert!(client.check(url).is_err(), "{url}");
     }
     assert!(SafeHttpClient::new_with_origins(&[urls[0], "http://169.254.169.254"], None).is_err());
+}
+
+fn established_registry(package: &str) -> RegistryInfo {
+    RegistryInfo {
+        package: package.into(),
+        exists: true,
+        fetch_attempted: true,
+        created_at: Some("2015-01-01T00:00:00Z".into()),
+        downloads_recent: Some(1_000_000),
+        ..healthy_registry()
+    }
+}
+
+fn typosquat_flagged(ecosystem: &str, package: &str, registry: Option<&RegistryInfo>) -> bool {
+    let policy = Policy::default().unwrap();
+    evaluate_verification(VerificationInput {
+        target: package,
+        ecosystem,
+        resolved_repo: None,
+        repo: None,
+        detail: None,
+        registry,
+        deps: None,
+        offline: registry.is_none(),
+        repo_lookup_failed: false,
+        policy: &policy,
+    })
+    .risk_flags
+    .iter()
+    .any(|flag| flag == "typosquatting_suspected")
+}
+
+#[test]
+fn companion_packages_pass_while_unknown_combosquats_stay_flagged() {
+    use mekiki::typosquat::find_typosquat_target;
+    for (ecosystem, package) in [
+        ("pypi", "pydantic-core"),
+        ("pypi", "pydantic_core"),
+        ("crates", "serde_core"),
+        ("crates", "rayon-core"),
+        ("npm", "jest-cli"),
+        ("npm", "jasmine-core"),
+    ] {
+        assert_eq!(find_typosquat_target(ecosystem, package), None, "{package}");
+    }
+    for (ecosystem, package) in [
+        ("npm", "lodash-utils"),
+        ("pypi", "requests-sdk"),
+        ("crates", "tokio-official"),
+    ] {
+        assert!(typosquat_flagged(ecosystem, package, None), "{package}");
+        let mut young = established_registry(package);
+        young.created_at = Some(days_ago_rfc3339(30));
+        assert!(
+            typosquat_flagged(ecosystem, package, Some(&young)),
+            "{package}"
+        );
+        let old = established_registry(package);
+        assert!(
+            !typosquat_flagged(ecosystem, package, Some(&old)),
+            "{package}"
+        );
+    }
+    // Look-alike characters stay flagged however popular the name is.
+    let lookalike = "r\u{435}quests";
+    assert!(typosquat_flagged(
+        "pypi",
+        lookalike,
+        Some(&established_registry(lookalike))
+    ));
+}
+
+#[test]
+fn extended_confusables_are_folded() {
+    use mekiki::typosquat::{TyposquatMatchKind, find_typosquat_match};
+    for (ecosystem, lookalike, target) in [
+        ("npm", "\u{455}\u{4bb}\u{430}rp", "sharp"),
+        ("npm", "\u{4cf}odash", "lodash"),
+        ("npm", "\u{458}query", "jquery"),
+        ("npm", "\u{501}ebug", "debug"),
+        (
+            "npm",
+            "\u{ff4c}\u{ff4f}\u{ff44}\u{ff41}\u{ff53}\u{ff48}",
+            "lodash",
+        ),
+        ("npm", "\u{ff33}\u{ff28}\u{ff21}\u{ff32}\u{ff30}", "sharp"),
+    ] {
+        let found = find_typosquat_match(ecosystem, lookalike).unwrap();
+        assert_eq!(found.target, target, "{lookalike}");
+        assert_eq!(found.kind, TyposquatMatchKind::Homoglyph, "{lookalike}");
+    }
+}
+
+fn markers(filename: &str, content: &str) -> (Vec<String>, Vec<String>) {
+    let parsed = mekiki::audit::parse_manifest_counted(filename, content, 50).unwrap();
+    let packages = parsed
+        .targets
+        .iter()
+        .filter(|t| t.ecosystem != "unverified-source")
+        .map(|t| match &t.version {
+            Some(version) => format!("{}@{version}", t.package),
+            None => t.package.clone(),
+        })
+        .collect();
+    // The plain parser never exposes markers as packages.
+    let plain = mekiki::audit::parse_manifest(filename, content).unwrap();
+    assert!(plain.iter().all(|t| t.ecosystem != "unverified-source"));
+    (packages, parsed.unverified_sources)
+}
+
+#[test]
+fn requirements_report_every_line_they_cannot_verify() {
+    let (packages, sources) = markers(
+        "requirements.txt",
+        "flask\t# tab comment\nrequests==2.0 \\\n    --hash=sha256:00\n-ihttp://e.example/s\n--index-u=http://e.example/s\n--trusted-host e.example\n-rnested.txt\n-r base.txt\n./local.tar.gz\nvendor/dir\npkg @ https://e.example/p.tgz\n-e .\n# -i http://ignored.example\nnumpy ; sys_platform == 'linux/x'\n",
+    );
+    assert_eq!(packages, ["flask", "requests@2.0", "numpy"]);
+    assert_eq!(
+        sources,
+        [
+            "attached-include:nested.txt",
+            "custom-index:requirements",
+            "followed-include:base.txt",
+            "path:.",
+            "path:dir",
+            "path:local.tar.gz",
+            "trusted-host:e.example",
+            "url:pkg",
+        ]
+    );
+}
+
+#[test]
+fn lockfiles_resolve_aliases_and_flag_non_registry_sources() {
+    let (packages, sources) = markers(
+        "package-lock.json",
+        r#"{"packages":{
+            "":{},
+            "node_modules/alias":{"name":"real","version":"1.0.0"},
+            "node_modules/forked":{"version":"1.0.0","resolved":"git+ssh://git@e.example/x.git"},
+            "node_modules/mirrored":{"version":"2.0.0","resolved":"https://npm.e.example/m.tgz"},
+            "node_modules/linked":{"link":true,"resolved":"../linked"}
+        }}"#,
+    );
+    assert_eq!(packages, ["real@1.0.0", "mirrored@2.0.0"]);
+    assert_eq!(
+        sources,
+        ["custom-registry:mirrored", "path:linked", "source:forked"]
+    );
+
+    let (packages, sources) = markers(
+        "package-lock.json",
+        r#"{"dependencies":{"a":{"version":"npm:real@1.2.3"},"g":{"version":"git+https://e.example/g.git"}}}"#,
+    );
+    assert_eq!(packages, ["real@1.2.3"]);
+    assert_eq!(sources, ["source:g"]);
+
+    let (packages, sources) = markers(
+        "yarn.lock",
+        "__metadata:\n  version: 8\n\n\"alias@npm:real@^1.0.0\":\n  version: 1.1.0\n\n\"@scope/a@npm:@scope/b@^2\":\n  version: 2.0.0\n\n\"range@>=1.0.0, <2.0.0\":\n  version \"1.5.0\"\n\n\"g@git+https://e.example/g.git\":\n  version \"1.0.0\"\n",
+    );
+    assert_eq!(packages, ["real@1.1.0", "@scope/b@2.0.0", "range@1.5.0"]);
+    assert_eq!(sources, ["source:g"]);
+
+    let (packages, sources) = markers(
+        "pnpm-lock.yaml",
+        "packages:\n  /foo/1.2.3_react@18.0.0:\n    dev: false\n  /@s/bar/2.0.0:\n    dev: false\n  /@s/baz@3.0.0:\n    dev: false\n  qux@4.0.0(react@18.0.0):\n    dev: false\n  dep@https://codeload.github.com/a/b:\n    dev: false\n  github.com/a/c/0123:\n    dev: false\n",
+    );
+    assert_eq!(
+        packages,
+        ["foo@1.2.3", "@s/bar@2.0.0", "@s/baz@3.0.0", "qux@4.0.0"]
+    );
+    assert_eq!(sources, ["source:dep", "source:github.com/a/c/0123"]);
+
+    let (packages, sources) = markers(
+        "Cargo.lock",
+        "[[package]]\nname = \"own\"\nversion = \"1.0.0\"\n\n[[package]]\nname = \"forked\"\nversion = \"1.0.0\"\nsource = \"git+https://e.example/f\"\n\n[[package]]\nname = \"private\"\nversion = \"1.0.0\"\nsource = \"sparse+https://crates.e.example/\"\n",
+    );
+    assert_eq!(packages, ["private@1.0.0"]);
+    assert_eq!(sources, ["custom-registry:private", "git:forked"]);
+
+    let (packages, sources) = markers(
+        "uv.lock",
+        "[[package]]\nname = \"app\"\nsource = { editable = \".\" }\n\n[[package]]\nname = \"gitdep\"\nsource = { git = \"https://e.example/g\" }\n\n[[package]]\nname = \"private\"\nversion = \"1.0\"\nsource = { registry = \"https://pypi.e.example/simple\" }\n",
+    );
+    assert_eq!(packages, ["private@1.0"]);
+    assert_eq!(sources, ["custom-registry:private", "source:gitdep"]);
+
+    let (packages, sources) = markers(
+        "poetry.lock",
+        "[[package]]\nname = \"gitdep\"\nversion = \"1.0\"\n[package.source]\ntype = \"git\"\nurl = \"https://e.example/g\"\n\n[[package]]\nname = \"private\"\nversion = \"2.0\"\n[package.source]\ntype = \"legacy\"\nurl = \"https://pypi.e.example\"\n",
+    );
+    assert_eq!(packages, ["private@2.0"]);
+    assert_eq!(sources, ["custom-registry:private", "source:gitdep"]);
+}
+
+#[tokio::test]
+async fn a_manifest_of_only_direct_sources_warns_instead_of_passing() {
+    let parsed = mekiki::audit::parse_manifest_counted(
+        "Cargo.toml",
+        "[dependencies]\nfork = { git = \"https://e.example/f\" }\nlocal = { path = \"../l\" }\n",
+        50,
+    )
+    .unwrap();
+    let report = offline_engine()
+        .audit("Cargo.toml".into(), parsed.targets)
+        .await
+        .unwrap();
+    let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(
+        (&json["warned"], &json["failed"], &json["passed"]),
+        (&2.into(), &0.into(), &0.into()),
+        "{json}"
+    );
+    assert_eq!(json["results"][0]["status"], "Warn");
+    assert_eq!(json["results"][0]["recommended_action"], "review_warnings");
+    let markdown = mekiki::audit::render_audit_markdown(&report);
+    assert!(markdown.contains("2 warned, 0 failed"), "{markdown}");
+    let sarif = mekiki::audit::render_audit_sarif(&report);
+    assert!(sarif.contains("unverified_source"), "{sarif}");
+    assert!(!sarif.contains("\"error\""), "{sarif}");
+}
+
+#[test]
+fn sarif_uris_are_encoded_and_report_truncation() {
+    for (source, uri) in [
+        ("project#1/Cargo.toml", "project%231/Cargo.toml"),
+        ("100% ready/package.json", "100%25%20ready/package.json"),
+        ("a?b/go.mod", "a%3Fb/go.mod"),
+        ("\u{e9}/uv.lock", "%C3%A9/uv.lock"),
+        (r"C:\work\pom.xml", "file:///C:/work/pom.xml"),
+        ("./Cargo.toml", "Cargo.toml"),
+    ] {
+        let report = mekiki::audit::AuditReport {
+            source: source.into(),
+            total: 0,
+            passed: 0,
+            warned: 0,
+            failed: 0,
+            results: vec![mekiki::verify::VerifyReport {
+                target: "x".into(),
+                ecosystem: "crates".into(),
+                resolved_repo: None,
+                status: VerifyStatus::Warn,
+                checks: Vec::new(),
+                risk_flags: Vec::new(),
+                summary: String::new(),
+            }],
+            truncated_count: 3,
+        };
+        let sarif: serde_json::Value =
+            serde_json::from_str(&mekiki::audit::render_audit_sarif(&report)).unwrap();
+        let run = &sarif["runs"][0];
+        assert_eq!(
+            run["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+            uri
+        );
+        let note = &run["invocations"][0]["toolExecutionNotifications"][0]["message"]["text"];
+        assert!(note.as_str().unwrap().starts_with('3'), "{note}");
+    }
+}
+
+#[test]
+fn prerelease_labels_containing_x_are_exact_versions() {
+    let targets = mekiki::audit::parse_manifest(
+        "package.json",
+        r#"{"dependencies":{"a":"1.0.0-next.1","b":"1.2.x","c":"1.x"}}"#,
+    )
+    .unwrap();
+    let versions: Vec<_> = targets.iter().map(|t| t.version.as_deref()).collect();
+    assert_eq!(versions, [Some("1.0.0-next.1"), None, None]);
+}
+
+fn scored(language: &str, name: &str, query: &str) -> ScoredCandidate {
+    let summary = RepoSummary {
+        slug: format!("acme/{name}"),
+        name: name.into(),
+        language: Some(language.into()),
+        description: None,
+        topics: Vec::new(),
+        ..fixture_summary()
+    };
+    let policy = Policy::default().unwrap();
+    score_repo(
+        &summary,
+        None,
+        None,
+        None,
+        query,
+        "production-safe",
+        &policy,
+    )
+}
+
+#[test]
+fn a_slash_in_the_query_does_not_change_relevance_weighting() {
+    let slashed = scored("Rust", "runtime", "json/yaml converter");
+    let spaced = scored("Rust", "runtime", "json yaml converter");
+    assert_eq!(slashed.breakdown.fit, spaced.breakdown.fit);
+    assert_eq!(slashed.total_score, spaced.total_score);
+    // Scoring a repository against its own slug is not a search.
+    let own = scored("Rust", "runtime", "acme/runtime");
+    assert!(own.total_score > spaced.total_score);
+}
+
+#[test]
+fn language_aliases_do_not_dilute_query_fit() {
+    for (language, query) in [
+        ("Go", "golang cli"),
+        ("Python", "py cli"),
+        ("TypeScript", "ts cli"),
+        ("JavaScript", "js cli"),
+        ("Rust", "rs cli"),
+    ] {
+        let fit = scored(language, "cli", query).breakdown.fit;
+        assert_eq!(fit, 5.0, "{query}");
+    }
+}
+
+#[test]
+fn missing_triage_counts_are_neutral() {
+    let mut summary = fixture_summary();
+    summary.closed_issues = None;
+    summary.merged_prs = None;
+    summary.open_issues = 200;
+    let policy = Policy::default().unwrap();
+    let score = |s: &RepoSummary| {
+        score_repo(s, None, None, None, "csv", "default", &policy)
+            .breakdown
+            .maintenance
+    };
+    let neutral = score(&summary);
+    summary.open_issues = 0;
+    summary.closed_issues = Some(0);
+    summary.merged_prs = Some(0);
+    assert_eq!(score(&summary), neutral);
+    summary.open_issues = 200;
+    assert!(score(&summary) < neutral);
+}
+
+#[test]
+fn imozuru_dispatches_articles_and_rasters_and_checks_numeric_boundaries() {
+    use mekiki::imozuru::{audit_imozuru_dir, render_imozuru_sarif};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let sources = root.join("sources");
+    std::fs::create_dir(&sources).unwrap();
+    assert_eq!(audit_imozuru_dir(root).unwrap().verdict, VerifyStatus::Warn);
+    std::fs::write(
+        sources.join("article.xml"),
+        "<article><body><p>112%</p></body></article>",
+    )
+    .unwrap();
+    image::RgbImage::new(64, 64)
+        .save(sources.join("plot.png"))
+        .unwrap();
+    std::fs::write(
+        root.join("extracts.json"),
+        serde_json::json!({"claims":[{"quotes":[
+        {"file":"article.xml","line":1,"text":"12%"},
+        {"file":"article.xml","line":1,"text":"112%"},
+        {"file":"article.xml","line":1,"text":"文".repeat(250)}
+    ]},{"quotes":"invalid"}]})
+        .to_string(),
+    )
+    .unwrap();
+    let mut report = audit_imozuru_dir(root).unwrap();
+    assert_eq!(report.quotes_matched, 1);
+    assert_eq!(report.quote_mismatches[0].text, "12%");
+    assert!(report.quote_mismatches[1].text.ends_with("..."));
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|s| s.contains("must be an array"))
+    );
+    for kind in ["jats", "image"] {
+        assert!(
+            report
+                .source_reports
+                .iter()
+                .any(|s| s.artifact_kind == kind),
+            "{:?}",
+            report.warnings
+        );
+    }
+    let fingerprints = |r: &mekiki::imozuru::ImozuruAuditReport| {
+        render_imozuru_sarif(r)["runs"][0]["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["partialFingerprints"].clone())
+            .collect::<Vec<_>>()
+    };
+    let original = fingerprints(&report);
+    report.topic_dir = "moved".into();
+    assert_eq!(original, fingerprints(&report));
+}
+
+#[test]
+fn upstream_fields_are_scrubbed_before_truncation() {
+    use mekiki::clients::{clean, huggingface::parse_hf_response};
+    let secret = format!("ghp_{}", "a".repeat(36));
+    assert!(!clean(&secret, 12).0.contains("ghp_"));
+    let info = parse_hf_response(
+        "model",
+        "acme/model",
+        &serde_json::json!({"id":"acme/model","gated":secret,"siblings":[{"rfilename":format!("{secret}.py")},{"rfilename":format!("{}.bin","x".repeat(300))}]}),
+    );
+    assert!(!info.gated.unwrap().contains("ghp_"));
+    assert!(!info.custom_code_files[0].contains("ghp_"));
+    assert!(info.unsafe_pickle_files[0].len() <= 128);
+    assert!(!parse_hf_response("model", "acme/model", &serde_json::json!({"id":false})).exists);
 }

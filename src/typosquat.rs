@@ -1221,6 +1221,15 @@ fn ascii_confusable(c: char) -> Option<char> {
         'у' | 'υ' => Some('y'),
         'к' | 'κ' => Some('k'),
         'т' | 'τ' => Some('t'),
+        'ѕ' => Some('s'),
+        'һ' => Some('h'),
+        'ӏ' => Some('l'),
+        'ј' => Some('j'),
+        'ԁ' => Some('d'),
+        // NFKC folds the fullwidth forms onto printable ASCII.
+        '\u{FF01}'..='\u{FF5E}' => {
+            char::from_u32(u32::from(c) - 0xFEE0).map(|ascii| ascii.to_ascii_lowercase())
+        }
         _ => None,
     }
 }
@@ -1324,6 +1333,32 @@ pub struct TyposquatMatch {
     pub kind: TyposquatMatchKind,
 }
 
+/// Official or long-established companions whose names look like combosquats.
+/// Add a name only when the upstream project publishes it.
+fn is_known_companion(ecosystem: &str, canonical: &str) -> bool {
+    match ecosystem.to_ascii_lowercase().as_str() {
+        "npm" | "node" | "javascript" | "js" => matches!(
+            canonical,
+            "ajv-cli"
+                | "babel-cli"
+                | "babel-core"
+                | "eslint-utils"
+                | "gatsby-cli"
+                | "jasmine-core"
+                | "jest-cli"
+                | "karma-cli"
+                | "postcss-cli"
+        ),
+        "pypi" | "python" | "pip" => canonical == "pydantic-core",
+        // crates.io treats `-` and `_` as the same name.
+        "crates" | "cargo" | "rust" => matches!(
+            canonical.replace('-', "_").as_str(),
+            "serde_core" | "rayon_core" | "time_core"
+        ),
+        _ => false,
+    }
+}
+
 /// Return the popular package that `package` suspiciously resembles, if any.
 ///
 /// Exact matches (including PEP 503 normalization for Python) are never
@@ -1339,9 +1374,10 @@ pub fn find_typosquat_match(ecosystem: &str, package: &str) -> Option<TyposquatM
     let candidate = fold_confusables(&raw_candidate);
     let homoglyph_folded = candidate != raw_candidate;
 
-    if canonical_popular
-        .iter()
-        .any(|entry| entry.canonical == raw_candidate)
+    if is_known_companion(ecosystem, &raw_candidate)
+        || canonical_popular
+            .iter()
+            .any(|entry| entry.canonical == raw_candidate)
     {
         return None;
     }

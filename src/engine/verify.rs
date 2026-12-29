@@ -3,7 +3,7 @@ use crate::cache::CacheStats;
 use crate::clients::{self, RepoInspect, registries::RegistryInfo};
 use crate::config::PrivacyProfile;
 use crate::security::{
-    scrub_secrets, validate_query, validate_repo_file_path, validate_repo_slug, validate_safe_arg,
+    redact_text, validate_query, validate_repo_file_path, validate_repo_slug, validate_safe_arg,
 };
 use crate::verify::{self, VerificationInput, VerifyCheck, VerifyReport, VerifyStatus};
 use std::collections::HashSet;
@@ -16,6 +16,7 @@ use super::{
 
 impl Engine {
     pub async fn inspect(&self, params: InspectParams) -> Result<RepoInspect, EngineError> {
+        validate_safe_arg(&params.repo, &self.cfg.policy.dlp)?;
         validate_repo_slug(&params.repo).map_err(|_| {
             EngineError::Invalid(format!("invalid repository slug: {}", params.repo))
         })?;
@@ -49,7 +50,7 @@ impl Engine {
     pub async fn verify(&self, params: VerifyParams) -> Result<VerifyReport, EngineError> {
         validate_safe_arg(params.target.trim(), &self.cfg.policy.dlp)?;
         if let Some(version) = params.version.as_deref() {
-            validate_safe_arg(version.trim(), &self.cfg.policy.dlp)?;
+            crate::security::validate_version(version)?;
         }
         let requested_version = params
             .version
@@ -127,11 +128,12 @@ impl Engine {
             let github_lookup = clients::github::lookup_repo(&self.cfg, &self.cache, &slug);
             let registry_lookup = async {
                 match registry_eco_for_explicit(explicit) {
-                    Some(e) => clients::registries::lookup(
+                    Some(e) => clients::registries::lookup_for_version(
                         &self.cfg,
                         &self.cache,
                         e,
                         &package_for_prefetch,
+                        requested_version,
                     )
                     .await
                     .ok(),
@@ -154,7 +156,7 @@ impl Engine {
             match repo_result {
                 Ok(v) => v,
                 Err(e) => {
-                    tracing::warn!(error = %scrub_secrets(&e.to_string()), slug = %slug, "github repository lookup failed");
+                    tracing::warn!(error = %redact_text(&e.to_string()), slug = %slug, "github repository lookup failed");
                     repo_lookup_failed = true;
                     None
                 }
@@ -165,7 +167,7 @@ impl Engine {
                     match clients::github::lookup_repo(&self.cfg, &self.cache, slug).await {
                         Ok(v) => v,
                         Err(e) => {
-                            tracing::warn!(error = %scrub_secrets(&e.to_string()), slug = %slug, "github repository lookup failed");
+                            tracing::warn!(error = %redact_text(&e.to_string()), slug = %slug, "github repository lookup failed");
                             repo_lookup_failed = true;
                             None
                         }
@@ -205,8 +207,15 @@ impl Engine {
             matches!(kind, TargetKind::Package(_)) && resolved_repo.is_none();
 
         let (registry, eco_label, mut deps) = if needs_probe {
-            let probe =
-                |eco| clients::registries::lookup(&self.cfg, &self.cache, eco, &package_name);
+            let probe = |eco| {
+                clients::registries::lookup_for_version(
+                    &self.cfg,
+                    &self.cache,
+                    eco,
+                    &package_name,
+                    requested_version,
+                )
+            };
             let (cr, nm, py, rb, ha, hx, pb) = tokio::join!(
                 probe("crates"),
                 probe("npm"),
@@ -250,11 +259,15 @@ impl Engine {
             let deps_eco: &str = verify_deps_ecosystem(explicit, inferred);
             let registry_fut = async {
                 match registry_eco {
-                    Some(e) => {
-                        clients::registries::lookup(&self.cfg, &self.cache, e, &package_name)
-                            .await
-                            .ok()
-                    }
+                    Some(e) => clients::registries::lookup_for_version(
+                        &self.cfg,
+                        &self.cache,
+                        e,
+                        &package_name,
+                        requested_version,
+                    )
+                    .await
+                    .ok(),
                     None => None,
                 }
             };
@@ -303,7 +316,7 @@ impl Engine {
                 details = match clients::github::lookup_repo(&self.cfg, &self.cache, &slug).await {
                     Ok(v) => v,
                     Err(e) => {
-                        tracing::warn!(error = %scrub_secrets(&e.to_string()), slug = %slug, "github repository lookup failed");
+                        tracing::warn!(error = %redact_text(&e.to_string()), slug = %slug, "github repository lookup failed");
                         repo_lookup_failed = true;
                         None
                     }
@@ -328,7 +341,9 @@ impl Engine {
             resolved_repo: resolved_repo.as_deref(),
             repo: details.as_ref().map(|d| &d.summary),
             detail: details.as_ref(),
-            registry: registry.as_ref(),
+            registry: registry
+                .as_ref()
+                .filter(|r| !(r.ecosystem == "nuget" && r.exists && r.latest_version.is_none())),
             deps: deps.as_ref(),
             offline: self.cfg.privacy == PrivacyProfile::Offline,
             repo_lookup_failed,
@@ -365,7 +380,7 @@ impl Engine {
                 .as_deref()
                 .map(str::trim)
                 .filter(|v| !v.is_empty())
-                .map(|v| validate_safe_arg(v, &self.cfg.policy.dlp))
+                .map(|v| crate::security::validate_version(v).map(|()| v.to_owned()))
                 .transpose()?;
             validated.push(AuditTarget {
                 ecosystem,
@@ -387,18 +402,23 @@ impl Engine {
                 let cache = Arc::clone(&self.cache);
                 let ecosystem = target.ecosystem.clone();
                 let package = target.package.clone();
+                let version = target.version.clone();
                 let registry_semaphore = Arc::clone(&registry_semaphore);
                 registry_set.spawn(async move {
                     let _permit = registry_semaphore
                         .acquire_owned()
                         .await
                         .expect("audit registry semaphore closed");
-                    clients::registries::lookup(&cfg, &cache, &ecosystem, &package)
-                        .await
-                        .ok()
-                        .and_then(|info| {
-                            info.repo_url.as_deref().and_then(clients::github_repo_slug)
-                        })
+                    clients::registries::lookup_for_version(
+                        &cfg,
+                        &cache,
+                        &ecosystem,
+                        &package,
+                        version.as_deref(),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|info| info.repo_url.as_deref().and_then(clients::github_repo_slug))
                 });
             }
             let mut slugs = Vec::new();
@@ -426,7 +446,7 @@ impl Engine {
                     clients::github::batch_compare_repos(&self.cfg, &self.cache, &uncached_slugs)
                         .await
             {
-                tracing::warn!(error = %scrub_secrets(&e.to_string()), "github audit prefetch failed");
+                tracing::warn!(error = %redact_text(&e.to_string()), "github audit prefetch failed");
             }
         }
 

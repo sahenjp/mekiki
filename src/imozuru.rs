@@ -211,6 +211,17 @@ fn scrutinize_source(
         .unwrap_or(label);
     match ext.as_str() {
         "pdf" => forensics::scrutinize_pdf_bytes(label, bytes),
+        "png" | "jpg" | "jpeg" | "webp" | "tif" | "tiff" => {
+            forensics::scrutinize_image_bytes(label, bytes)
+        }
+        "xml" | "nxml" | "jats" => {
+            let text = String::from_utf8_lossy(bytes);
+            if forensics::jats::is_article(&text) {
+                Ok(forensics::scrutinize_jats(label, &text))
+            } else {
+                Ok(forensics::scrutinize_text(label, &text))
+            }
+        }
         "xlsx" => forensics::scrutinize_xlsx_bytes(label, bytes),
         "csv" | "tsv" => {
             let text = String::from_utf8_lossy(bytes);
@@ -252,6 +263,9 @@ fn scan_sources(topic: &Path, warnings: &mut Vec<String>) -> Vec<ArtifactScrutin
     }
     let mut files = Vec::new();
     collect_source_paths(&sources, "", 0, &mut files, warnings);
+    if files.is_empty() {
+        warnings.push("sources directory contains no files".into());
+    }
     let mut total = 0u64;
     let mut reports = Vec::new();
     for (rel, path) in files {
@@ -387,7 +401,17 @@ fn pieces_in_order(pieces: &[String], region: &str) -> bool {
         let number = starts_signed_number(piece);
         let mut at = region[pos..].find(piece.as_str()).map(|idx| pos + idx);
         while let Some(found) = at {
-            if number && after_minus(region, found) {
+            let mut before = region[..found].chars().rev();
+            let mut after = region[found + piece.len()..].chars();
+            let touches_number = |first: Option<char>, second: Option<char>| {
+                first.is_some_and(char::is_numeric)
+                    || (matches!(first, Some('.' | ',' | '．'))
+                        && second.is_some_and(char::is_numeric))
+            };
+            if (number
+                && (after_minus(region, found) || touches_number(before.next(), before.next())))
+                || (piece.ends_with(char::is_numeric) && touches_number(after.next(), after.next()))
+            {
                 let next = found + piece.len();
                 at = region[next..].find(piece.as_str()).map(|idx| next + idx);
             } else {
@@ -465,6 +489,7 @@ fn verify_quote(sources_dir: &Path, quote: &Value) -> Result<bool, String> {
 
 #[derive(Default)]
 struct QuoteAudit {
+    warnings: Vec<String>,
     checked: usize,
     matched: usize,
     mismatches: Vec<QuoteMismatch>,
@@ -491,6 +516,15 @@ fn record_quote(sources_dir: &Path, quote: &Value, location: String, audit: &mut
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
+    let text = if text.len() > 500 {
+        let mut end = 497;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...", &text[..end])
+    } else {
+        text
+    };
     match verify_quote(sources_dir, quote) {
         Ok(true) => audit.matched += 1,
         Ok(false) => audit.mismatches.push(QuoteMismatch {
@@ -518,7 +552,9 @@ fn process_quote_list(
     sources_dir: &Path,
     audit: &mut QuoteAudit,
 ) {
-    let Some(items) = quotes.and_then(Value::as_array) else {
+    let Some(quotes) = quotes else { return };
+    let Some(items) = quotes.as_array() else {
+        audit.warnings.push(format!("{location} must be an array"));
         return;
     };
     for (idx, quote) in items.iter().enumerate() {
@@ -532,7 +568,9 @@ fn process_sentences(
     sources_dir: &Path,
     audit: &mut QuoteAudit,
 ) {
-    let Some(items) = sentences.and_then(Value::as_array) else {
+    let Some(sentences) = sentences else { return };
+    let Some(items) = sentences.as_array() else {
+        audit.warnings.push(format!("{location} must be an array"));
         return;
     };
     for (idx, sentence) in items.iter().enumerate() {
@@ -547,7 +585,13 @@ fn process_sentences(
 
 fn audit_extracts(value: &Value, sources_dir: &Path, audit: &mut QuoteAudit) {
     for section in ["claims", "disagreements"] {
-        let Some(items) = value.get(section).and_then(Value::as_array) else {
+        let Some(items) = value.get(section) else {
+            continue;
+        };
+        let Some(items) = items.as_array() else {
+            audit
+                .warnings
+                .push(format!("extracts.{section} must be an array"));
             continue;
         };
         for (idx, item) in items.iter().enumerate() {
@@ -781,6 +825,7 @@ pub fn audit_imozuru_dir(dir: impl AsRef<Path>) -> Result<ImozuruAuditReport, St
             Err(e) => report.warnings.push(format!("invalid digest.json: {e}")),
         }
     }
+    report.warnings.extend(quotes.warnings);
     report.quotes_checked = quotes.checked;
     report.quotes_matched = quotes.matched;
     report.quote_mismatches = quotes.mismatches;
@@ -897,8 +942,8 @@ pub fn render_imozuru_sarif(report: &ImozuruAuditReport) -> Value {
         }
         let quote_excerpt = crate::clients::clean(&mismatch.text, 500).0;
         let fingerprint_input = format!(
-            "{}|{}|{}|{}|{}",
-            report.topic_dir, mismatch.location, mismatch.file, mismatch.line, mismatch.reason
+            "sources/{}|{}|{}|{}",
+            mismatch.file, mismatch.location, mismatch.line, mismatch.reason
         );
         let rule_index = rule_indices
             .get("imozuru_quote_mismatch")

@@ -48,7 +48,12 @@ fn earliest_published_at(body: &Value) -> Option<String> {
         .iter()
         .filter_map(|v| v.get("publishedAt").and_then(Value::as_str))
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| {
+            s.get(..4)
+                .and_then(|y| y.parse::<u16>().ok())
+                .is_some_and(|y| y > 1900)
+                && crate::scoring::parse_timestamp(s).is_some()
+        })
         .min()
         .map(|s| clean(s, 64).0)
 }
@@ -83,6 +88,35 @@ struct VersionSignalParts {
     advisories_checked: bool,
 }
 
+fn package_matches(key: &Value, system: &str, package: &str) -> bool {
+    key["system"] == system
+        && key["name"].as_str().is_some_and(|name| match system {
+            "NUGET" => name.eq_ignore_ascii_case(package),
+            "PYPI" => name.eq_ignore_ascii_case(&package.replace(['_', '.'], "-")),
+            _ => name == package,
+        })
+}
+
+fn advisory_ids(body: &Value, system: &str, package: &str, version: &str) -> Option<Vec<String>> {
+    let key = &body["versionKey"];
+    if body.get("error").is_some()
+        || !package_matches(key, system, package)
+        || key["version"] != version
+    {
+        return None;
+    }
+    let Some(keys) = body.get("advisoryKeys") else {
+        return Some(Vec::new());
+    };
+    keys.as_array()?
+        .iter()
+        .map(|key| {
+            let id = clean(key["id"].as_str()?, 128).0;
+            (!id.trim().is_empty()).then_some(id)
+        })
+        .collect()
+}
+
 async fn version_signal(
     c: &SafeHttpClient,
     system: &str,
@@ -100,17 +134,23 @@ async fn version_signal(
         c.get_json::<Value>(&dependencies_url, None),
     );
     let mut out = VersionSignalParts::default();
-    if let Ok(v) = advisories {
+    if let Ok(v) = advisories
+        && let Some(ids) = advisory_ids(&v, system, package, version)
+    {
         out.advisories_checked = true;
-        if let Some(keys) = v.get("advisoryKeys").and_then(Value::as_array) {
-            out.advisory_ids = keys
-                .iter()
-                .filter_map(|k| k.get("id").and_then(Value::as_str).map(|s| clean(s, 128).0))
-                .collect();
-            out.vuln_count = out.advisory_ids.len();
-        }
+        out.vuln_count = ids.len();
+        out.advisory_ids = ids;
     }
-    if let Ok(v) = dependencies {
+    if let Ok(v) = dependencies
+        && v["nodes"].as_array().is_some_and(|nodes| {
+            nodes.iter().any(|node| {
+                let key = &node["versionKey"];
+                node["relation"] == "SELF"
+                    && package_matches(key, system, package)
+                    && key["version"] == version
+            })
+        })
+    {
         out.transitive_deps = parse_transitive_deps(&v);
     }
     out
@@ -130,9 +170,13 @@ async fn project_scorecard(c: &SafeHttpClient, slug: &str) -> Option<ScorecardPa
         .get_json::<Value>(&format!("https://api.deps.dev/v3alpha/projects/{id}"), None)
         .await
         .ok()?;
+    let name = v.pointer("/projectKey/id")?.as_str()?;
+    if !name.eq_ignore_ascii_case(&format!("github.com/{owner}/{repo}")) {
+        return None;
+    }
     let card = v.get("scorecard")?;
     let score = card.get("overallScore").and_then(Value::as_f64);
-    let checks = card
+    let checks: Vec<_> = card
         .get("checks")
         .and_then(Value::as_array)
         .map(|checks| {
@@ -146,7 +190,7 @@ async fn project_scorecard(c: &SafeHttpClient, slug: &str) -> Option<ScorecardPa
                 .collect()
         })
         .unwrap_or_default();
-    Some((score, checks))
+    (score.is_some() || !checks.is_empty()).then_some((score, checks))
 }
 
 fn apply_scorecard(signal: &mut DepsDevSignal, scorecard: Option<ScorecardParts>) -> bool {
@@ -176,6 +220,7 @@ pub async fn signal_for_version(
     version: Option<&str>,
     repo_slug: Option<&str>,
 ) -> Result<Option<DepsDevSignal>, ClientError> {
+    let version = version.map(str::trim);
     let mut eco = ecosystem.to_ascii_lowercase();
     // deps.dev has no registry system for these ecosystems, so their cached
     // signal is the GitHub project Scorecard entry.
@@ -197,7 +242,10 @@ pub async fn signal_for_version(
     if !online(cfg.privacy) {
         return Ok(None);
     }
-    for value in [Some(package), version, repo_slug].into_iter().flatten() {
+    if let Some(v) = version {
+        crate::security::validate_version(v).map_err(|e| ClientError::Invalid(e.to_string()))?;
+    }
+    for value in [Some(package), repo_slug].into_iter().flatten() {
         check_outbound(cfg, value)?;
     }
     let c = client(cfg)?;
@@ -206,49 +254,49 @@ pub async fn signal_for_version(
         ecosystem: eco.clone(),
         ..Default::default()
     };
-    let mut found = false;
-    if let (Some(system), Some(explicit_version), Some(slug)) = (system, version, repo_slug) {
+    let package_lookup = async {
+        let system = system?;
         let url = format!(
             "https://api.deps.dev/v3alpha/systems/{system}/packages/{}",
             url_encode(package)
         );
-        let (package_body, parts, scorecard) = tokio::join!(
-            c.get_json::<Value>(&url, None),
-            version_signal(&c, system, package, explicit_version),
-            project_scorecard(&c, slug),
-        );
-        if let Ok(body) = package_body {
-            found = true;
-            out.earliest_published_at = earliest_published_at(&body);
-        }
-        found |= parts.advisories_checked || parts.transitive_deps.is_some();
-        apply_version_parts(&mut out, parts);
-        found |= apply_scorecard(&mut out, scorecard);
-    } else {
-        if let Some(system) = system {
-            let url = format!(
-                "https://api.deps.dev/v3alpha/systems/{system}/packages/{}",
-                url_encode(package)
-            );
-            if let Ok(body) = c.get_json::<Value>(&url, None).await {
-                found = true;
-                out.earliest_published_at = earliest_published_at(&body);
-                let selected = version
-                    .map(str::to_owned)
-                    .or_else(|| default_version(&body));
-                if let Some(version) = selected {
-                    let parts = version_signal(&c, system, package, &version).await;
-                    apply_version_parts(&mut out, parts);
-                }
-            }
-        }
-        if let Some(slug) = repo_slug {
-            let scorecard = project_scorecard(&c, slug).await;
-            found |= apply_scorecard(&mut out, scorecard);
+        Some(c.get_json::<Value>(&url, None).await)
+    };
+    let version_lookup = async { Some(version_signal(&c, system?, package, version?).await) };
+    let scorecard_lookup = async { project_scorecard(&c, repo_slug?).await };
+    let (package_response, mut parts, scorecard) =
+        tokio::join!(package_lookup, version_lookup, scorecard_lookup);
+    let confirmed_miss = matches!(&package_response, Some(Err(e)) if e.is_not_found());
+    if let (Some(system), Some(Ok(body))) = (system, package_response)
+        && body.get("error").is_none()
+        && package_matches(&body["packageKey"], system, package)
+    {
+        out.earliest_published_at = earliest_published_at(&body);
+        if version.is_none()
+            && let Some(selected) = default_version(&body)
+            && crate::security::validate_version(&selected).is_ok()
+        {
+            parts = Some(version_signal(&c, system, package, &selected).await);
         }
     }
+    if let Some(parts) = parts {
+        apply_version_parts(&mut out, parts);
+    }
+    let found = apply_scorecard(&mut out, scorecard)
+        || out.earliest_published_at.is_some()
+        || out.advisories_checked
+        || out.transitive_deps.is_some();
     let result = found.then_some(out);
-    cache_json(cache, &key, "depsdev", &result, 86400, None)?;
+    if let Some(signal) = &result {
+        let ttl = if system.is_some() && !signal.advisories_checked {
+            300
+        } else {
+            86400
+        };
+        cache_json(cache, &key, "depsdev", &result, ttl, None)?;
+    } else if confirmed_miss && repo_slug.is_none() && version.is_none() {
+        cache_json(cache, &key, "depsdev", &result, 300, None)?;
+    }
     Ok(result)
 }
 
@@ -296,4 +344,17 @@ mod tests {
             Some("2019-02-03T10:20:30Z")
         );
     }
+}
+
+#[test]
+fn advisory_evidence_requires_matching_version_and_valid_envelope() {
+    let mut body = serde_json::json!({"versionKey":{"system":"NPM","name":"lib","version":"1.0"}});
+    let parse = |v: &Value| advisory_ids(v, "NPM", "lib", "1.0");
+    assert_eq!(parse(&body), Some(vec![]));
+    assert!(parse(&Value::Null).is_none());
+    body["advisoryKeys"] = serde_json::json!([{}]);
+    assert!(parse(&body).is_none());
+    body["advisoryKeys"] = serde_json::json!([]);
+    body["versionKey"]["version"] = "2.0".into();
+    assert!(parse(&body).is_none());
 }

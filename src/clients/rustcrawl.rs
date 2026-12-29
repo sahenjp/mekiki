@@ -31,7 +31,8 @@ fn is_public_ip(ip: std::net::IpAddr) -> bool {
         std::net::IpAddr::V4(v4) => {
             let octets = v4.octets();
             let carrier_grade_nat = octets[0] == 100 && (64..128).contains(&octets[1]);
-            !(v4.is_private()
+            !(octets[0] == 0
+                || v4.is_private()
                 || v4.is_loopback()
                 || v4.is_link_local()
                 || v4.is_unspecified()
@@ -45,7 +46,8 @@ fn is_public_ip(ip: std::net::IpAddr) -> bool {
                 return is_public_ip(std::net::IpAddr::V4(mapped));
             }
             let segments = v6.segments();
-            !(v6.is_loopback()
+            !(segments[..6] == [0x64, 0xff9b, 0, 0, 0, 0]
+                || v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
                 || (segments[0] & 0xfe00) == 0xfc00
@@ -77,6 +79,7 @@ pub fn crawl_target_ok(raw: &str) -> bool {
     let host = host
         .trim_start_matches('[')
         .trim_end_matches(']')
+        .trim_end_matches('.')
         .to_ascii_lowercase();
     if host.is_empty() {
         return false;
@@ -94,7 +97,7 @@ pub fn crawl_target_ok(raw: &str) -> bool {
 /// a privacy profile that still permits network use are both required.
 fn crawler_base(cfg: &RuntimeConfig) -> Option<&str> {
     let base = cfg.crawl_url.as_deref()?.trim().trim_end_matches('/');
-    if base.is_empty() {
+    if !companion_allowed(base) {
         return None;
     }
     matches!(
@@ -139,7 +142,11 @@ fn first_hash(body: &Value, keys: &[&str]) -> Option<String> {
         body.get(*key)
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|value| !value.is_empty() && value.len() <= HASH_MAX)
+            .filter(|value| {
+                !value.is_empty()
+                    && value.len() <= HASH_MAX
+                    && value.bytes().all(|b| b.is_ascii_hexdigit())
+            })
             .map(str::to_owned)
     })
 }
@@ -210,6 +217,14 @@ pub fn parse_crawl_response(requested_url: &str, body: &Value, max_bytes: usize)
     }
 }
 
+fn crawl_key(base: &str, target: &str, cap: usize) -> String {
+    format!(
+        "crawl:{:?}:{:?}:{cap}",
+        normalized_url(base.trim_end_matches('/')),
+        normalized_url(target)
+    )
+}
+
 pub async fn fetch_page(
     cfg: &RuntimeConfig,
     cache: &Cache,
@@ -218,7 +233,7 @@ pub async fn fetch_page(
 ) -> Result<Option<CrawlDocument>, ClientError> {
     let target = target_url.trim();
     let cap = max_bytes.clamp(MIN_CRAWL_BYTES, MAX_CRAWL_BYTES);
-    let key = format!("crawl:{}:{cap}", target.to_ascii_lowercase());
+    let key = crawl_key(cfg.crawl_url.as_deref().unwrap_or_default(), target, cap);
     // Warm entries must keep working in offline mode.
     if let Some(cached) = parse_cached::<CrawlDocument>(cache, &key)? {
         return Ok(Some(cached));
@@ -231,6 +246,7 @@ pub async fn fetch_page(
             "crawl target must be a public http(s) URL".to_owned(),
         ));
     }
+    check_outbound(cfg, target)?;
     let client = client(cfg)?;
     let body = serde_json::json!({
         "url": target,
@@ -371,4 +387,27 @@ mod tests {
         assert!(!crawl_target_ok("https://example.org/a b"));
         assert!(!crawl_target_ok(""));
     }
+}
+
+#[test]
+fn cache_identity_and_crawl_boundaries() {
+    for url in [
+        "http://localhost.",
+        "http://metadata.google.internal.",
+        "http://0.1.2.3",
+        "http://[64:ff9b::7f00:1]",
+    ] {
+        assert!(!crawl_target_ok(url), "{url}");
+    }
+    let key = |base, url| crawl_key(base, url, 1024);
+    let base = "http://localhost:9000";
+    let original = key(base, "https://EXAMPLE.org/Guide?Q=Test");
+    assert_eq!(original, key(base, "https://example.org/Guide?Q=Test"));
+    assert_ne!(original, key(base, "https://example.org/guide?Q=Test"));
+    assert_ne!(original, key(base, "https://example.org/Guide?Q=test"));
+    assert_ne!(
+        original,
+        key("http://localhost:9001", "https://example.org/Guide?Q=Test")
+    );
+    assert!(first_hash(&serde_json::json!({"xxh64":"z123"}), &["xxh64"]).is_none());
 }

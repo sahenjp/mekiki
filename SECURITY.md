@@ -13,17 +13,17 @@ Versions follow CalVer (`YYYY.M.PATCH`, for example `2026.12.4`). Security fixes
 
 ## Seven layers
 
-1. **Outbound DLP** blocks secrets, tokens, local paths, emails, and private IPs. Queries are limited to 200 characters. Repository slugs require strict `owner/repo` validation. Requests use a hardcoded host allowlist, disable redirects, and scope GitHub authentication to `api.github.com`.
+1. **Outbound DLP** blocks secrets, tokens, local paths, emails, and private IPs. The default query limit is 200 characters. Policy can set it to 1 through 8,192. Repository slugs require strict `owner/repo` validation. Public API requests use a hardcoded host allowlist, disable redirects and scope GitHub authentication to `api.github.com`.
 2. **Inbound prompt-injection sanitization** (`src/security/prompt_guard.rs` and `src/security/sanitize.rs`) scans raw untrusted text before stripping obfuscation layers, so hidden directives inside HTML comments, CSS-hidden HTML blocks, ANSI/OSC escapes, Unicode Tag Block smuggling (`U+E0000..U+E007F`), bidi controls, homoglyphs/fullwidth ASCII, and Base64 blobs are detected and reported as structured findings (EN and JP rules). HTML comments, `script`/`style`/`iframe`/`object`/`embed`/`svg`/`template`/`noscript`/`form` blocks, hidden HTML elements, ANSI escapes, invisible Unicode, and Markdown image beacons (plus dangerous `javascript:`/`data:`/`vbscript:` reference links) are stripped, and override-like text is quarantined with `prompt_injection_suspected`.
 3. **Agent skill supply-chain scanning** (`src/skill_scan.rs`) inspects `SKILL.md` frontmatter (with elevated severity for always-loaded descriptions), helper scripts (`.py`, `.sh`, `.js`, `.ts`, `.ps1`, `.rb`, `.pl`), unexpected dotfiles/binaries, offline install-command typosquatting, and deterministic SHA-256 pinning digests without executing code. `mekiki scan-skill <path>` refuses symlinks and enforces file count, depth, and byte caps; the MCP tool `oss_scan_skill` accepts inline content only and makes zero network or filesystem calls.
-4. **Strict read-only operation** permits no arbitrary file reads or writes, shell execution, or automatic package installation. Tokens are never written to caches, logs, or reports.
-5. **Localhost daemon hardening** binds to `127.0.0.1`, checks the `Host` header against an allowlist, rejects every browser `Origin`, uses a per-install Bearer token with `0600` permissions, and exits after `--idle-timeout`.
-6. **Privacy profiles** provide `strict`, `self-hosted`, `standard`, and `offline` modes.
+4. **Read-only tools** cannot execute a shell or install packages. The local cache hashes keys and scrubs payloads. On Unix the managed `mekiki` cache directory uses `0700` and database files use `0600`. SQLite opens the database with `SQLITE_OPEN_NOFOLLOW`. Existing custom parent directories keep their permissions.
+5. **Localhost daemon hardening** binds to `127.0.0.1`, checks the `Host` header against an allowlist, rejects every browser `Origin`, and exits after `--idle-timeout`. The `/mcp` endpoint requires a per-install Bearer token (mode `0600` on Unix) and limits requests to 1 MiB and batches to 32 items. The `/healthz` probe requires no token.
+6. **Privacy profiles** include `strict`, `self-hosted`, `standard` and `offline`. Unset or blank `MEKIKI_PRIVACY` selects `standard`. An unknown nonblank or non-UTF-8 value fails configuration.
 7. **Formal verification of core invariants** (`formal/MekikiProofs/`) machine-checks the properties the security controls rely on: that privacy profiles form a total order and a per-call override can only tighten, that the severity lattice never lets a report look better than its worst check, and that the GRIM consistency predicate is sound. See [Formal verification of core invariants](#formal-verification-of-core-invariants).
 
 ## Allowlisted hosts
 
-There is one allowlist, in `HOSTS` in `src/security/net.rs`. Every outbound request must match an entry; anything else fails closed. The list is grouped by purpose.
+For direct public API calls, `SafeHttpClient` requires HTTPS on port 443 and a host in `HOSTS` in `src/security/net.rs`. It disables redirects and caps responses at 4 MiB. Configured companion origins and CLI release downloads have separate rules below.
 
 | Purpose | Hosts |
 | --- | --- |
@@ -45,26 +45,36 @@ Two optional self-hosted services, RustXNG (metasearch) and RustCrawl (extractio
 
 The rules are enforced in the client, not in documentation:
 
-- An unset variable means the origin does not exist for that process. Nothing is contacted, and no public fallback instance is used when the local service is down; an unreachable companion becomes a `warnings` entry.
-- Only loopback hosts are accepted. A public host, a non-HTTP scheme, or a URL carrying embedded credentials is rejected rather than normalized.
+- Without a configured origin, the companion is disabled. The CLI also accepts `--search-url` and `--crawl-url`. Unreachable companions have no public fallback instance.
+- The scheme, loopback host and effective port must match a configured HTTP(S) origin. Credentials in the URL are rejected. A separate client uses `.no_proxy()` to bypass system proxies and disables redirects.
 - The privacy profile gates the variables. `strict` and `offline` never use either origin, even when configured; `self-hosted` and `standard` do. A per-call MCP `privacy` argument can only tighten the configured profile, so no caller can re-enable a companion the profile disabled.
-- These origins are additive, not a relaxation: they do not permit any other host, and request bodies still pass the DLP check.
+- The companion receives the search terms or target URL. RustCrawl resolves hostnames and controls its own egress. Configure its DNS and network restrictions accordingly.
 - Neither URL is an MCP tool argument. A remote caller cannot redirect search or extraction traffic.
 - Extracted Markdown and search snippets are untrusted text and pass through the same inbound sanitizer as any other upstream body, with extraction output capped so a single response cannot dominate a report or a cache entry.
 
 Configuration and verification steps are in [docs/RUSTXNG_RUSTCRAWL.md](docs/RUSTXNG_RUSTCRAWL.md).
 
-## Offline artifact scrutiny
+## Artifact scrutiny
 
-`mekiki scrutinize` and the MCP tool `oss_scrutinize_artifact` examine quantitative artifacts (stats blocks, XLSX workbooks, PDFs, code, LLM output) by recomputing what they report. The analysis is deterministic and offline.
+`oss_scrutinize_artifact` is offline (`openWorldHint: false`). It accepts inline `content` up to 700 KiB, including the encoded bytes for `kind` values `image_base64`, `pdf_base64` and `xlsx_base64`. Labels cannot specify paths. The tool neither fetches URLs nor executes embedded instructions.
 
-- Over MCP the tool sets `openWorldHint: false` and accepts inline content (`artifact_content`) or a URL (`artifact_url`). It never reads a filesystem path, so the read-only surface gains no local file capability. On the CLI, path input is ordinary process behavior and refuses symlinks.
-- A URL is admitted only if it already passes the outbound allowlist and the active privacy profile. The extractor cannot widen either.
-- Decompression is bounded. PDF stream expansion, archive members, and worksheet expansion all carry size and count caps, so a crafted document cannot be used to exhaust memory or CPU. When a cap applies the report records it rather than silently truncating.
-- Every artifact is digested with SHA-256 over the exact bytes examined, and that digest is the SARIF `partialFingerprints.artifact` value, so a finding stays pinned to the bytes that produced it.
-- A scrutiny profile may narrow the findings but never hides that it did: suppressed rules are counted in the report, and a suppressed high-severity finding cannot produce `Pass`.
-- No forensic family makes a network call, consumes wall-clock time, or depends on hash iteration order, so the same bytes always produce the same report.
-- Extracted instructions inside LLM output are reported as findings. They are never followed.
+The CLI reads regular files up to 16 MiB and refuses symlinks. Generic directory scans run offline. Imozuru topic directories can trigger identifier lookups unless privacy is `offline`. CLI URL scrutiny (`mekiki scrutinize https://example.org/article`) forwards a screened public HTTP(S) target to the configured RustCrawl service. Screening applies outbound DLP and rejects credentials, `localhost`, names ending in `.localhost` or `.internal`, and private or loopback IP literals. Only the extracted text is scrutinized. The CLI can also read a local GENCODE transcript FASTA for one JATS article.
+
+### Resource limits
+
+- Generic directory traversal selects up to 2,000 files through depth 6. Review `files_skipped` for coverage gaps.
+- PDF parsing limits nesting to 64, objects to 100,000, decoded content to 32 MiB and rectangle coverage tests to 5 million. An encrypted PDF can leave content unexamined.
+- Raster analysis requires sides of 48 to 20,000 pixels and at most 16,777,216 pixels. PDF extraction considers up to 200 images per document. Comparison uses at most 400 figures per batch and limits keypoints and candidate regions.
+- JATS tables have a 16 MiB shared grid budget, at most 5,000 rows and 200 columns per table, and spans capped at 100. Reagent collection limits context to 16 MiB and 20,000 rows. GENCODE limits individual lines and sequences to 64 MiB each.
+- XLSX limits include 4,096 archive entries, 16 MiB of expanded archive data and a 50:1 compression ratio for entries larger than 4 KiB. Pairwise numeric comparisons cover up to 256 columns.
+
+These bounds limit individual operations. Check parsing errors, incomplete-analysis findings and skips before relying on a report. SARIF uses `partialFingerprints["mekikiForensic/v1"]` to hash finding details and their origin. The [schema](docs/SCHEMA.md) specifies the inputs for artifacts, directory files and Imozuru quote mismatches.
+
+### Scrutiny profiles
+
+`general` retains all findings. `paper` suppresses only `secret_exposure`. `supply-chain` keeps prompt injection, exposed secrets, selected PDF active content and hidden text, encrypted PDF warnings, incomplete or truncated JATS checks and missing XLSX worksheet findings. This filter applies after analysis. It can omit scientific and resource-limit findings.
+
+`suppressed_findings` counts dropped entries by rule ID and is omitted when empty. The score is recomputed from retained findings. A previous `Warn` or `Fail` verdict, or suppression of any finding at `Low` or above, sets a floor of `Warn` even when no findings remain. The CLI severity threshold checks retained findings. An Imozuru quote mismatch independently triggers exit 2.
 
 ## Formal verification of core invariants
 
@@ -72,16 +82,16 @@ Configuration and verification steps are in [docs/RUSTXNG_RUSTCRAWL.md](docs/RUS
 
 | Module | Invariant |
 | --- | --- |
-| `PrivacyLattice.lean` | Privacy profiles form a total order and a per-call override can only move toward more privacy, never less |
-| `VerifyLattice.lean` | `Pass < Warn < Fail` is a total order and the report status is the least upper bound of its checks |
-| `GrimSoundness.lean` | The GRIM consistency predicate is sound, which is what licenses reporting a mismatch as an inconsistency rather than a guess |
-| `ClosureAndBounds.lean` | Bounds and closure of the score and risk aggregates, including 0..100 saturation |
+| `PrivacyLattice.lean` | Total privacy order and monotonic tightening. The effective profile cannot relax either input |
+| `VerifyLattice.lean` | Total order `Pass < Warn < Fail`, worst status as join, and a profile floor of `Warn` for suppressed high severity while preserving a retained `Fail` |
+| `GrimSoundness.lean` | Soundness and completeness of GRIM for integer totals under the modeled rounding bounds |
+| `ClosureAndBounds.lean` | Fixed-`k` percentage closure, ordered signed intervals for nonnegative half-widths, monotone natural-number clamping at 100, and Hamming distance symmetry and zero self-distance |
 
-The proofs document the reasoning; the Rust code remains the executable authority. They are a cross-check, not a replacement for the tests that run against the real binary.
+These are proofs about Lean models. Floating-point weighted scoring, GRIMMER, the full closure heuristics and figure reuse are covered by Rust tests and remain outside the Lean proofs.
 
 ## TLS trust roots
 
-All HTTPS requests use rustls with both the built-in WebPKI root set and the operating system's native certificate store (`SSL_CERT_FILE` is respected on Unix). A custom CA bundle can be pinned with `--ca-bundle` or `MEKIKI_CA_BUNDLE`, pointing at a PEM file (capped at 2 MiB; empty or invalid bundles are rejected) that is added as additional root certificates for every outbound client, including `mekiki update` downloads. This is a local configuration knob only: it is never exposed as an MCP tool argument, so the read-only MCP surface gains no filesystem or trust-store capability.
+All HTTPS requests use rustls with both the built-in WebPKI root set and the operating system's native certificate store (`SSL_CERT_FILE` is respected on Unix). A custom CA bundle can be added with `--ca-bundle` or `MEKIKI_CA_BUNDLE`, pointing at a PEM file (capped at 2 MiB; empty or invalid bundles are rejected) that is added as additional root certificates for every outbound client, including `mekiki update` downloads. This is a local configuration knob only: it is never exposed as an MCP tool argument, so the read-only MCP surface gains no filesystem or trust-store capability.
 
 ## Hook trusted registries and local policy
 
@@ -97,11 +107,11 @@ The daemon stores its token at `~/.config/mekiki/daemon.token` on Linux and othe
 
 ## Self-update and agent-facing surfaces
 
-`mekiki update` is CLI-only. `--check` reports the latest available release and `--yes` downloads and applies it, but only after the downloaded binary is verified against the release's SHA-256 checksum. There is no update path over MCP, so no remote caller can ever trigger a binary replacement.
+`mekiki update` is CLI-only. Release metadata uses `SafeHttpClient`. For `--yes`, a dedicated HTTPS-only client downloads the archive and `SHA256SUMS.txt` from GitHub. It rejects redirects once the previous URL count reaches five and restricts destinations to `github.com`, `objects.githubusercontent.com` and `release-assets.githubusercontent.com`. Downloads are capped at 32 MiB each. The archive SHA-256 must match the published entry before extraction. The tar stream has a 64 MiB decompression budget. Only a verified update can replace the executable. MCP cannot initiate an update.
 
-The MCP server sends `instructions` on `initialize` and marks all eleven tools with read-only `annotations` (`readOnlyHint`) in `tools/list`, so agent harnesses can enforce least privilege. The tools that accept inline content and never fetch on the caller's behalf (`oss_audit`, `oss_scan_skill`, `oss_scrutinize_artifact`, `oss_verify_paper`, `oss_verify_model`, `oss_verify_advisory`) additionally set `openWorldHint: false`. Verification reports carry a `recommended_action` field that is a total function of the status (`install`, `review_warnings`, or `reject`). It is advisory text for the calling agent; mekiki never acts on it itself.
+The MCP server sends workflow `instructions` on `initialize`. All eleven tools set `readOnlyHint: true`. Only `oss_scan_skill` and `oss_scrutinize_artifact` set `openWorldHint: false`. The other tools can contact upstreams, including registry checks during inline audits. A verification report's `recommended_action` is advisory.
 
-`discover` and `oss_discover` search GitHub, the official registry search endpoints, and Hacker News in parallel. Registry search traffic is subject to the same host allowlist, DLP, and sanitization controls as every other request. An optional self-hosted search backend (`MEKIKI_SEARCH_URL`) adds web, community, and academic results but is never required. The Python bridge supports the `audit` subcommand in both daemon and CLI fallback modes, inheriting the same token and localhost rules.
+`discover` and `oss_discover` search GitHub, the official registry search endpoints, and Hacker News in parallel. Registry search traffic is subject to the same host allowlist, DLP, and sanitization controls as every other request. An optional self-hosted search backend (`MEKIKI_SEARCH_URL`) adds web, community, and academic results but is never required. The Python bridge sends daemon requests without proxies or redirects. It accepts only local daemon hosts unless `MEKIKI_ALLOW_REMOTE_DAEMON=1` is set. It runs `audit` and `scrutinize` through the CLI so paths stay local.
 
 ## Residual limits
 

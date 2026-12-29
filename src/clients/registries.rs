@@ -30,12 +30,7 @@ fn clean_opt(value: Option<&str>, max: usize) -> Option<String> {
 }
 
 fn http_not_found(err: &ClientError) -> bool {
-    match err {
-        ClientError::Network(crate::security::net::NetError::Request(m)) => {
-            m.split_whitespace().take(2).eq(["HTTP", "404"])
-        }
-        _ => false,
-    }
+    matches!(err, ClientError::Network(e) if e.is_not_found())
 }
 
 fn normalize_ecosystem(ecosystem: &str) -> Result<&'static str, ClientError> {
@@ -334,22 +329,32 @@ fn parse_nuget_deprecation(deprecation: Option<&Value>) -> Option<String> {
     }
 }
 
-fn parse_nuget_response(package: &str, v: &Value) -> RegistryInfo {
+fn parse_nuget_response(package: &str, v: &Value, version: Option<&str>) -> RegistryInfo {
     let entries = nuget_catalog_entries(v);
     let created_at = oldest_timestamp(entries.iter().map(|entry| {
-        entry
-            .get("catalogEntry")
-            .and_then(|c| c.get("published"))
-            .and_then(Value::as_str)
+        let catalog = entry.get("catalogEntry")?;
+        if catalog.get("listed").and_then(Value::as_bool) == Some(false)
+            || entry.get("listed").and_then(Value::as_bool) == Some(false)
+        {
+            return None;
+        }
+        let published = catalog.get("published")?.as_str()?;
+        (published.get(..4)?.parse::<u16>().ok()? > 1900
+            && crate::scoring::parse_timestamp(published).is_some())
+        .then_some(published)
     }));
     let selected = entries
         .into_iter()
+        .filter(|entry| {
+            !nuget_version_of(entry).is_empty()
+                && version.is_none_or(|v| v == nuget_version_of(entry))
+        })
         .max_by(|a, b| compare_versions(nuget_version_of(a), nuget_version_of(b)));
     let catalog = selected.and_then(|entry| entry.get("catalogEntry"));
     RegistryInfo {
         ecosystem: "nuget".into(),
         package: package.to_owned(),
-        exists: catalog.is_some(),
+        exists: catalog.is_some() || v["items"].as_array().is_some_and(|pages| !pages.is_empty()),
         latest_version: catalog
             .and_then(|c| clean_opt(c.get("version").and_then(Value::as_str), 128)),
         created_at: clean_opt(created_at.as_deref(), 64),
@@ -365,14 +370,118 @@ fn parse_nuget_response(package: &str, v: &Value) -> RegistryInfo {
     }
 }
 
-async fn nuget_lookup(c: &SafeHttpClient, package: &str) -> Result<RegistryInfo, ClientError> {
+fn nuget_page_url(page: &Value, prefix: &str) -> Option<String> {
+    if page["items"].is_array() {
+        return None;
+    }
+    let url = page["@id"].as_str()?;
+    let suffix = url.strip_prefix(prefix)?;
+    (suffix.starts_with("page/")
+        && suffix.ends_with(".json")
+        && !suffix.contains("..")
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._+/".contains(&b)))
+    .then(|| url.to_owned())
+}
+
+fn nuget_pages(index: &Value, prefix: &str) -> Vec<(usize, String)> {
+    let Some(pages) = index["items"].as_array() else {
+        return vec![];
+    };
+    // Prefer the newest and oldest pages when the history exceeds the budget.
+    let mut external = pages
+        .iter()
+        .enumerate()
+        .filter_map(|(i, page)| nuget_page_url(page, prefix).map(|url| (i, url)));
+    external
+        .next_back()
+        .into_iter()
+        .chain(external)
+        .take(8)
+        .collect()
+}
+
+async fn nuget_lookup(
+    c: &SafeHttpClient,
+    package: &str,
+    version: Option<&str>,
+) -> Result<RegistryInfo, ClientError> {
     let lower = package.to_ascii_lowercase();
     let url = format!(
         "https://api.nuget.org/v3/registration5-semver1/{}/index.json",
         url_encode(&lower)
     );
-    let v = c.get_json::<Value>(&url, None).await?;
-    Ok(parse_nuget_response(package, &v))
+    let index = c.get_json::<Value>(&url, None).await?;
+    resolve_nuget_pages(
+        c,
+        package,
+        version,
+        index,
+        url.trim_end_matches("index.json"),
+    )
+    .await
+}
+
+async fn resolve_nuget_pages(
+    c: &SafeHttpClient,
+    package: &str,
+    version: Option<&str>,
+    mut index: Value,
+    prefix: &str,
+) -> Result<RegistryInfo, ClientError> {
+    let mut external = nuget_pages(&index, prefix);
+    if let Some(pin) = version
+        && let Some((idx, page)) = index["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .find(|(_, p)| {
+                p["lower"]
+                    .as_str()
+                    .is_some_and(|v| compare_versions(v, pin) != Ordering::Greater)
+                    && p["upper"]
+                        .as_str()
+                        .is_some_and(|v| compare_versions(v, pin) != Ordering::Less)
+            })
+        && !external.iter().any(|(i, _)| *i == idx)
+        && let Some(url) = nuget_page_url(page, prefix)
+    {
+        external.truncate(7);
+        external.push((idx, url));
+    }
+    for (i, url) in external {
+        if let Ok(mut page) = c.get_json::<Value>(&url, None).await
+            && page["items"].is_array()
+        {
+            index["items"][i]["items"] = page["items"].take();
+        }
+    }
+    let pages = index["items"]
+        .as_array()
+        .filter(|pages| !pages.is_empty())
+        .ok_or_else(|| ClientError::Decode("empty NuGet registration".into()))?;
+    let unresolved = |page: &Value| {
+        !page["items"].as_array().is_some_and(|v| !v.is_empty())
+            && page.get("catalogEntry").is_none()
+    };
+    let mut info = parse_nuget_response(package, &index, version);
+    if pages.first().is_some_and(unresolved) {
+        info.created_at = None;
+    }
+    if (version.is_some() && info.latest_version.is_none())
+        || (version.is_none() && pages.last().is_some_and(unresolved))
+    {
+        return Ok(RegistryInfo {
+            exists: true,
+            fetch_attempted: true,
+            package: package.into(),
+            ecosystem: "nuget".into(),
+            ..Default::default()
+        });
+    }
+    Ok(info)
 }
 
 fn parse_crates_response(package: &str, v: &Value) -> RegistryInfo {
@@ -703,7 +812,7 @@ fn parse_rubygems_response(package: &str, v: &Value, versions: Option<&Value>) -
             64,
         ),
         downloads_total: v.get("downloads").and_then(Value::as_u64),
-        downloads_recent: v.get("version_downloads").and_then(Value::as_u64),
+        downloads_recent: None,
         repo_url,
         license: clean_opt(
             (!license_raw.is_empty()).then_some(license_raw.as_str()),
@@ -926,12 +1035,7 @@ fn parse_pub_response(package: &str, body: &Value) -> RegistryInfo {
             .flatten()
             .map(|v| v.get("published").and_then(Value::as_str)),
     );
-    info.created_at = clean_opt(
-        earliest
-            .as_deref()
-            .or_else(|| body.pointer("/latest/published")?.as_str()),
-        64,
-    );
+    info.created_at = clean_opt(earliest.as_deref(), 64);
     info.repo_url = clean_opt(
         ["repository", "homepage"]
             .iter()
@@ -1207,10 +1311,113 @@ pub async fn lookup(
     ecosystem: &str,
     package: &str,
 ) -> Result<RegistryInfo, ClientError> {
+    lookup_for_version(cfg, cache, ecosystem, package, None).await
+}
+
+async fn pinned_lookup(
+    c: &SafeHttpClient,
+    eco: &str,
+    package: &str,
+    version: &str,
+) -> Result<RegistryInfo, ClientError> {
+    let name = url_encode(package);
+    let pin = url_encode(version);
+    let url = match eco {
+        "npm" => format!("https://registry.npmjs.org/{name}/{pin}"),
+        "crates" => format!("https://crates.io/api/v1/crates/{name}/{pin}"),
+        "pypi" => format!("https://pypi.org/pypi/{name}/{pin}/json"),
+        "rubygems" => format!("https://rubygems.org/api/v2/rubygems/{name}/versions/{pin}.json"),
+        "go" => format!(
+            "https://proxy.golang.org/{}/@v/{pin}.info",
+            go_module_escape(package)
+        ),
+        "nuget" => return nuget_lookup(c, package, Some(version)).await,
+        _ => return Err(ClientError::Decode("version metadata unavailable".into())),
+    };
+    let body = c.get_json::<Value>(&url, None).await?;
+    parse_pinned_response(eco, package, version, &body)
+}
+
+fn parse_pinned_response(
+    eco: &str,
+    package: &str,
+    version: &str,
+    body: &Value,
+) -> Result<RegistryInfo, ClientError> {
+    let (identity, release) = match eco {
+        "npm" | "rubygems" => (&body["name"], &body["version"]),
+        "pypi" => (&body["info"]["name"], &body["info"]["version"]),
+        "crates" => (&body["version"]["crate"], &body["version"]["num"]),
+        "go" => (&Value::Null, &body["Version"]),
+        _ => return Err(ClientError::Decode("unsupported registry response".into())),
+    };
+    let matches_name = |name: &str| match eco {
+        "pypi" => name
+            .replace(['_', '.'], "-")
+            .eq_ignore_ascii_case(&package.replace(['_', '.'], "-")),
+        _ => name == package,
+    };
+    if body.get("error").is_some()
+        || release.as_str() != Some(version)
+        || (eco != "go" && !identity.as_str().is_some_and(matches_name))
+    {
+        return Err(ClientError::Decode(
+            "registry release identity mismatch".into(),
+        ));
+    }
+    let info = match eco {
+        "npm" => parse_npm_latest(package, body, None),
+        "pypi" => {
+            let mut info = parse_pypi_response(package, body);
+            if body["info"]["yanked"] == true {
+                info.deprecated_or_yanked = Some("version yanked".into());
+            }
+            info
+        }
+        "rubygems" => parse_rubygems_response(package, body, None),
+        "go" => parse_go_response(package, body),
+        "crates" => {
+            let v = &body["version"];
+            RegistryInfo {
+                ecosystem: eco.into(),
+                package: package.into(),
+                exists: true,
+                fetch_attempted: true,
+                latest_version: clean_opt(v["num"].as_str(), 128),
+                license: clean_opt(v["license"].as_str(), 512),
+                repo_url: clean_opt(v["repository"].as_str(), 2048),
+                deprecated_or_yanked: (v["yanked"] == true).then(|| "crate version yanked".into()),
+                ..Default::default()
+            }
+        }
+        _ => unreachable!(),
+    };
+    Ok(info)
+}
+
+pub async fn lookup_for_version(
+    cfg: &RuntimeConfig,
+    cache: &Cache,
+    ecosystem: &str,
+    package: &str,
+    version: Option<&str>,
+) -> Result<RegistryInfo, ClientError> {
     let eco = normalize_ecosystem(ecosystem)?;
     validate_segments(package)?;
-    let key = format!("registry:{eco}:{package}");
-    if let Some(v) = parse_cached(cache, &key)? {
+    let version = version.map(str::trim);
+    let key = if let Some(v) = version {
+        crate::security::validate_version(v).map_err(|e| ClientError::Invalid(e.to_string()))?;
+        format!("registry-version:{eco}:{package}@{v}")
+    } else {
+        format!("registry:{eco}:{package}")
+    };
+    if let Some(v) = parse_cached::<RegistryInfo>(cache, &key)?
+        && version.is_none_or(|pin| {
+            v.package == package
+                && v.ecosystem == eco
+                && (!v.exists || v.latest_version.as_deref() == Some(pin))
+        })
+    {
         return Ok(v);
     }
     if !online(cfg.privacy) {
@@ -1222,29 +1429,35 @@ pub async fn lookup(
     }
     check_outbound(cfg, package)?;
     let c = client(cfg)?;
-    let result = match eco {
-        "crates" => crates_lookup(&c, package).await,
-        "npm" => npm_lookup(&c, package).await,
-        "pypi" => pypi_lookup(&c, package).await,
-        "rubygems" => rubygems_lookup(&c, package).await,
-        "go" => go_lookup(&c, package).await,
-        "packagist" => packagist_lookup(&c, package).await,
-        "nuget" => nuget_lookup(&c, package).await,
-        "hackage" => hackage_lookup(&c, package).await,
-        "maven" => maven_lookup(&c, package).await,
-        "hex" | "pub" | "conan" | "vcpkg" | "opam" => index_lookup(&c, eco, package).await,
-        other => {
-            return Ok(RegistryInfo {
-                ecosystem: other.to_owned(),
-                package: package.to_owned(),
-                fetch_attempted: false,
-                ..Default::default()
-            });
+    let result = if let Some(pin) = version {
+        pinned_lookup(&c, eco, package, pin).await
+    } else {
+        match eco {
+            "crates" => crates_lookup(&c, package).await,
+            "npm" => npm_lookup(&c, package).await,
+            "pypi" => pypi_lookup(&c, package).await,
+            "rubygems" => rubygems_lookup(&c, package).await,
+            "go" => go_lookup(&c, package).await,
+            "packagist" => packagist_lookup(&c, package).await,
+            "nuget" => nuget_lookup(&c, package, None).await,
+            "hackage" => hackage_lookup(&c, package).await,
+            "maven" => maven_lookup(&c, package).await,
+            "hex" | "pub" | "conan" | "vcpkg" | "opam" => index_lookup(&c, eco, package).await,
+            other => {
+                return Ok(RegistryInfo {
+                    ecosystem: other.to_owned(),
+                    package: package.to_owned(),
+                    fetch_attempted: false,
+                    ..Default::default()
+                });
+            }
         }
     };
     match result {
         Ok(info) => {
-            cache_json(cache, &key, "registry", &info, 21600, None)?;
+            if eco != "nuget" || info.latest_version.is_some() {
+                cache_json(cache, &key, "registry", &info, 21600, None)?;
+            }
             Ok(info)
         }
         Err(e @ ClientError::Invalid(_)) => Err(e),
@@ -1259,7 +1472,7 @@ pub async fn lookup(
             Ok(info)
         }
         Err(e) => {
-            tracing::warn!(error = %crate::security::scrub_secrets(&e.to_string()), "registry lookup unavailable");
+            tracing::warn!(error = %crate::security::redact_text(&e.to_string()), "registry lookup unavailable");
             Ok(RegistryInfo {
                 ecosystem: eco.to_owned(),
                 package: package.to_owned(),
@@ -1462,7 +1675,7 @@ mod tests {
                 }
             ]
         });
-        let info = parse_nuget_response("Newtonsoft.Json", &body);
+        let info = parse_nuget_response("Newtonsoft.Json", &body, None);
         assert_eq!(info.latest_version.as_deref(), Some("13.0.10"));
         assert_eq!(info.created_at.as_deref(), Some("2021-01-01T00:00:00Z"));
         assert_eq!(
@@ -1669,4 +1882,92 @@ mod registry_fixtures {
             Some("1.10")
         );
     }
+}
+
+#[test]
+fn external_nuget_history_is_bounded_and_sentinel_dates_do_not_age_packages() {
+    use serde_json::json;
+    let prefix = "https://api.nuget.org/v3/registration5-semver1/example/";
+    let mut index = json!({"items":(0..12).map(|i|json!({"@id":format!("{prefix}page/{i}.0.0/{i}.9.9.json")})).collect::<Vec<_>>()});
+    let pages = nuget_pages(&index, prefix);
+    assert_eq!(pages.len(), 8);
+    assert_eq!(pages[0].0, 11);
+    assert_eq!(pages[1].0, 0);
+    let partial = parse_nuget_response("Example", &index, None);
+    assert!(partial.exists);
+    assert!(partial.latest_version.is_none());
+    index["items"][0]["items"] = json!([
+      {"catalogEntry":{"version":"1.0.0","published":"1900-01-01T00:00:00Z"}},
+      {"catalogEntry":{"version":"1.0.1","listed":false,"published":"1990-01-01T00:00:00Z"}},
+      {"catalogEntry":{"version":"1.0.2","published":"2022-02-01T00:00:00Z","licenseExpression":"MIT"}}
+    ]);
+    index["items"][11]["items"] =
+        json!([{"catalogEntry":{"version":"11.0.0","licenseExpression":"BSD"}}]);
+    let info = parse_nuget_response("Example", &index, Some("1.0.2"));
+    assert_eq!(info.created_at.as_deref(), Some("2022-02-01T00:00:00Z"));
+    assert_eq!(info.license.as_deref(), Some("MIT"));
+}
+
+#[tokio::test]
+async fn nuget_fetches_external_pages_without_turning_page_errors_into_misses() {
+    use axum::{Router, routing::get};
+    use serde_json::json;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let prefix = format!("http://{}/", listener.local_addr().unwrap());
+    let router = Router::new().route(
+        "/page/1/2.json",
+        get(|| async {
+            axum::Json(json!({"items":[
+                {"catalogEntry":{"version":"1.0.0","published":"1900-01-01T00:00:00Z"}},
+                {"catalogEntry":{"version":"2.0.0","published":"2020-01-01T00:00:00Z"}}
+            ]}))
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = SafeHttpClient::new(Some(&prefix)).unwrap();
+    let mut index = json!({"items":[{"@id":format!("{prefix}page/1/2.json")}]});
+    let full = resolve_nuget_pages(&client, "example", None, index.clone(), &prefix)
+        .await
+        .unwrap();
+    assert_eq!(full.latest_version.as_deref(), Some("2.0.0"));
+    assert_eq!(full.created_at.as_deref(), Some("2020-01-01T00:00:00Z"));
+    index["items"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"@id":format!("{prefix}page/3/4.json")}));
+    let partial = resolve_nuget_pages(&client, "example", None, index, &prefix)
+        .await
+        .unwrap();
+    assert!(partial.exists && partial.latest_version.is_none());
+    for suffix in [
+        "../other/page/1/2.json",
+        "page/../../index.json",
+        "page/1/2.json?next=x",
+    ] {
+        assert!(nuget_page_url(&json!({"@id":format!("{prefix}{suffix}")}), &prefix).is_none());
+    }
+}
+
+#[test]
+fn incomplete_registry_history_does_not_imply_package_age_or_recent_downloads() {
+    let gem = parse_rubygems_response("lib", &serde_json::json!({"version_downloads": 100}), None);
+    assert_eq!(gem.downloads_recent, None);
+    let pkg = parse_pub_response(
+        "lib",
+        &serde_json::json!({"latest":{"version":"2.0.0","published":"2025-01-01T00:00:00Z"}}),
+    );
+    assert_eq!(pkg.created_at, None);
+}
+
+#[test]
+fn pinned_response_rejects_another_package_or_release() {
+    let body = serde_json::json!({"name":"my-lib","version":"1.0.0","deprecated":"old","scripts":{"install":"run"}});
+    for (name, version) in [("other", "1.0.0"), ("my-lib", "2.0.0")] {
+        assert!(parse_pinned_response("npm", name, version, &body).is_err());
+    }
+    let info = parse_pinned_response("npm", "my-lib", "1.0.0", &body).unwrap();
+    assert_eq!(info.deprecated_or_yanked.as_deref(), Some("old"));
+    assert_eq!(info.install_hooks, ["install"]);
 }

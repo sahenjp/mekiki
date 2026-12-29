@@ -424,7 +424,7 @@ impl Engine {
                 a.add(
                     "existence",
                     Warn,
-                    "Paper lookup unavailable or offline cache miss",
+                    "Paper evidence incomplete (lookup failed or offline cache miss)",
                     "paper_unavailable",
                 );
                 None
@@ -459,9 +459,22 @@ impl Engine {
                 .iter()
                 .flat_map(|p| &p.clinical_trial_ids)
                 .chain(forensics.iter().flat_map(|f| &f.extracted_refs.nct_ids)),
-            5,
+            usize::MAX,
         );
-        let clinical_trials = self.trials(&ids).await;
+        let clinical_trials = self.trials(&ids[..ids.len().min(5)]).await;
+        if ids.len() > 5 {
+            a.add(
+                "trial_coverage",
+                Warn,
+                format!(
+                    "{} discovered, 5 attempted, {} checked, {} omitted",
+                    ids.len(),
+                    clinical_trials.len(),
+                    ids.len() - 5
+                ),
+                "trial_limit",
+            );
+        }
         if ids.is_empty() {
             a.add(
                 "clinical_trials",
@@ -476,7 +489,7 @@ impl Engine {
                 "Referenced trial not found",
                 "clinical_trial_missing",
             );
-        } else if clinical_trials.len() != ids.len() {
+        } else if clinical_trials.len() != ids.len().min(5) {
             a.add(
                 "clinical_trials",
                 Warn,
@@ -489,6 +502,7 @@ impl Engine {
         let mut reproducible_checks = paper_links(&target, paper.as_ref());
         reproducible_checks.extend(
             ids.iter()
+                .take(5)
                 .map(|id| format!("https://clinicaltrials.gov/api/v2/studies/{id}")),
         );
         if let Some(doc) = &document {
@@ -710,14 +724,32 @@ impl Engine {
                 } else {
                     a.add("license", Warn, "License unavailable", "license_unknown");
                 }
+                let mut attempted = 0;
                 for raw in info.arxiv_ids.iter().take(3) {
-                    if scholar::detect_arxiv_id(raw).is_some()
-                        && validate_query(raw, &self.cfg.policy.dlp).is_ok()
-                        && let Ok(Some(paper)) =
-                            scholar::lookup_paper(&self.cfg, &self.cache, raw).await
+                    if scholar::detect_arxiv_id(raw).is_none()
+                        || validate_query(raw, &self.cfg.policy.dlp).is_err()
+                    {
+                        continue;
+                    }
+                    attempted += 1;
+                    if let Ok(Some(paper)) =
+                        scholar::lookup_paper(&self.cfg, &self.cache, raw).await
                     {
                         linked_papers.push(paper);
                     }
+                }
+                if info.arxiv_ids.len() > attempted {
+                    a.add(
+                        "paper_coverage",
+                        Warn,
+                        format!(
+                            "{} discovered, {attempted} attempted, {} checked, {} omitted",
+                            info.arxiv_ids.len(),
+                            linked_papers.len(),
+                            info.arxiv_ids.len() - attempted
+                        ),
+                        "paper_limit",
+                    );
                 }
                 if linked_papers.iter().any(|p| retracted(p) || p.withdrawn) {
                     a.add(
@@ -855,6 +887,7 @@ impl Engine {
         let mut verified_advisories = Vec::new();
         let mut verified_trials = Vec::new();
         let mut status = Warn;
+        let mut coverage = String::new();
         if let Some(report) = &forensics {
             status = report.verdict;
             let refs = &report.extracted_refs;
@@ -888,6 +921,30 @@ impl Engine {
             }
             let ids = trial_ids(refs.nct_ids.iter(), 3);
             verified_trials = self.trials(&ids).await;
+            let papers = refs.dois.len() + refs.arxiv_ids.len();
+            let advisories = refs.cve_ids.len() + refs.ghsa_ids.len();
+            let discovered = papers
+                + advisories
+                + refs.nct_ids.len()
+                + refs.pmids.len()
+                + refs.github_slugs.len();
+            let attempted = papers.min(3) + advisories.min(3) + ids.len();
+            let checked = verified_papers
+                .iter()
+                .filter(|r| !r.risk_flags.iter().any(|f| f == "paper_unavailable"))
+                .count()
+                + verified_advisories
+                    .iter()
+                    .filter(|r| r.advisory.is_some())
+                    .count()
+                + verified_trials.len();
+            let omitted = discovered - attempted;
+            coverage = format!(
+                " Reference coverage was {discovered} discovered, {attempted} attempted, {checked} checked, {omitted} omitted. Checks cover up to 3 each for DOI/arXiv papers, advisories and trials. PMIDs and repositories are excluded."
+            );
+            if omitted > 0 || checked < attempted {
+                warnings.push(coverage.trim().to_owned());
+            }
             if verified_trials.len() != ids.len() {
                 warnings.push("Some trial lookups unavailable".into());
             }
@@ -902,7 +959,7 @@ impl Engine {
             status = worst(status, Warn);
         }
         Ok(UrlScrutinyReport {
-            summary: format!("Page {url}: {status:?}"),
+            summary: format!("Page {url}: {status:?}{coverage}"),
             url,
             status,
             recommended_action: action(status, "accept"),
@@ -977,6 +1034,11 @@ pub fn scrutinize_artifact_inline(
     let source = source.as_str();
     match kind {
         "text" => Ok(forensics::scrutinize_text(source, content)),
+        "xml" | "jats" if forensics::jats::is_article(content) => {
+            Ok(forensics::scrutinize_jats(source, content))
+        }
+        "xml" => Ok(forensics::scrutinize_text(source, content)),
+        "jats" => Err(EngineError::Invalid("expected a JATS article root".into())),
         "csv" => Ok(forensics::scrutinize_csv(source, content)),
         "code" => Ok(forensics::scrutinize_code(
             source,
@@ -984,6 +1046,8 @@ pub fn scrutinize_artifact_inline(
             content,
         )),
         "xlsx_base64" => forensics::scrutinize_xlsx_bytes(source, &decode_base64(content)?)
+            .map_err(EngineError::Invalid),
+        "image_base64" => forensics::scrutinize_image_bytes(source, &decode_base64(content)?)
             .map_err(EngineError::Invalid),
         "pdf_base64" => forensics::scrutinize_pdf_bytes(source, &decode_base64(content)?)
             .map_err(EngineError::Invalid),
