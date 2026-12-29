@@ -161,12 +161,21 @@ def call_daemon(url: str, method: str, arguments: dict) -> int:
         die("invalid daemon response: " + str(exc))
 
 def _privacy(value: str) -> str:
-    normalized = value.lower()
+    normalized = value.strip().lower()
     if normalized in {"selfhosted", "self_hosted"}:
         return "self-hosted"
     if normalized not in {"strict", "standard", "offline", "self-hosted"}:
         raise argparse.ArgumentTypeError("invalid privacy profile")
     return normalized
+
+def _env_privacy() -> str | None:
+    raw = os.environ.get("MEKIKI_PRIVACY")
+    if raw is None or not raw.strip():
+        return None
+    try:
+        return _privacy(raw)
+    except argparse.ArgumentTypeError:
+        die("invalid MEKIKI_PRIVACY")
 
 def _add_common(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="request JSON output")
@@ -225,61 +234,60 @@ def make_parser() -> argparse.ArgumentParser:
 def _arguments(args: argparse.Namespace) -> dict:
     if args.command == "discover":
         result = {"query": args.query or (args.values[0] if args.values else "")}
-        for key in ("language", "profile", "limit", "privacy"):
+        for key in ("language", "profile", "limit"):
             if getattr(args, key, None) is not None: result[key] = getattr(args, key)
-        return result
-    if args.command == "compare":
+    elif args.command == "compare":
         result = {"repos": args.repo + args.values}
-        for key in ("profile", "privacy"):
-            if getattr(args, key, None) is not None: result[key] = getattr(args, key)
-        return result
-    if args.command == "alternatives":
+        if args.profile is not None: result["profile"] = args.profile
+    elif args.command == "alternatives":
         result = {"target": args.target or (args.values[0] if args.values else "")}
-        for key in ("language", "profile", "limit", "privacy"):
+        for key in ("language", "profile", "limit"):
             if getattr(args, key, None) is not None: result[key] = getattr(args, key)
-        return result
-    result = {}
-    if args.command == "paper":
-        result["target"] = args.target
-        if args.discover:
-            result["mode"] = "discover"
-            if args.field is not None: result["field"] = args.field
-            if args.limit is not None: result["limit"] = args.limit
-        elif args.refs:
-            result["mode"] = "refs"
-            if args.limit is not None: result["limit"] = args.limit
-        elif args.cites:
-            result["mode"] = "cites"
-            if args.limit is not None: result["limit"] = args.limit
-        elif args.url is not None:
-            result["url"] = args.url
-    elif args.command == "model":
-        if args.search:
-            result.update(mode="search", query=args.target)
-            if args.limit is not None: result["limit"] = args.limit
-        else:
-            result["id"] = args.target
-        if args.dataset: result["kind"] = "dataset"
-    elif args.command == "advisory":
-        result["id"] = args.target
-    elif args.command == "inspect":
-        repo = args.repo or (args.values[0] if args.values else None)
-        if repo is not None: result["repo"] = repo
-        if args.topic is not None: result["topic"] = args.topic
-        if args.file: result["file"] = args.file
     else:
-        if args.repo is not None: result["repo"] = args.repo
-        if args.package is not None: result["package"] = args.package
-        if args.values:
-            if args.package is None and args.repo is None:
-                result["target"] = args.values[0]
-            elif args.repo is None:
-                result["repo"] = args.values[0]
-            elif args.package is None:
-                result["target"] = args.values[0]
-        if args.ecosystem is not None: result["ecosystem"] = args.ecosystem
-        if args.pkg_version is not None: result["version"] = args.pkg_version
-    if args.privacy is not None: result["privacy"] = args.privacy
+        result = {}
+        if args.command == "paper":
+            result["target"] = args.target
+            if args.discover:
+                result["mode"] = "discover"
+                if args.field is not None: result["field"] = args.field
+                if args.limit is not None: result["limit"] = args.limit
+            elif args.refs:
+                result["mode"] = "refs"
+                if args.limit is not None: result["limit"] = args.limit
+            elif args.cites:
+                result["mode"] = "cites"
+                if args.limit is not None: result["limit"] = args.limit
+            elif args.url is not None:
+                result["url"] = args.url
+        elif args.command == "model":
+            if args.search:
+                result.update(mode="search", query=args.target)
+                if args.limit is not None: result["limit"] = args.limit
+            else:
+                result["id"] = args.target
+            if args.dataset: result["kind"] = "dataset"
+        elif args.command == "advisory":
+            result["id"] = args.target
+        elif args.command == "inspect":
+            repo = args.repo or (args.values[0] if args.values else None)
+            if repo is not None: result["repo"] = repo
+            if args.topic is not None: result["topic"] = args.topic
+            if args.file: result["file"] = args.file
+        else:
+            if args.repo is not None: result["repo"] = args.repo
+            if args.package is not None: result["package"] = args.package
+            if args.values:
+                if args.package is None and args.repo is None:
+                    result["target"] = args.values[0]
+                elif args.repo is None:
+                    result["repo"] = args.values[0]
+                elif args.package is None:
+                    result["target"] = args.values[0]
+            if args.ecosystem is not None: result["ecosystem"] = args.ecosystem
+            if args.pkg_version is not None: result["version"] = args.pkg_version
+    privacy = args.privacy if args.privacy is not None else _env_privacy()
+    if privacy is not None:
+        result["privacy"] = privacy
     return result
 
 def _cli_command(exe: str, args: argparse.Namespace) -> list[str]:
@@ -312,11 +320,9 @@ def _cli_command(exe: str, args: argparse.Namespace) -> list[str]:
 
 def main() -> int:
     args = make_parser().parse_args()
-    if "MEKIKI_PRIVACY" in os.environ:
-        try:
-            os.environ["MEKIKI_PRIVACY"] = _privacy(os.environ["MEKIKI_PRIVACY"])
-        except argparse.ArgumentTypeError:
-            die("invalid MEKIKI_PRIVACY")
+    env_privacy = _env_privacy()
+    if env_privacy is not None:
+        os.environ["MEKIKI_PRIVACY"] = env_privacy
     url = daemon_url()
     if args.command == "health":
         data = health(url)

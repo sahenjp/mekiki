@@ -98,13 +98,52 @@ class BridgeTests(unittest.TestCase):
             get.assert_not_called()
 
     def test_invalid_privacy_before_transport(self):
-        for value in ("offine", "off\u200bline"):
+        for value in ("ofline", "offine", "off\u200bline"):
             with mock.patch.dict(os.environ, {"MEKIKI_PRIVACY": value}), \
                     mock.patch.object(sys, "argv", ["bridge", "discover", "x"]), \
                     mock.patch.object(bridge, "health") as health, contextlib.redirect_stderr(io.StringIO()), \
                     self.assertRaises(SystemExit):
                 bridge.main()
             health.assert_not_called()
+
+    def test_env_privacy_forwarded_to_daemon(self):
+        cases = [
+            ("offline", ["discover", "--query", "abc"], "oss_discover", {"query": "abc", "privacy": "offline"}),
+            ("offline", ["verify", "serde", "--ecosystem", "crates"], "oss_verify",
+             {"target": "serde", "ecosystem": "crates", "privacy": "offline"}),
+            ("strict", ["compare", "--repo", "a/b", "c/d"], "oss_compare",
+             {"repos": ["a/b", "c/d"], "privacy": "strict"}),
+            ("selfhosted", ["alternatives", "--target", "a/b"], "oss_alternatives",
+             {"target": "a/b", "privacy": "self-hosted"}),
+            ("offline", ["discover", "--query", "abc", "--privacy", "strict"], "oss_discover",
+             {"query": "abc", "privacy": "strict"}),
+        ]
+        with tempfile.TemporaryDirectory() as td, server() as (_, url):
+            token_path = pathlib.Path(td) / "token"
+            token_path.write_text("secret")
+            for raw_privacy, argv, tool_name, expected_args in cases:
+                with self.subTest(raw_privacy=raw_privacy, argv=argv):
+                    env = dict(os.environ, MEKIKI_DAEMON_URL=url, MEKIKI_TOKEN_FILE=str(token_path),
+                               MEKIKI_PRIVACY=raw_privacy)
+                    result = subprocess.run([sys.executable, str(BRIDGE), *argv], env=env,
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(json.loads(Handler.request_body)["params"],
+                                     {"name": tool_name, "arguments": expected_args})
+
+    def test_blank_env_privacy_accepted_as_default(self):
+        with tempfile.TemporaryDirectory() as td, server() as (_, url):
+            token_path = pathlib.Path(td) / "token"
+            token_path.write_text("secret")
+            for raw_privacy in ("", "   "):
+                with self.subTest(raw_privacy=raw_privacy):
+                    env = dict(os.environ, MEKIKI_DAEMON_URL=url, MEKIKI_TOKEN_FILE=str(token_path),
+                               MEKIKI_PRIVACY=raw_privacy)
+                    result = subprocess.run([sys.executable, str(BRIDGE), "discover", "--query", "abc"],
+                                            env=env, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(json.loads(Handler.request_body)["params"],
+                                     {"name": "oss_discover", "arguments": {"query": "abc"}})
 
     def test_response_limit(self):
         with mock.patch.object(bridge, "MAX_DAEMON_BYTES", 2):

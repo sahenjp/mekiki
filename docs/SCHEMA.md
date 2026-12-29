@@ -40,7 +40,7 @@ The `initialize` response includes workflow `instructions`. All eleven entries i
 - Fields are present unless marked optional. Fields marked **nullable** hold JSON `null` when the value is unknown; they are never omitted.
 - Fields marked **optional** may be absent entirely in some contexts (only CLI additions and forward-compatible additions).
 - Dates are RFC 3339 UTC strings when known, `null` when not.
-- Numbers are never fabricated. Unknown counts, dates, licenses, and CVE statuses appear as `null` or in `warnings`, never as zero or empty placeholders.
+- Numbers are never fabricated. Unknown counts, dates, licenses, and CVE statuses appear as `null` (`number | null` for nullable numeric fields such as `closed_issues`, `merged_prs`, `points`, and `num_comments` when unavailable from upstream REST/HN responses) or in `warnings`, never as zero or empty placeholders.
 - Untrusted upstream text (READMEs, issues, release notes, search snippets) is sanitized before it enters any document, and `prompt_injection_suspected` flags appear alongside the content that triggered them.
 - Every MCP tool accepts an optional per-call `privacy` argument (`strict`, `self-hosted`, `standard`, `offline`), which may only tighten the configured profile.
 
@@ -132,8 +132,8 @@ Example:
 | `latest_release` | string, nullable | Tag or name of the latest release |
 | `latest_release_published_at` | string, nullable | |
 | `open_issues` | number | |
-| `closed_issues` | number | |
-| `merged_prs` | number | |
+| `closed_issues` | number, nullable | `null` when unavailable from upstream REST responses |
+| `merged_prs` | number, nullable | `null` when unavailable from upstream REST responses |
 | `prompt_injection_suspected` | boolean | True when fetched text contained injection-like patterns |
 
 ### ScoredCandidate
@@ -193,8 +193,8 @@ Core terms are lowercase alphanumeric tokens of at least two UTF-8 bytes. The fi
 |---|---|---|
 | `title` | string | |
 | `url` | string, nullable | |
-| `points` | number | |
-| `num_comments` | number | |
+| `points` | number, nullable | `null` when unavailable from upstream HN responses |
+| `num_comments` | number, nullable | `null` when unavailable from upstream HN responses |
 | `created_at` | string, nullable | |
 
 ### SearchHit
@@ -558,7 +558,7 @@ The optional CLI flag `--fail-on low|medium|high|critical` defaults to `high`. E
 
 | Field | Type | Notes |
 |---|---|---|
-| `rule_id` | string | Stable rule identifier, for example `stat_decision_error`, `grim_inconsistent`, `column_linear_ramp`, or `pdf_active_javascript` |
+| `rule_id` | string | Stable rule identifier, for example `stat_decision_error`, `stat_grim_inconsistency`, `column_linear_ramp`, or `pdf_active_javascript` |
 | `category` | string | `stats_closure`, `spreadsheet`, `pdf_xray`, `code_synthesis`, `llm_leakage`, `prompt_injection`, `jats`, `image_forensics` or `reagent_forensics`. Imozuru quote mismatches use `quote_integrity` in SARIF |
 | `severity` | string | `Info`, `Low`, `Medium`, `High` or `Critical` (PascalCase in JSON) |
 | `location` | string | Where the finding applies, such as a table and line |
