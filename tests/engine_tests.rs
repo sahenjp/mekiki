@@ -575,7 +575,7 @@ fn compare_markdown_sorts_and_renders_rich_evidence() {
     let md = compare_markdown("production-safe", PrivacyProfile::Standard, &items);
     assert!(
         md.contains(
-            "| # | Repository | Score | Stars | License | Latest | Downloads | Deps | CVEs | Scorecard | Risk flags |"
+            "| # | Repository | Score | Stars | Closed issues | Merged PRs | License | Latest | Downloads | Deps | CVEs | Scorecard | Risk flags |"
         ),
         "{md}"
     );
@@ -584,7 +584,8 @@ fn compare_markdown_sorts_and_renders_rich_evidence() {
     assert!(high_first < low_second, "{md}");
     let high_row = md.lines().find(|l| l.contains("high/tool")).unwrap();
     assert!(
-        high_row.contains("88.4 | 25000 | MIT | 1.2.0 | 1.2M | 7 | 0 | 6.9 | -"),
+        high_row
+            .contains("88.4 | 25000 | unknown | unknown | MIT | 1.2.0 | 1.2M | 7 | 0 | 6.9 | -"),
         "{high_row}"
     );
     let low_row = md.lines().find(|l| l.contains("low/tool")).unwrap();
@@ -1339,6 +1340,7 @@ mod red_team_b_engine_regressions {
         let registry = RegistryInfo {
             ecosystem: "npm".into(),
             package: "pinnedpkg".into(),
+            latest_version: Some("2.0.0".into()),
             exists: true,
             created_at: Some("2020-01-01T00:00:00Z".into()),
             downloads_total: Some(2_000_000),
@@ -1348,7 +1350,7 @@ mod red_team_b_engine_regressions {
         };
         cache
             .put(
-                "registry:npm:pinnedpkg",
+                "registry-version:npm:pinnedpkg@2.0.0",
                 "registry",
                 &serde_json::to_string(&registry).unwrap(),
                 None,
@@ -1398,6 +1400,7 @@ mod red_team_b_engine_regressions {
         let registry = RegistryInfo {
             ecosystem: "crates".into(),
             package: "pinnedcrate".into(),
+            latest_version: Some("1.2.3".into()),
             exists: true,
             created_at: Some("2020-01-01T00:00:00Z".into()),
             downloads_total: Some(2_000_000),
@@ -1407,7 +1410,7 @@ mod red_team_b_engine_regressions {
         };
         cache
             .put(
-                "registry:crates:pinnedcrate",
+                "registry-version:crates:pinnedcrate@1.2.3",
                 "registry",
                 &serde_json::to_string(&registry).unwrap(),
                 None,
@@ -1825,4 +1828,229 @@ fn daemon_rejects_oversized_token_without_overwriting_it() {
     std::fs::write(&path, "a".repeat(4097)).unwrap();
     assert!(mekiki::mcp::http::load_or_create_token(&path).is_err());
     assert_eq!(std::fs::metadata(path).unwrap().len(), 4097);
+}
+
+#[tokio::test]
+async fn inspect_and_compare_reject_private_slugs_before_lookup() {
+    use mekiki::engine::{EngineError, InspectParams};
+    let engine = offline_engine();
+    let repo = "acme/10.0.0.1".to_owned();
+    assert!(matches!(
+        engine
+            .inspect(InspectParams {
+                repo: repo.clone(),
+                topic: None,
+                files: vec![]
+            })
+            .await,
+        Err(EngineError::Validation(_))
+    ));
+    assert!(matches!(
+        engine
+            .compare(CompareParams {
+                repos: vec!["ok/project".into(), repo],
+                profile: None
+            })
+            .await,
+        Err(EngineError::Validation(_))
+    ));
+}
+
+#[tokio::test]
+async fn pinned_registry_evidence_is_scoped_to_release() {
+    let engine = offline_engine();
+    for (key, version, message) in [
+        ("registry:nuget:Example", "11.0.0.1", "latest"),
+        (
+            "registry-version:nuget:Example@10.0.0.1",
+            "10.0.0.1",
+            "pinned",
+        ),
+    ] {
+        let info = RegistryInfo {
+            package: "Example".into(),
+            ecosystem: "nuget".into(),
+            latest_version: Some(version.into()),
+            exists: true,
+            fetch_attempted: true,
+            deprecated_or_yanked: Some(message.into()),
+            ..Default::default()
+        };
+        engine
+            .cache()
+            .put(
+                key,
+                "registry",
+                &serde_json::to_string(&info).unwrap(),
+                None,
+                3600,
+            )
+            .unwrap();
+    }
+    for (pin, expected) in [("10.0.0.1", Some("pinned")), ("10.0.0.2", None)] {
+        let report = engine
+            .verify(VerifyParams {
+                target: "Example".into(),
+                ecosystem: Some("nuget".into()),
+                repo: None,
+                version: Some(pin.into()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            report
+                .checks
+                .iter()
+                .find(|c| c.name == "package_status"
+                    && matches!(c.detail.as_str(), "latest" | "pinned"))
+                .map(|c| c.detail.as_str()),
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn compare_preserves_duplicates_warns_on_omissions_and_keeps_only_repo_scorecard() {
+    let engine = offline_engine();
+    let detail = RepoDetails {
+        summary: RepoSummary {
+            slug: "acme/lib".into(),
+            name: "lib".into(),
+            language: Some("Rust".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let deps = DepsDevSignal {
+        osc_score: Some(8.0),
+        advisories_checked: true,
+        vuln_count: 5,
+        transitive_deps: Some(50),
+        ..Default::default()
+    };
+    let registry = RegistryInfo {
+        exists: true,
+        repo_url: Some("https://github.com/other/lib".into()),
+        ..Default::default()
+    };
+    for (key, value) in [
+        ("repo:acme/lib", json!(detail)),
+        ("depsdev:crates:lib:acme/lib", json!(deps)),
+        ("registry:crates:lib", json!(registry)),
+    ] {
+        engine
+            .cache()
+            .put(key, "test", &value.to_string(), None, 3600)
+            .unwrap();
+    }
+    let report = engine
+        .compare(CompareParams {
+            repos: vec!["acme/lib".into(), "acme/missing".into(), "acme/lib".into()],
+            profile: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.items.len(), 2);
+    assert!(report.warnings.iter().any(|w| w.contains("acme/missing")));
+    assert!(report.summary_markdown.contains("unknown"));
+    assert!(mekiki::report::render_compare_html(&report).contains("unknown"));
+    for item in report.items {
+        let signal = item.deps.unwrap();
+        assert_eq!(signal.osc_score, Some(8.0));
+        assert!(!signal.advisories_checked);
+        assert_eq!(signal.transitive_deps, None);
+        assert_eq!(signal.vuln_count, 0);
+    }
+}
+
+#[test]
+fn xml_requires_an_article_for_jats_scrutiny() {
+    use mekiki::engine::scrutinize_artifact_inline;
+    let parse = |kind, xml| scrutinize_artifact_inline("example.xml", kind, xml, None);
+    assert_eq!(parse("xml", "<record/>").unwrap().artifact_kind, "text");
+    assert!(parse("jats", "<record/>").is_err());
+    assert_eq!(
+        parse("xml", "<?xml version='1.0'?><article><body/></article>")
+            .unwrap()
+            .artifact_kind,
+        "jats"
+    );
+}
+
+#[tokio::test]
+async fn paper_reports_omitted_and_uncached_trials() {
+    let report = offline_engine()
+        .verify_paper(mekiki::engine::PaperVerifyParams {
+            target: "A paper with multiple registered clinical trials".into(),
+            text: Some(
+                "NCT12345671 NCT12345672 NCT12345673 NCT12345674 NCT12345675 NCT12345676".into(),
+            ),
+            url: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        report
+            .checks
+            .iter()
+            .any(|check| check.name == "trial_coverage"
+                && check
+                    .detail
+                    .contains("6 discovered, 5 attempted, 0 checked, 1 omitted")),
+        "{report:?}"
+    );
+}
+
+#[test]
+fn malformed_or_unrelated_upstream_records_are_not_confirmations() {
+    use mekiki::clients::{huggingface, osv, scholar};
+    for body in [
+        json!({}),
+        json!({"id": false}),
+        json!({"id": "other/thing"}),
+    ] {
+        assert!(!huggingface::parse_hf_response("model", "org/model", &body).exists);
+        assert!(!osv::parse_osv_advisory("CVE-2025-12345", &body).exists);
+        assert!(scholar::parse_clinical_trial(&body).is_none());
+    }
+    let trial = json!({"protocolSection":{"identificationModule":{"nctId":"invalid"}}});
+    assert!(scholar::parse_clinical_trial(&trial).is_none());
+}
+
+#[tokio::test]
+async fn url_scrutiny_counts_uncached_and_omitted_references() {
+    use mekiki::clients::rustcrawl::{CrawlDocument, MAX_CRAWL_BYTES};
+    use mekiki::engine::UrlScrutinyParams;
+    let engine = offline_engine();
+    let doc = CrawlDocument {
+        url: "https://example.org/Guide".into(),
+        content: "NCT12345671 NCT12345672 NCT12345673 NCT12345674 PMID:12345678".into(),
+        ..Default::default()
+    };
+    engine
+        .cache()
+        .put(
+            &format!("crawl:{:?}:{:?}:{MAX_CRAWL_BYTES}", "", doc.url),
+            "crawl",
+            &serde_json::to_string(&doc).unwrap(),
+            None,
+            3600,
+        )
+        .unwrap();
+    let report = engine
+        .scrutinize_url(UrlScrutinyParams {
+            url: doc.url,
+            max_bytes: None,
+            profile: Default::default(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("5 discovered, 3 attempted, 0 checked, 2 omitted")),
+        "{report:?}"
+    );
+    assert_ne!(report.status, VerifyStatus::Pass);
 }

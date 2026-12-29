@@ -1,5 +1,4 @@
 use super::*;
-use crate::security::net::NetError;
 use serde_json::Value;
 
 const MODEL_API: &str = "https://huggingface.co/api/models";
@@ -44,7 +43,7 @@ pub struct HfArtifactInfo {
 }
 
 fn is_not_found(err: &ClientError) -> bool {
-    matches!(err, ClientError::Network(NetError::Request(message)) if message.trim().eq_ignore_ascii_case("HTTP 404"))
+    matches!(err, ClientError::Network(net_err) if net_err.is_not_found())
 }
 
 pub fn artifact_kind(kind: &str) -> Option<&'static str> {
@@ -151,7 +150,11 @@ pub fn parse_hf_response(kind: &str, requested_id: &str, body: &Value) -> HfArti
         .opt(body.get("id").and_then(Value::as_str), ID_MAX)
         .or_else(|| san.opt(body.get("modelId").and_then(Value::as_str), ID_MAX))
         .unwrap_or_else(|| requested_id.to_owned());
-    let exists = body.get("error").is_none() && body.get("id").is_some();
+    let exists = body.get("error").is_none()
+        && body.get("id").and_then(Value::as_str).is_some_and(|raw| {
+            !raw.trim().is_empty()
+                && (requested_id.is_empty() || raw.eq_ignore_ascii_case(requested_id))
+        });
 
     let mut tags: Vec<String> = Vec::new();
     for tag in body
@@ -203,18 +206,19 @@ pub fn parse_hf_response(kind: &str, requested_id: &str, body: &Value) -> HfArti
         if ext_matches(name, SAFE_WEIGHT_EXTENSIONS) {
             safetensors_present = true;
         }
-        if unsafe_pickle_files.len() < MAX_FILES && ext_matches(name, UNSAFE_EXTENSIONS) {
-            unsafe_pickle_files.push(name.clone());
+        if unsafe_pickle_files.len() < MAX_FILES
+            && ext_matches(name, UNSAFE_EXTENSIONS)
+            && let Some(text) = san.opt(Some(name), TAG_MAX)
+        {
+            unsafe_pickle_files.push(text);
         }
-        if custom_code_files.len() < MAX_FILES && name.to_ascii_lowercase().ends_with(".py") {
-            custom_code_files.push(name.clone());
+        if custom_code_files.len() < MAX_FILES
+            && name.to_ascii_lowercase().ends_with(".py")
+            && let Some(text) = san.opt(Some(name), TAG_MAX)
+        {
+            custom_code_files.push(text);
         }
     }
-    // File names are attacker-controlled too, so they feed the same verdict.
-    for name in unsafe_pickle_files.iter().chain(custom_code_files.iter()) {
-        san.opt(Some(name.as_str()), TAG_MAX);
-    }
-
     HfArtifactInfo {
         kind: kind.to_owned(),
         id,
@@ -228,7 +232,7 @@ pub fn parse_hf_response(kind: &str, requested_id: &str, body: &Value) -> HfArti
         ),
         downloads: body.get("downloads").and_then(Value::as_u64),
         likes: body.get("likes").and_then(Value::as_u64),
-        gated: gated_value(body.get("gated")),
+        gated: san.opt(gated_value(body.get("gated")).as_deref(), TAG_MAX),
         private: body
             .get("private")
             .and_then(Value::as_bool)
@@ -268,13 +272,16 @@ pub async fn lookup(
             ..Default::default()
         });
     }
+    check_outbound(cfg, &id)?;
     let client = client(cfg)?;
     let url = format!("{}/{}", api_base(kind), encode_hf_id(&id));
     match client.get_json::<Value>(&url, None).await {
         Ok(body) => {
             let mut info = parse_hf_response(kind, &id, &body);
             info.fetch_attempted = true;
-            info.exists = true;
+            if !info.exists {
+                return Err(ClientError::Decode("invalid hub artifact identity".into()));
+            }
             cache_json(cache, &key, "huggingface", &info, LOOKUP_TTL, None)?;
             Ok(info)
         }
@@ -318,6 +325,7 @@ pub async fn search(
     if !online(cfg.privacy) {
         return Ok(Vec::new());
     }
+    check_outbound(cfg, query)?;
     let client = client(cfg)?;
     let url = format!(
         "{}?search={}&limit={limit}",
@@ -466,4 +474,11 @@ mod tests {
                 .contains("QUARANTINED_SUSPICIOUS_TEXT")
         );
     }
+}
+
+#[test]
+fn recognizes_http_not_found_with_reason_phrase() {
+    let error = |s: &str| ClientError::Network(crate::security::net::NetError::Request(s.into()));
+    assert!(is_not_found(&error("HTTP 404 Not Found")));
+    assert!(!is_not_found(&error("HTTP 500 Internal Server Error")));
 }

@@ -38,7 +38,7 @@ pub async fn search(
 
 fn search_base(cfg: &RuntimeConfig) -> Option<&str> {
     let base = cfg.search_url.as_deref()?.trim().trim_end_matches('/');
-    (!base.is_empty()
+    (companion_allowed(base)
         && matches!(
             cfg.privacy,
             PrivacyProfile::Standard | PrivacyProfile::SelfHosted
@@ -76,11 +76,13 @@ pub async fn search_with_engines(
         _ => query.to_owned(),
     };
     let engines = search_engines(engines_override);
-    let key = if engines == "github,hackernews,reddit" {
-        format!("rustxng:{effective}:{limit}")
-    } else {
-        format!("rustxng-engines:{engines}:{effective}:{limit}")
-    };
+    let base_key = normalized_url(
+        cfg.search_url
+            .as_deref()
+            .unwrap_or_default()
+            .trim_end_matches('/'),
+    );
+    let key = format!("rustxng:{base_key:?}:{engines:?}:{effective:?}:{limit}");
     if let Some(v) = parse_cached(cache, &key)? {
         return Ok(v);
     }

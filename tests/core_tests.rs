@@ -99,8 +99,8 @@ fn fixture_summary() -> RepoSummary {
         latest_release: Some("v1.2.0".into()),
         latest_release_published_at: Some(days_ago_rfc3339(60)),
         open_issues: 8,
-        closed_issues: 40,
-        merged_prs: 15,
+        closed_issues: Some(40),
+        merged_prs: Some(15),
         ..Default::default()
     }
 }
@@ -964,8 +964,8 @@ fn relevance_gated_scoring_prefers_canonical_exact_match() {
     canonical.stars = 3_500;
     canonical.forks = 180;
     canonical.open_issues = 20;
-    canonical.closed_issues = 180;
-    canonical.merged_prs = 120;
+    canonical.closed_issues = Some(180);
+    canonical.merged_prs = Some(120);
 
     let mut off_topic = fixture_summary();
     off_topic.slug = "mega/runtime".into();
@@ -975,8 +975,8 @@ fn relevance_gated_scoring_prefers_canonical_exact_match() {
     off_topic.stars = 25_000;
     off_topic.forks = 2_000;
     off_topic.open_issues = 20;
-    off_topic.closed_issues = 5_000;
-    off_topic.merged_prs = 4_000;
+    off_topic.closed_issues = Some(5_000);
+    off_topic.merged_prs = Some(4_000);
 
     let query = "fast rust csv parser";
     let canonical_score = score_repo(
@@ -2699,4 +2699,100 @@ fn language_aliases_do_not_dilute_query_fit() {
         let fit = scored(language, "cli", query).breakdown.fit;
         assert_eq!(fit, 5.0, "{query}");
     }
+}
+
+#[test]
+fn missing_triage_counts_are_neutral() {
+    let mut summary = fixture_summary();
+    summary.closed_issues = None;
+    summary.merged_prs = None;
+    summary.open_issues = 200;
+    let policy = Policy::default().unwrap();
+    let score = |s: &RepoSummary| {
+        score_repo(s, None, None, None, "csv", "default", &policy)
+            .breakdown
+            .maintenance
+    };
+    let neutral = score(&summary);
+    summary.open_issues = 0;
+    summary.closed_issues = Some(0);
+    summary.merged_prs = Some(0);
+    assert_eq!(score(&summary), neutral);
+    summary.open_issues = 200;
+    assert!(score(&summary) < neutral);
+}
+
+#[test]
+fn imozuru_dispatches_articles_and_rasters_and_checks_numeric_boundaries() {
+    use mekiki::imozuru::{audit_imozuru_dir, render_imozuru_sarif};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let sources = root.join("sources");
+    std::fs::create_dir(&sources).unwrap();
+    assert_eq!(audit_imozuru_dir(root).unwrap().verdict, VerifyStatus::Warn);
+    std::fs::write(
+        sources.join("article.xml"),
+        "<article><body><p>112%</p></body></article>",
+    )
+    .unwrap();
+    image::RgbImage::new(64, 64)
+        .save(sources.join("plot.png"))
+        .unwrap();
+    std::fs::write(
+        root.join("extracts.json"),
+        serde_json::json!({"claims":[{"quotes":[
+        {"file":"article.xml","line":1,"text":"12%"},
+        {"file":"article.xml","line":1,"text":"112%"},
+        {"file":"article.xml","line":1,"text":"文".repeat(250)}
+    ]},{"quotes":"invalid"}]})
+        .to_string(),
+    )
+    .unwrap();
+    let mut report = audit_imozuru_dir(root).unwrap();
+    assert_eq!(report.quotes_matched, 1);
+    assert_eq!(report.quote_mismatches[0].text, "12%");
+    assert!(report.quote_mismatches[1].text.ends_with("..."));
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|s| s.contains("must be an array"))
+    );
+    for kind in ["jats", "image"] {
+        assert!(
+            report
+                .source_reports
+                .iter()
+                .any(|s| s.artifact_kind == kind),
+            "{:?}",
+            report.warnings
+        );
+    }
+    let fingerprints = |r: &mekiki::imozuru::ImozuruAuditReport| {
+        render_imozuru_sarif(r)["runs"][0]["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["partialFingerprints"].clone())
+            .collect::<Vec<_>>()
+    };
+    let original = fingerprints(&report);
+    report.topic_dir = "moved".into();
+    assert_eq!(original, fingerprints(&report));
+}
+
+#[test]
+fn upstream_fields_are_scrubbed_before_truncation() {
+    use mekiki::clients::{clean, huggingface::parse_hf_response};
+    let secret = format!("ghp_{}", "a".repeat(36));
+    assert!(!clean(&secret, 12).0.contains("ghp_"));
+    let info = parse_hf_response(
+        "model",
+        "acme/model",
+        &serde_json::json!({"id":"acme/model","gated":secret,"siblings":[{"rfilename":format!("{secret}.py")},{"rfilename":format!("{}.bin","x".repeat(300))}]}),
+    );
+    assert!(!info.gated.unwrap().contains("ghp_"));
+    assert!(!info.custom_code_files[0].contains("ghp_"));
+    assert!(info.unsafe_pickle_files[0].len() <= 128);
+    assert!(!parse_hf_response("model", "acme/model", &serde_json::json!({"id":false})).exists);
 }

@@ -37,8 +37,10 @@ pub struct RepoSummary {
     pub latest_release: Option<String>,
     pub latest_release_published_at: Option<String>,
     pub open_issues: u64,
-    pub closed_issues: u64,
-    pub merged_prs: u64,
+    #[serde(default)]
+    pub closed_issues: Option<u64>,
+    #[serde(default)]
+    pub merged_prs: Option<u64>,
     #[serde(default)]
     pub prompt_injection_suspected: bool,
 }
@@ -150,9 +152,32 @@ pub(crate) fn url_encode(value: &str) -> String {
     url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
 }
 pub fn clean(value: &str, max: usize) -> (String, bool) {
-    let s = sanitize_untrusted(value, max);
-    (scrub_secrets(&s.text), s.injection_suspected)
+    // The sanitizer also rechecks boundaries exposed by truncation.
+    let s = sanitize_untrusted(&scrub_secrets(value), max);
+    (s.text, s.injection_suspected)
 }
+fn normalized_url(raw: &str) -> String {
+    url::Url::parse(raw.trim())
+        .map(|u| u.to_string())
+        .unwrap_or_default()
+}
+
+fn companion_allowed(raw: &str) -> bool {
+    let Ok(url) = url::Url::parse(raw) else {
+        return false;
+    };
+    matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.host_str().is_some_and(|host| {
+            host.eq_ignore_ascii_case("localhost")
+                || host
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        })
+}
+
 type ClientPoolKey = (Option<String>, Option<String>, Option<PathBuf>);
 type ClientPool = HashMap<ClientPoolKey, SafeHttpClient>;
 
@@ -178,6 +203,13 @@ pub(crate) fn client(cfg: &RuntimeConfig) -> Result<SafeHttpClient, ClientError>
     let origins: Vec<_> = [cfg.search_url.as_deref(), cfg.crawl_url.as_deref()]
         .into_iter()
         .flatten()
+        .filter(|origin| {
+            let allowed = companion_allowed(origin);
+            if !allowed {
+                tracing::warn!("ignoring invalid or non-loopback companion origin");
+            }
+            allowed
+        })
         .collect();
     let constructed = SafeHttpClient::new_with_origins(&origins, cfg.ca_bundle.as_deref())?;
     let mut clients = pool.lock().expect("client pool mutex poisoned");
@@ -240,7 +272,30 @@ pub(crate) fn github_repo_slug(raw: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::github_repo_slug;
+    use super::*;
+
+    #[test]
+    fn rejected_companions_do_not_disable_other_origins() {
+        let mut cfg = RuntimeConfig {
+            privacy: PrivacyProfile::Standard,
+            policy: crate::config::Policy::default().unwrap(),
+            search_url: Some("https://search.example.org".into()),
+            crawl_url: Some("http://localhost:9801".into()),
+            ca_bundle: None,
+            cache_path: ":memory:".into(),
+            allow_unauth_github: true,
+        };
+        for _ in 0..2 {
+            let http = client(&cfg).unwrap();
+            assert!(http.check("https://api.github.com/").is_ok());
+            assert!(http.check("https://registry.npmjs.org/").is_ok());
+            assert!(http.check("http://localhost:9801/").is_ok());
+            assert!(http.check("https://search.example.org/").is_err());
+            std::mem::swap(&mut cfg.search_url, &mut cfg.crawl_url);
+        }
+        cfg.ca_bundle = Some(PathBuf::from("missing-test-certificate.pem"));
+        assert!(client(&cfg).is_err());
+    }
 
     #[test]
     fn github_repo_slug_parses_urls_and_npm_shorthand() {

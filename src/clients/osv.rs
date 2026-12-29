@@ -1,5 +1,4 @@
 use super::*;
-use crate::security::net::NetError;
 use serde_json::Value;
 
 const ID_MAX: usize = 64;
@@ -33,7 +32,7 @@ pub struct OsvAdvisory {
 }
 
 fn is_not_found(err: &ClientError) -> bool {
-    matches!(err, ClientError::Network(NetError::Request(message)) if message.trim().eq_ignore_ascii_case("HTTP 404"))
+    matches!(err, ClientError::Network(net_err) if net_err.is_not_found())
 }
 
 pub fn osv_ecosystem_name(eco: &str) -> Option<&'static str> {
@@ -212,7 +211,10 @@ pub fn parse_osv_advisory(requested_id: &str, body: &Value) -> OsvAdvisory {
 
     OsvAdvisory {
         id,
-        exists: body.get("id").is_some(),
+        exists: body.get("error").is_none()
+            && body.get("id").and_then(Value::as_str).is_some_and(|raw| {
+                valid_advisory_id(raw).is_some() && raw.eq_ignore_ascii_case(requested_id)
+            }),
         aliases,
         summary: text(body.get("summary").and_then(Value::as_str), SUMMARY_MAX),
         details: text(body.get("details").and_then(Value::as_str), DETAILS_MAX),
@@ -244,12 +246,15 @@ pub async fn lookup_advisory(
             ..Default::default()
         });
     }
+    check_outbound(cfg, &id)?;
     let client = client(cfg)?;
     let url = format!("https://api.osv.dev/v1/vulns/{}", url_encode(&id));
     match client.get_json::<Value>(&url, None).await {
         Ok(body) => {
-            let mut advisory = parse_osv_advisory(&id, &body);
-            advisory.exists = true;
+            let advisory = parse_osv_advisory(&id, &body);
+            if !advisory.exists {
+                return Err(ClientError::Decode("invalid OSV advisory identity".into()));
+            }
             cache_json(cache, &key, "osv", &advisory, ADVISORY_TTL, None)?;
             Ok(advisory)
         }
@@ -298,6 +303,10 @@ pub async fn query_package_vulns(
     if !online(cfg.privacy) {
         return Ok(Vec::new());
     }
+    check_outbound(cfg, &package)?;
+    if let Some(v) = &version {
+        crate::security::validate_version(v).map_err(|e| ClientError::Invalid(e.to_string()))?;
+    }
     let client = client(cfg)?;
     let mut body = serde_json::json!({
         "package": { "name": package, "ecosystem": ecosystem }
@@ -316,11 +325,9 @@ pub async fn query_package_vulns(
         .flatten()
         .map(|vuln| {
             let requested = vuln.get("id").and_then(Value::as_str).unwrap_or_default();
-            let mut advisory = parse_osv_advisory(requested, vuln);
-            advisory.exists = true;
-            advisory
+            parse_osv_advisory(requested, vuln)
         })
-        .filter(|advisory| !advisory.id.is_empty())
+        .filter(|advisory| advisory.exists && !advisory.id.is_empty())
         .take(MAX_LIST)
         .collect();
     cache_json(cache, &key, "osv", &advisories, QUERY_TTL, None)?;
@@ -434,4 +441,11 @@ mod tests {
             Some("[QUARANTINED_SUSPICIOUS_TEXT]")
         );
     }
+}
+
+#[test]
+fn recognizes_http_not_found_with_reason_phrase() {
+    let error = |s: &str| ClientError::Network(crate::security::net::NetError::Request(s.into()));
+    assert!(is_not_found(&error("HTTP 404 Not Found")));
+    assert!(!is_not_found(&error("HTTP 500 Internal Server Error")));
 }

@@ -293,13 +293,18 @@ fn maintenance_score(summary: &RepoSummary) -> f64 {
             _ => 1.5,
         },
     };
-    let closed_activity = summary.closed_issues + summary.merged_prs;
-    let triage = if closed_activity + summary.open_issues == 0 {
-        3.0
-    } else {
-        (closed_activity as f64 / (closed_activity + summary.open_issues) as f64 * 5.0)
-            .clamp(0.5, 5.0)
-    };
+    let triage = summary
+        .closed_issues
+        .zip(summary.merged_prs)
+        .map_or(3.0, |(issues, prs)| {
+            let closed = issues as f64 + prs as f64;
+            let total = closed + summary.open_issues as f64;
+            if total == 0.0 {
+                3.0
+            } else {
+                (closed / total * 5.0).clamp(0.5, 5.0)
+            }
+        });
     (0.5 * push + 0.3 * release + 0.2 * triage).clamp(0.0, 5.0)
 }
 
@@ -342,18 +347,25 @@ fn adoption_score(summary: &RepoSummary, registry: Option<&RegistryInfo>) -> f64
 }
 
 fn community_score(summary: &RepoSummary, detail: Option<&RepoDetails>) -> f64 {
-    let activity = summary.open_issues + summary.closed_issues + summary.merged_prs;
-    let mut score = tier_score(
-        activity,
-        &[
-            (10_000, 5.0),
-            (1_000, 4.5),
-            (200, 4.0),
-            (50, 3.5),
-            (10, 3.0),
-            (1, 2.0),
-        ],
-    );
+    let mut score = summary
+        .closed_issues
+        .zip(summary.merged_prs)
+        .map_or(3.0, |(issues, prs)| {
+            tier_score(
+                summary
+                    .open_issues
+                    .saturating_add(issues)
+                    .saturating_add(prs),
+                &[
+                    (10_000, 5.0),
+                    (1_000, 4.5),
+                    (200, 4.0),
+                    (50, 3.5),
+                    (10, 3.0),
+                    (1, 2.0),
+                ],
+            )
+        });
     if summary.topics.len() >= 3 {
         score += 0.25;
     }

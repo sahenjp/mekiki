@@ -32,24 +32,21 @@ fn parse_issue_items(
             .map(|b| clean(b, 2048))
             .unwrap_or_default();
         *prompt_injection_suspected |= binj;
+        let mut field = |key: &str, max| {
+            item.get(key).and_then(Value::as_str).map(|value| {
+                let (text, flagged) = clean(value, max);
+                *prompt_injection_suspected |= flagged;
+                text
+            })
+        };
         out.push(IssueItem {
             number: item.get("number").and_then(Value::as_u64).unwrap_or(0),
             title: clean_title,
             body: (!body.is_empty()).then_some(body),
-            state: item
-                .get("state")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
-            url: item
-                .get("html_url")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
+            state: field("state", 32).unwrap_or_default(),
+            url: field("html_url", 2048),
             is_pull_request: item.get("pull_request").is_some(),
-            created_at: item
-                .get("created_at")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
+            created_at: field("created_at", 64),
         });
     }
     out
@@ -146,6 +143,7 @@ pub async fn inspect_repo(
     topic_keyword: Option<&str>,
     files: &[String],
 ) -> Result<RepoInspect, ClientError> {
+    crate::clients::check_outbound(cfg, slug)?;
     let (owner, repo) =
         validate_repo_slug(slug).map_err(|e| ClientError::Invalid(e.to_string()))?;
     let mut out = RepoInspect {
@@ -399,4 +397,16 @@ pub async fn inspect_repo(
         .unwrap_or_default();
     out.install_hook_present = build_rs_present || !npm_hooks.is_empty();
     Ok(out)
+}
+
+#[test]
+fn issue_metadata_is_sanitized() {
+    let secret = format!("ghp_{}", "A".repeat(36));
+    let issue = serde_json::json!({"state":secret,"html_url":secret,"created_at":secret});
+    let mut flagged = false;
+    let items = parse_issue_items(&[issue], None, &mut flagged);
+    let item = &items[0];
+    assert_eq!(item.state, "[REDACTED]");
+    assert_eq!(item.url.as_deref(), Some("[REDACTED]"));
+    assert_eq!(item.created_at.as_deref(), Some("[REDACTED]"));
 }

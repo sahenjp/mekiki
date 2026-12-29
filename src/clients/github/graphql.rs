@@ -103,13 +103,11 @@ fn summary_from_graphql(v: &Value, slug: &str) -> RepoSummary {
         closed_issues: v
             .get("closedIssues")
             .and_then(|x| x.get("totalCount"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
+            .and_then(Value::as_u64),
         merged_prs: v
             .get("mergedPrs")
             .and_then(|x| x.get("totalCount"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
+            .and_then(Value::as_u64),
         prompt_injection_suspected: false,
     }
 }
