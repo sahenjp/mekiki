@@ -1,8 +1,8 @@
 # mekiki
 
-> Privacy-first OSS supply-chain gate for AI coding agents: verify packages and repositories against real registries before installation, and block typosquatted or AI-invented (slopsquatted) package names automatically.
+> Read-only verification and forensic scrutiny engine for AI agents and researchers: verify packages, repositories, scientific papers, AI model weights, agent skills, advisories, and native binaries before installing, loading, executing, or citing them.
 
-mekiki checks packages and repositories before installation, compares OSS candidates and audits 25 manifest and lockfile formats. It also checks papers, research artifacts, models, datasets and advisories.
+mekiki checks packages and repositories across 15 ecosystems, audits 25 manifest and lockfile formats, verifies scientific papers and research artifacts (PDF figure reuse, JATS XML tables/reagents, statistics, spreadsheets), inspects local ML model checkpoints (Pickle/PyTorch, Safetensors, GGUF) without executing code, and audits ELF/PE/Mach-O/WASM binaries.
 
 The 15 supported ecosystem keys are `crates`, `npm`, `pypi`, `rubygems`, `go`, `packagist`, `nuget`, `hackage`, `maven`, `hex`, `pub`, `conan`, `vcpkg`, `opam` and `github` (repository only).
 
@@ -25,7 +25,7 @@ mekiki doctor                # verify environment and connectivity
 - `mekiki inspect <owner/repo>`: read-only look at one repository, no cloning; automatically detects and scans agent instruction files (`SKILL.md`, `AGENTS.md`, `CLAUDE.md`, `.cursorrules`, `.github/copilot-instructions.md`).
 - `mekiki scan-skill <path>`: offline static scan of an AI agent skill file or directory for prompt injection, Unicode/HTML/ANSI smuggling, exfiltration, risky helper scripts, unexpected binaries/dotfiles, and typosquatted installs. Supports `--sarif <path>`, `--fail-on <low|medium|high|critical>`, and `--verify-sha256 <hex>`. Refuses symlinks and never executes code.
 - `mekiki paper <target>`: verify a paper or use `--refs` or `--cites` to trace citations. Pass the whole citation result to `imozuru_bridge.py export --round 2`.
-- `mekiki scrutinize <target>`: check statistics, spreadsheets, code, PDFs, raster figure reuse (`--kind image`) and JATS XML tables and reagents (`--kind jats`). A single local article supports `--gencode PATH` for a transcript FASTA. Generic directories compare figures across files. Imozuru topics check quotes. URL scrutiny uses RustCrawl. Choose `--profile general|paper|supply-chain` and inspect suppressed findings and skipped files.
+- `mekiki scrutinize <target>`: check statistics, spreadsheets, code, PDFs, raster figure reuse (`--kind image`), JATS XML tables and reagents (`--kind jats`), local ML model checkpoints (`--kind model`: Pickle/PyTorch ZIP, Safetensors, GGUF), and native binaries or WebAssembly (`--kind binary`: ELF, PE, Mach-O, WASM). A single local article supports `--gencode PATH` for a transcript FASTA. Generic directories compare figures across files and include binary/model artifacts. Imozuru topics check quotes. URL scrutiny uses RustCrawl. Choose `--profile general|paper|supply-chain` and inspect suppressed findings and skipped files.
 - `mekiki model <id>`: verify a Hugging Face model or dataset.
 - `mekiki advisory <id>`: check an advisory against OSV.
 - `mekiki alternatives <target>`: maintained replacements for a stale or bloated library.
@@ -49,7 +49,7 @@ Register with `mekiki setup --client <client>`. 11 tools, all read-only (annotat
 - `oss_audit` (read-only): bounded dependency verification. Review `truncated_count` and `unverified_source` warnings. Takes inline `manifest_type` + `manifest_content` or a `packages` list; never reads filesystem paths.
 - `oss_scan_skill` (read-only, offline): static scan of inline AI agent skill content (`skill_content` or `files`) for prompt injection, hidden Unicode/HTML/ANSI smuggling, risky scripts, and typosquatted install commands, returning a deterministic SHA-256 digest. Never reads filesystem paths or executes code.
 - `oss_verify_paper`: check paper identity, retractions and trials, discover papers or follow citations with `mode` set to `refs` or `cites`.
-- `oss_scrutinize_artifact` (offline): supply `kind` and inline `content` (up to 700 KiB). Kinds are `text`, `jats`, `csv`, `code`, `xlsx_base64`, `pdf_base64` and `image_base64`. Read `verdict`, `findings` and `recommended_action`. No paths or URLs.
+- `oss_scrutinize_artifact` (offline): supply `kind` and inline `content` (up to 700 KiB). Kinds are `text`, `jats`, `csv`, `code`, `xlsx_base64`, `pdf_base64`, `image_base64`, `binary_base64` and `model_base64`. Read `verdict`, `findings` and `recommended_action`. No paths or URLs.
 - `oss_verify_model`: search or verify models and datasets, including weight formats, custom code and linked papers.
 - `oss_verify_advisory`: look up CVE, GHSA and other OSV advisory IDs.
 

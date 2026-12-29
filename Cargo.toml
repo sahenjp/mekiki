@@ -4,11 +4,11 @@ version = "2026.12.10"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
-description = "Read-only OSS discovery, comparison, inspection, and anti-slopsquatting verification MCP server and CLI"
+description = "Read-only verification and forensic scrutiny engine for OSS, papers, AI models, skills, advisories, and binaries"
 repository = "https://github.com/sahenjp/mekiki"
 homepage = "https://github.com/sahenjp/mekiki"
 readme = "README.md"
-keywords = ["mcp", "github", "oss", "cli", "security"]
+keywords = ["mcp", "security", "forensics", "supply-chain", "cli"]
 categories = ["command-line-utilities", "development-tools"]
 
 [lints.cargo]

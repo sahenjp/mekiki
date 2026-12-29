@@ -89,6 +89,9 @@ $ mekiki scrutinize ./panel.png --kind image
 $ mekiki scrutinize ./article.nxml --kind jats --profile paper
 $ mekiki scrutinize ./article.nxml --gencode transcripts.fa.gz --json
 $ mekiki scrutinize ./supplement --json --sarif figures.sarif --fail-on high
+$ mekiki scrutinize ./checkpoint.pt --kind model
+$ mekiki scrutinize ./model.gguf --kind model
+$ mekiki scrutinize ./release/app --kind binary --profile supply-chain
 $ mekiki scrutinize https://arxiv.org/abs/1706.03762
 $ mekiki scrutinize ./analysis.py --kind code
 ```
@@ -100,16 +103,18 @@ $ mekiki scrutinize ./analysis.py --kind code
 - **JATS XML.** For `.xml` or `.nxml` articles, table closure checks compare counts with percentages and ratios with intervals and p-values. Reagent checks flag inconsistent primer pairs, duplexes and target labels. For one local article, `--gencode PATH` adds a comparison against a GENCODE transcript FASTA (plain or `.gz`).
 - **Figures and PDFs.** Raster checks look for reused regions within an image and among embedded PDF figures, including rotated, resized or mirrored regions. Review the original panels for legitimate reuse. PDF checks also cover actions, embedded files, incremental updates, hidden or covered text and repeated plot lines.
 - **Data and code.** Review CSV/TSV column patterns, hidden XLSX sheets, formulas, cached values and external references. Check code and generated text for possible synthetic results, leaked instructions and secrets. Use `extracted_refs` to follow identifiers.
+- **ML model weights (`--kind model`).** Static zero-execution opcode inspection of Pickle (protocols 0-5) and PyTorch ZIP checkpoints (`.pt`/`.pth`/`.ckpt`) for code-execution callables (`os.system`, `subprocess`, `eval`, etc.) and ZIP path traversal, Safetensors offset bounds/overlap/trailing-payload checks, and GGUF `tokenizer.chat_template` Jinja2 SSTI gadget detection.
+- **Native binaries & WASM (`--kind binary`).** Zero-execution inspection of ELF (32/64), PE/COFF, Mach-O (single and universal/Fat), and WebAssembly modules: NX/PIE/RELRO/ASLR/RWX hardening, per-section Shannon entropy and packer markers, trailing overlays and polyglots, single-byte XOR-obfuscated IOC probing, sensitive WASI host imports, and embedded secrets/prompt injection. `--kind auto` detects binaries and models by both extension and header magic bytes.
 
 #### Directories and output
 
 A generic directory scan returns a `CorpusReport`. Read `files` for within-file findings, `cross_file.findings` for matches across raster files and PDFs, and `files_skipped` for coverage gaps. The scan skips symlinks and ignores dot-prefixed names. Limits are 2,000 candidates, depth 6, 16 MiB per file and 400 figures per comparison batch. Imozuru markers select the separate mode below first.
 
-`--profile general` (default) keeps everything. `--profile paper` drops only `secret_exposure`. `--profile supply-chain` keeps prompt injection, secrets and selected PDF safety and incomplete-analysis rules. `suppressed_findings` counts omitted findings by rule. Filtering cannot turn a warning or failure into `Pass`.
+`--profile general` (default) keeps everything. `--profile paper` drops only `secret_exposure`. `--profile supply-chain` keeps prompt injection, secrets, binary and ML model artifact findings, and selected PDF safety and incomplete-analysis rules. `suppressed_findings` counts omitted findings by rule. Filtering cannot turn a warning or failure into `Pass`.
 
 JSON findings include `rule_id`, `category`, `severity` (`Info`, `Low`, `Medium`, `High`, `Critical`), `location`, `detail`, `evidence` and `remediation`. `--fail-on` defaults to `high` and exits 2 for retained findings at or above the threshold. Check the verdict and skipped files even on exit 0. `--sarif` writes SARIF 2.1.0 with a finding-specific hash under `partialFingerprints["mekikiForensic/v1"]`. See [SCHEMA.md](SCHEMA.md) for the fingerprint inputs and supported extensions.
 
-MCP `oss_scrutinize_artifact` accepts only inline `content` (up to 700 KiB). Use `kind: "jats"` for XML and `kind: "image_base64"` for an encoded raster. Paths, URLs and `--gencode` are CLI-only for this workflow.
+MCP `oss_scrutinize_artifact` accepts only inline `content` (up to 700 KiB). Use `kind: "jats"` for XML and `kind: "image_base64"`, `"binary_base64"`, or `"model_base64"` for base64-encoded rasters, binaries, or ML weights. Paths, URLs and `--gencode` are CLI-only for this workflow.
 
 #### Auditing an `imozuru` topic directory
 

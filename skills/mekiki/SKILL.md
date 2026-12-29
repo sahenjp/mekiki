@@ -52,18 +52,20 @@ When the question is which work came before or after a paper rather than whether
 
 ### Checking articles, figures and directories
 
-Use `oss_scrutinize_artifact` for inline `content` up to 700 KiB. Send JATS XML as `kind: "jats"` and base64 raster data as `kind: "image_base64"`. Use the CLI for local files, directories and URL scrutiny.
+Use `oss_scrutinize_artifact` for inline `content` up to 700 KiB. Send JATS XML as `kind: "jats"`, base64 rasters as `kind: "image_base64"`, base64 native/WASM binaries as `kind: "binary_base64"`, and base64 Pickle/PyTorch/Safetensors/GGUF models as `kind: "model_base64"`. Use the CLI for local files, directories and URL scrutiny.
 
 ```sh
 mekiki scrutinize ./panel.png --kind image --json
 mekiki scrutinize ./article.nxml --kind jats --profile paper --json
 mekiki scrutinize ./article.nxml --gencode transcripts.fa.gz --json
+mekiki scrutinize ./checkpoint.pt --kind model --json
+mekiki scrutinize ./release/app --kind binary --profile supply-chain --json
 mekiki scrutinize ./supplement --json
 ```
 
-JATS checks cover prose, table closure and reagent labels. For a single local article, `--gencode` adds a comparison with a local GENCODE transcript FASTA (plain or gzipped). A generic directory scan compares raster images and embedded PDF figures across files. Read `files`, `cross_file.findings` and `files_skipped` in the `CorpusReport`. Check the original panels before drawing conclusions from a match. The Imozuru markers below take precedence over generic directory scanning.
+JATS checks cover prose, table closure and reagent labels. For a single local article, `--gencode` adds a comparison with a local GENCODE transcript FASTA (plain or gzipped). A generic directory scan compares raster images and embedded PDF figures across files and also examines supported binary and model extensions. Read `files`, `cross_file.findings` and `files_skipped` in the `CorpusReport`. Check the original panels before drawing conclusions from a match. The Imozuru markers below take precedence over generic directory scanning.
 
-`--profile general` keeps every finding. `--profile paper` suppresses only `secret_exposure`. `--profile supply-chain` retains prompt injection, secrets and selected PDF safety and incomplete-analysis rules. The MCP field is `profile`. Report any `suppressed_findings` by rule. Filtering can leave a `Warn` verdict with no visible findings.
+`--profile general` keeps every finding. `--profile paper` suppresses only `secret_exposure`. `--profile supply-chain` retains prompt injection, secrets, binary and ML model artifact findings, and selected PDF safety and incomplete-analysis rules. The MCP field is `profile`. Report any `suppressed_findings` by rule. Filtering can leave a `Warn` verdict with no visible findings.
 
 ### Auditing an imozuru corpus
 

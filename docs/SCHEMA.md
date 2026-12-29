@@ -1,8 +1,8 @@
-# JSON output contract (v1.5.0)
+# JSON output contract (v1.6.0)
 
 This document is the stability contract for machine-readable output produced by `mekiki`: CLI `--json` output and the JSON returned by the MCP tools `oss_discover`, `oss_compare`, `oss_inspect`, `oss_verify`, `oss_alternatives`, `oss_audit`, `oss_scan_skill`, `oss_verify_paper`, `oss_scrutinize_artifact`, `oss_verify_model`, and `oss_verify_advisory`. Consumers should be able to build against this document without reading the source.
 
-The contract has its own version, independent of the crate version. Current contract version: **1.5.0** (additive, non-breaking over 1.4.0). Version 1.5.0 covers scrutiny profiles, `suppressed_findings`, optional `reagents_checked` and `formulas_checked` counters, JATS and raster inputs, and the generic directory `CorpusReport`. Version 1.4.0 added four tool documents (`paper` / `oss_verify_paper`, `scrutinize` / `oss_scrutinize_artifact`, `model` / `oss_verify_model`, `advisory` / `oss_verify_advisory`), three additive `DoctorReport` fields, and the widened ecosystem and manifest coverage described below. The compatibility policy is defined in [Compatibility policy](#compatibility-policy).
+The contract has its own version, independent of the crate version. Current contract version: **1.6.0** (additive, non-breaking over 1.5.0). Version 1.6.0 adds offline native binary (`binary` / `binary_base64`: ELF, PE, Mach-O, WebAssembly) and local ML model artifact (`model` / `model_base64`: Pickle, PyTorch ZIP, Safetensors, GGUF) scrutiny kinds, including corpus directory support. Version 1.5.0 covers scrutiny profiles, `suppressed_findings`, optional `reagents_checked` and `formulas_checked` counters, JATS and raster inputs, and the generic directory `CorpusReport`. Version 1.4.0 added four tool documents (`paper` / `oss_verify_paper`, `scrutinize` / `oss_scrutinize_artifact`, `model` / `oss_verify_model`, `advisory` / `oss_verify_advisory`), three additive `DoctorReport` fields, and the widened ecosystem and manifest coverage described below. The compatibility policy is defined in [Compatibility policy](#compatibility-policy).
 
 The `mekiki` release itself is versioned with CalVer (`YYYY.M.PATCH`, for example `2026.12.4`). That is independent of this contract version: the contract keeps its own SemVer and continues to follow the additive, non-breaking discipline defined in [Compatibility policy](#compatibility-policy).
 
@@ -65,7 +65,7 @@ Severity is ordered `Pass` < `Warn` < `Fail`. A report-level status is always th
 | `status` | `VerifyReport` | `PaperVerifyReport` | `ModelVerifyReport` | `AdvisoryVerifyReport` | `ArtifactScrutinyReport` | `ScanSkillReport` |
 |---|---|---|---|---|---|---|
 | `Pass` | `install` | `cite_or_use` | `use` | `reference` | `accept` | `allow` |
-| `Warn` | `review_warnings` | `review_warnings` | `review_warnings` | `review_warnings` | `review_warnings` | `review_warnings` |
+| `Warn` | `review_warnings` | `review_warnings` | `review_warnings` | `review_warnings` | `review_findings` | `review_warnings` |
 | `Fail` | `reject` | `reject` | `reject` | `reject` | `reject` | `reject` |
 
 The asymmetry is deliberate. "Warn" and "Fail" are safety verdicts and read identically everywhere, so a consumer can key on those two strings regardless of which tool produced the document. The `Pass` value is an affordance, not a verdict: installing a package, citing a paper, loading a model, consulting an advisory, and accepting an artifact are different actions, and flattening them into one string would force a caller to guess which action was meant.
@@ -513,7 +513,7 @@ A citation list is a lead list. Membership says nothing about a paper's retracti
 
 ### `scrutinize` / `oss_scrutinize_artifact`
 
-The CLI checks for directories first (see below). A local file is limited to 16 MiB. `--kind auto` selects by extension, falling back to text. Explicit file kinds are `text`, `jats`, `csv`, `xlsx`, `pdf`, `image` and `code`. Only a single local JATS article supports `--gencode PATH` for an additional check against a GENCODE transcript FASTA (plain or `.gz`).
+The CLI checks for directories first (see below). A local file is limited to 16 MiB. `--kind auto` selects by extension and header magic bytes (ELF, PE, Mach-O, WASM, GGUF, Safetensors, Pickle, PyTorch ZIP), falling back to text. Explicit file kinds are `text`, `jats`, `csv`, `xlsx`, `pdf`, `image`, `binary`, `model` and `code`. Only a single local JATS article supports `--gencode PATH` for an additional check against a GENCODE transcript FASTA (plain or `.gz`).
 
 URL scrutiny is CLI-only. `mekiki scrutinize https://example.org/article --json` (or `--kind url`) uses RustCrawl and returns `UrlScrutinyReport`. It checks extracted text, without scanning the original PDF bytes.
 
@@ -521,8 +521,8 @@ Over MCP, `oss_scrutinize_artifact` takes inline content only. The server handle
 
 | Field | Type | Notes |
 |---|---|---|
-| `kind` | string | Required. `text`, `jats`, `csv`, `code`, `xlsx_base64`, `pdf_base64` or `image_base64` |
-| `content` | string | Required. Inline text, XML, CSV/TSV or code, or base64 for the three binary kinds. Maximum 700 KiB in UTF-8 before base64 decoding |
+| `kind` | string | Required. `text`, `jats`, `csv`, `code`, `xlsx_base64`, `pdf_base64`, `image_base64`, `binary_base64` or `model_base64` |
+| `content` | string | Required. Inline text, XML, CSV/TSV or code, or base64 for the binary/model/document kinds. Maximum 700 KiB in UTF-8 before base64 decoding |
 | `source` | string, optional | Report label, default `inline` |
 | `filename` | string, optional | Code filename hint, defaulting to the source label |
 | `profile` | string, optional | `general` (default), `paper` or `supply-chain` |
@@ -535,7 +535,7 @@ The result is an `ArtifactScrutinyReport`:
 | Field | Type | Notes |
 |---|---|---|
 | `source` | string | Cleaned basename, relative file label, directory label, URL or inline label |
-| `artifact_kind` | string | `text`, `jats`, `csv`, `xlsx`, `pdf`, `image`, `code` or `corpus` (directory aggregate) |
+| `artifact_kind` | string | `text`, `jats`, `csv`, `xlsx`, `pdf`, `image`, `binary`, `model`, `code` or `corpus` (directory aggregate) |
 | `sha256` | string | SHA-256 of the examined bytes, or of the directory listing defined in the SARIF section for `corpus` |
 | `verdict` | VerifyStatus | `Pass`, `Warn`, or `Fail` |
 | `recommended_action` | string | `accept`, `review_findings`, or `reject` |
@@ -550,7 +550,7 @@ The result is an `ArtifactScrutinyReport`:
 | `profile` | string | Profile the findings were narrowed to |
 | `suppressed_findings` | object, optional | Count per `rule_id` that the profile left out; absent when nothing was suppressed |
 
-The `general` profile keeps all findings. `paper` drops `secret_exposure`. `supply-chain` retains prompt injection, exposed secrets and selected PDF safety and incomplete-analysis rules. The score uses retained findings (Info 0, Low 5, Medium 15, High 35, Critical 60, capped at 100). High or Critical gives `Fail`, Low or Medium gives `Warn`, otherwise `Pass`. Filtering an existing non-pass report cannot produce `Pass`. In that case the minimum is `Warn` even if the remaining score is zero. Counts of suppressed rules appear separately.
+The `general` profile keeps all findings. `paper` drops `secret_exposure`. `supply-chain` retains prompt injection, exposed secrets, binary and model artifact findings, and selected PDF safety and incomplete-analysis rules. The score uses retained findings (Info 0, Low 5, Medium 15, High 35, Critical 60, capped at 100). High or Critical gives `Fail`, Low or Medium gives `Warn`, otherwise `Pass`. Filtering an existing non-pass report cannot produce `Pass`. In that case the minimum is `Warn` even if the remaining score is zero. Counts of suppressed rules appear separately.
 
 The optional CLI flag `--fail-on low|medium|high|critical` defaults to `high`. Exit 2 requires a retained finding at or above the threshold or an Imozuru quote mismatch. A warning alone, including a warning about coverage, need not trigger it.
 
@@ -559,7 +559,7 @@ The optional CLI flag `--fail-on low|medium|high|critical` defaults to `high`. E
 | Field | Type | Notes |
 |---|---|---|
 | `rule_id` | string | Stable rule identifier, for example `stat_decision_error`, `stat_grim_inconsistency`, `column_linear_ramp`, or `pdf_active_javascript` |
-| `category` | string | `stats_closure`, `spreadsheet`, `pdf_xray`, `code_synthesis`, `llm_leakage`, `prompt_injection`, `jats`, `image_forensics` or `reagent_forensics`. Imozuru quote mismatches use `quote_integrity` in SARIF |
+| `category` | string | `stats_closure`, `spreadsheet`, `pdf_xray`, `code_synthesis`, `llm_leakage`, `prompt_injection`, `jats`, `image_forensics`, `reagent_forensics`, `binary` or `model`. Imozuru quote mismatches use `quote_integrity` in SARIF |
 | `severity` | string | `Info`, `Low`, `Medium`, `High` or `Critical` (PascalCase in JSON) |
 | `location` | string | Where the finding applies, such as a table and line |
 | `detail` | string | Human-readable evidence |
@@ -616,6 +616,8 @@ Traversal uses sorted entries, ignores dot-prefixed names and skips symlinks. Th
 - PDF and data: `.pdf`, `.xlsx`, `.csv`, `.tsv`.
 - JATS articles: `.xml`, `.nxml`.
 - Figures: `.png`, `.jpg`, `.jpeg`, `.tif`, `.tiff`, `.gif`, `.bmp`, `.webp`.
+- Binaries and WebAssembly: `.wasm`, `.elf`, `.so`, `.dll`, `.exe`, `.dylib`.
+- ML model artifacts: `.pkl`, `.pickle`, `.pt`, `.pth`, `.ckpt`, `.safetensors`, `.gguf`.
 - Code and text: `.py`, `.r`, `.jl`, `.txt`, `.md`.
 
 Unreadable directories, traversal limits and skipped supported files raise an otherwise passing verdict to `Warn`, except for images smaller than 48 pixels on either side and non-article XML. Unsupported extensions alone do not raise the verdict. An empty directory or one containing only unsupported files, small images or non-article XML yields an error. SARIF and the severity threshold use a merged report that includes both file and cross-file findings.
