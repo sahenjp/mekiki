@@ -1153,7 +1153,7 @@ fn resources(objects: &[PdfObject], latest: &BTreeMap<u64, usize>) -> Resources 
     let mut result = Resources::default();
     let mut remaining = 131_072usize;
     let work = std::cell::Cell::new(MAX_MALFORMED_SCAN);
-    let mut load = |v| {
+    let load = |v| {
         let body = resolve(v, objects, latest)?;
         work.set(work.get().checked_sub(body.len())?);
         Some(body)
@@ -1198,7 +1198,7 @@ fn resources(objects: &[PdfObject], latest: &BTreeMap<u64, usize>) -> Resources 
                 continue;
             };
             let mut font = Font::default();
-            if let Some(widths) = field(body, b"/Widths").and_then(&mut load) {
+            if let Some(widths) = field(body, b"/Widths").and_then(load) {
                 let first = dict_image_dim(body, b"/FirstChar").unwrap_or(0);
                 let mut i = 1;
                 for n in first..=255 {
@@ -1208,7 +1208,7 @@ fn resources(objects: &[PdfObject], latest: &BTreeMap<u64, usize>) -> Resources 
                     font.widths.insert(n, w / 1000.);
                 }
             }
-            let encoding = field(body, b"/Encoding").and_then(&mut load);
+            let encoding = field(body, b"/Encoding").and_then(load);
             if let Some(diff) = encoding.and_then(|e| field(e, b"/Differences")) {
                 let mut i = 1;
                 let mut index = 0u16;
