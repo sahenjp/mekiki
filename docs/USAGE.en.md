@@ -22,7 +22,7 @@ Detailed reference moved over from the README. If you are new here, start with t
 | `doctor` | Runs environment and connectivity diagnostics, including the search and crawl endpoints and the active compute backend | `mekiki doctor` |
 | `setup` | Prints MCP, hook, and recommended companion stack setup snippets | `mekiki setup --client claude-code` |
 
-Use `--json` for machine-readable reports. For `audit`, check `warned`, `failed` and `truncated_count` even on exit 0. Non-registry sources can appear as `unverified_source` warnings. In text mode, `mekiki hook --json` emits a `HookDecision` for both allowed and blocked evaluated installs. A command with neither targets nor policy blocks can exit silently. Inspect the local cache with `mekiki cache stats`.
+Use `--json` for machine-readable reports. By default `audit` exits 0; pass `--fail-on fail` or `--fail-on warn` for CI gating, or check `warned`, `failed` and `truncated_count`. Non-registry sources can appear as `unverified_source` warnings. In text mode, `mekiki hook --json` emits a `HookDecision` for every decision, including ordinary allowed commands. Inspect the local cache with `mekiki cache stats`.
 
 ## Actual output of `mekiki compare`
 

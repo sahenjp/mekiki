@@ -330,7 +330,7 @@ The optional `limit` argument accepts 1 to 100. It defaults to 50 for manifest a
 
 Manifest parsing collects non-registry dependencies (such as Git, path, URL or custom-registry sources) in `ParsedManifest.unverified_sources`. This is internal. The JSON report appends these as `results` entries within the limit, with `target` set to a `kind:name` label, `ecosystem: "unverified-source"`, `status: "Warn"` and the `unverified_source` check and risk flag. They contribute to `warned`. Excess markers contribute to `truncated_count`.
 
-A successful `audit` command exits 0 even when results include warnings or failures. Gate on the JSON counts and results. The optional `--fail-on` flag belongs to `scan-skill` and `scrutinize`, and is unavailable on `audit`.
+By default, a successful `audit` command exits 0 even when results include warnings or failures. Pass `--fail-on fail` or `--fail-on warn` on the CLI to exit 1 when matching verdicts (or truncated packages under `warn`) are present.
 
 The inline `packages` entries are `AuditTarget` objects: `ecosystem` (string), `package` (string), and an optional `version` (string) that pins the verification to a specific release.
 

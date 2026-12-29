@@ -1176,10 +1176,11 @@ fn cli_hook_checks_local_requirements_and_preserves_inline_targets() {
     let report: serde_json::Value = serde_json::from_slice(&decision.stdout).unwrap();
     assert_eq!(report["checked"].as_array().unwrap().len(), 1);
     let missing = format!("pip install -r '{}/missing'", dir.path().display());
-    assert!(
+    assert_eq!(
         run_mekiki_hook(&["--fail-closed", "--command", &missing])
             .status
-            .success()
+            .code(),
+        Some(2)
     );
     std::fs::File::create(&file)
         .unwrap()

@@ -22,7 +22,7 @@ README から移動した詳細リファレンスです。はじめての方は�
 | `doctor` | 環境と接続を診断 (検索・抽出エンドポイントとカーネルバックエンドを含む) | `mekiki doctor` |
 | `setup` | MCP / フック / 推奨コンパニオン構成の設定スニペットを表示 | `mekiki setup --client claude-code` |
 
-機械処理用のレポートには `--json` を使います。`audit` は終了コードが 0 でも `warned`、`failed`、`truncated_count` を確認してください。レジストリ外の依存は `unverified_source` の警告として報告されることがあります。テキスト形式の `mekiki hook --json` は、評価したインストールを許可・拒否のどちらでも `HookDecision` として出力します。対象もポリシー違反もなければ出力せずに終了することがあります。ローカルキャッシュは `mekiki cache stats` で確認できます。
+機械処理用のレポートには `--json` を使います。`audit` は既定では終了コード 0 を返すため、CI でゲートする場合は `--fail-on fail` または `--fail-on warn` を使うか、`warned`、`failed`、`truncated_count` を確認してください。レジストリ外の依存は `unverified_source` の警告として報告されることがあります。テキスト形式の `mekiki hook --json` は、通常コマンドを含めすべての判定で `HookDecision` を出力します。ローカルキャッシュは `mekiki cache stats` で確認できます。
 
 ## `mekiki compare` の実際の出力
 

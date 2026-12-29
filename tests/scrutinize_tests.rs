@@ -1113,9 +1113,7 @@ async fn mcp_inline_image_jats_and_encrypted_pdf_dispatch() {
         json!({"kind":"jats","content":"<results>ok</results>"}),
     )
     .await;
-    let report = &result["structuredContent"];
-    assert!(rule_ids(report).contains(&"jats_incomplete"), "{result}");
-    assert_eq!(report["verdict"], "Warn");
+    assert_eq!(result["isError"], true, "{result}");
 
     let encrypted = b"%PDF-1.7\n1 0 obj<</Type/Catalog/Encrypt 9 0 R>>endobj\n%%EOF";
     let result = call_tool(
@@ -1366,7 +1364,7 @@ fn cli_audit_fail_on_gates_the_exit_code() {
     Cache::open(dir.path().join("cache.db"))
         .unwrap()
         .put(
-            "registry:pypi:ghost-package",
+            "registry-version:pypi:ghost-package@1.0",
             "registry",
             &serde_json::to_string(&missing).unwrap(),
             None,
