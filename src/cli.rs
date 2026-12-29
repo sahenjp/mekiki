@@ -11,11 +11,14 @@ use crate::hook::{
     extract_install_plan_with_policy, format_block_message, format_claude_code_deny,
     parse_hook_stdin,
 };
-use crate::mcp::http::{DaemonState, build_router, load_or_create_token, token_file_path};
+use crate::mcp::http::{
+    DaemonState, HEADER_READ_TIMEOUT, SHUTDOWN_GRACE, build_router, load_or_create_token,
+    token_file_path,
+};
 use crate::scoring::ScoredCandidate;
 use crate::security::{scrub_secrets, validate_repo_slug};
 use crate::verify::{VerifyCheck, VerifyReport, VerifyStatus};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -183,6 +186,12 @@ pub enum Command {
         fail_on: String,
     },
     /// Audit dependencies listed in a manifest file
+    // `--fail-on` goes through the builder so the public variant keeps its fields.
+    #[command(arg(clap::Arg::new("fail_on")
+        .long("fail-on")
+        .value_name("VERDICT")
+        .value_parser(["fail", "warn"])
+        .help("Exit 1 on this verdict or worse (warn also covers skipped packages)")))]
     Audit {
         #[arg(value_name = "PATH")]
         path: PathBuf,
@@ -245,15 +254,11 @@ pub enum CacheAction {
 }
 
 fn parse_privacy(raw: &str) -> Result<PrivacyProfile, String> {
-    match raw.to_ascii_lowercase().replace(['_', '-'], "").as_str() {
-        "strict" => Ok(PrivacyProfile::Strict),
-        "selfhosted" => Ok(PrivacyProfile::SelfHosted),
-        "standard" => Ok(PrivacyProfile::Standard),
-        "offline" => Ok(PrivacyProfile::Offline),
-        _ => Err(format!(
+    PrivacyProfile::parse(raw).map_err(|_| {
+        format!(
             "invalid privacy profile: {raw} (expected strict, self-hosted, standard, or offline)"
-        )),
-    }
+        )
+    })
 }
 
 pub async fn run() -> ExitCode {
@@ -265,15 +270,27 @@ pub async fn run() -> ExitCode {
         )
         .init();
 
-    let cli = Cli::parse();
-    let json = cli.json;
-    let cfg = match build_config(&cli) {
-        Ok(c) => c,
-        Err(e) => return fail(&e.to_string()),
+    let matches = Cli::command().get_matches();
+    let cli = match Cli::from_arg_matches(&matches) {
+        Ok(cli) => cli,
+        Err(e) => e.exit(),
     };
-    let engine = match Engine::new(cfg) {
-        Ok(e) => e,
-        Err(e) => return fail(&scrub_secrets(&e.to_string())),
+    let audit_fail_on = matches
+        .subcommand_matches("audit")
+        .and_then(|audit| audit.get_one::<String>("fail_on"));
+    let json = cli.json;
+    let engine = build_config(&cli)
+        .map_err(|e| e.to_string())
+        .and_then(|cfg| Engine::new(cfg).map_err(|e| e.to_string()));
+    let engine = match engine {
+        Ok(engine) => engine,
+        Err(e) => {
+            let message = scrub_secrets(&e);
+            return match &cli.command {
+                Command::Hook { format, .. } => hook_setup_error(&message, format, json),
+                _ => fail(&message),
+            };
+        }
     };
 
     match cli.command {
@@ -690,14 +707,15 @@ pub async fn run() -> ExitCode {
                 Some(c) => c,
                 None => match read_hook_stdin() {
                     Ok(c) => c,
-                    Err(e) => return hook_input_error(&e, fail_closed, &format),
+                    Err(e) => return hook_input_error(&e, fail_closed, &format, json),
                 },
             };
             let command = match parse_hook_stdin(&raw) {
                 Ok(Some(c)) => c,
-                Ok(None) => return hook_allow(&format),
-                Err(e) => return hook_input_error(&e, fail_closed, &format),
+                Ok(None) => return hook_pass(&format, json, Vec::new()),
+                Err(e) => return hook_input_error(&e, fail_closed, &format, json),
             };
+            let cwd = hook_payload_cwd(&raw);
             let mut plan = extract_install_plan_with_policy(&command, &engine.cfg.policy.hook);
             let mut seen: std::collections::BTreeSet<_> = plan
                 .targets
@@ -709,7 +727,7 @@ pub async fn run() -> ExitCode {
             let mut manifest_loaded = LoadedHookRequirements::default();
             for manifest in &plan.manifest_files {
                 collect_hook_requirements(
-                    std::path::Path::new(&manifest.path),
+                    &hook_manifest_path(&manifest.path, cwd.as_deref()),
                     0,
                     &mut manifest_visited,
                     &mut manifest_loaded,
@@ -723,22 +741,24 @@ pub async fn run() -> ExitCode {
                     .filter(|t| seen.insert((t.ecosystem.clone(), t.package.to_ascii_lowercase()))),
             );
             plan.policy_blocks.extend(manifest_loaded.policy_blocks);
-            for err in manifest_errors {
-                if fail_closed {
-                    return hook_input_error(&err, true, &format);
-                }
+            if fail_closed && let Some(err) = manifest_errors.first() {
+                return hook_input_error(err, true, &format, json);
+            }
+            for err in &manifest_errors {
                 eprintln!("warning: {err}");
             }
             if plan.targets.is_empty() && plan.policy_blocks.is_empty() {
-                return hook_allow(&format);
+                return hook_pass(&format, json, manifest_errors);
             }
             let reports = match verify_hook_packages(&engine, plan.targets).await {
                 Ok(r) => r,
                 Err(e) => {
-                    return hook_input_error(&scrub_secrets(&e.to_string()), fail_closed, &format);
+                    let message = scrub_secrets(&e.to_string());
+                    return hook_input_error(&message, fail_closed, &format, json);
                 }
             };
             let mut decision = evaluate_hook_reports(reports, strict, fail_closed);
+            decision.warnings.extend(manifest_errors);
             decision.blocked.extend(plan.policy_blocks);
             decision.allowed = decision.blocked.is_empty();
             emit_hook_decision(&decision, &format, json)
@@ -804,7 +824,19 @@ pub async fn run() -> ExitCode {
                     } else {
                         print!("{}", crate::audit::render_audit_markdown(&report));
                     }
-                    ExitCode::SUCCESS
+                    let gated = match audit_fail_on.map(String::as_str) {
+                        Some("fail") => report.failed > 0,
+                        // Unaudited overflow cannot count as a clean result.
+                        Some("warn") => {
+                            report.failed > 0 || report.warned > 0 || report.truncated_count > 0
+                        }
+                        _ => false,
+                    };
+                    if gated {
+                        ExitCode::FAILURE
+                    } else {
+                        ExitCode::SUCCESS
+                    }
                 }
                 Err(e) => fail(&scrub_secrets(&e.to_string())),
             }
@@ -1197,7 +1229,14 @@ fn collect_hook_requirements(
     }
     let content = match read_requirements_checked(path) {
         Ok(Some(c)) => c,
-        Ok(None) => return,
+        // Unchecked packages: the file may be created before the installer runs.
+        Ok(None) => {
+            errors.push(format!(
+                "requirements file not found: {}",
+                scrub_secrets(&path_str)
+            ));
+            return;
+        }
         Err(e) => {
             errors.push(e);
             return;
@@ -1352,24 +1391,89 @@ fn emit_hook_decision(decision: &HookDecision, format: &str, json: bool) -> Exit
     }
 }
 
-fn hook_input_error(message: &str, fail_closed: bool, format: &str) -> ExitCode {
-    if !fail_closed {
-        eprintln!("warning: {message}");
-        return hook_allow(format);
-    }
+/// Allows the command; `--json` still receives a full decision document.
+fn hook_pass(format: &str, json: bool, warnings: Vec<String>) -> ExitCode {
     let decision = HookDecision {
+        allowed: true,
+        blocked: Vec::new(),
+        warnings,
+        checked: Vec::new(),
+    };
+    emit_hook_decision(&decision, format, json)
+}
+
+fn hook_denial(source: &str, message: &str) -> HookDecision {
+    HookDecision {
         allowed: false,
         blocked: vec![BlockedPackage {
             ecosystem: "hook".to_owned(),
-            package: "stdin".to_owned(),
+            package: source.to_owned(),
             status: VerifyStatus::Fail,
             risk_flags: Vec::new(),
             summary: message.to_owned(),
         }],
         warnings: Vec::new(),
         checked: Vec::new(),
-    };
-    emit_hook_decision(&decision, format, false)
+    }
+}
+
+fn hook_input_error(message: &str, fail_closed: bool, format: &str, json: bool) -> ExitCode {
+    if !fail_closed {
+        eprintln!("warning: {message}");
+        return hook_pass(format, json, vec![message.to_owned()]);
+    }
+    emit_hook_decision(&hook_denial("stdin", message), format, json)
+}
+
+/// Denies with exit 2: hook hosts treat exit 1 as non-blocking.
+fn hook_setup_error(message: &str, format: &str, json: bool) -> ExitCode {
+    let decision = hook_denial("config", message);
+    // The exit code below overrides the per-format one.
+    let _ = emit_hook_decision(&decision, format, json);
+    // Hosts that block on exit 2 read the reason from stderr.
+    if format != "text" || json {
+        eprint!("{}", format_block_message(&decision));
+    }
+    ExitCode::from(2)
+}
+
+/// Working directory the host reports for the command being checked.
+fn hook_payload_cwd(raw: &str) -> Option<PathBuf> {
+    let payload: serde_json::Value = serde_json::from_str(raw.trim()).ok()?;
+    let text =
+        |value: &serde_json::Value| value.as_str().filter(|s| !s.is_empty()).map(PathBuf::from);
+    let session = payload.get("cwd").and_then(text);
+    let tool = payload.get("tool_input").and_then(|input| {
+        [
+            "cwd",
+            "workdir",
+            "working_directory",
+            "dir_path",
+            "directory",
+        ]
+        .iter()
+        .find_map(|key| input.get(key).and_then(text))
+    });
+    match (session, tool) {
+        (Some(session), Some(tool)) => Some(session.join(tool)),
+        (session, tool) => tool.or(session),
+    }
+}
+
+/// Anchors a requirements path where the shell would have opened it.
+fn hook_manifest_path(path: &str, cwd: Option<&std::path::Path>) -> PathBuf {
+    if is_remote_req_source(path) {
+        return PathBuf::from(path);
+    }
+    if let Some(rest) = path.strip_prefix("~/")
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest);
+    }
+    match cwd {
+        Some(cwd) => cwd.join(path),
+        None => PathBuf::from(path),
+    }
 }
 
 async fn verify_hook_packages(
@@ -1410,17 +1514,22 @@ async fn verify_hook_packages(
                     EngineError::Validation(_) => "[REDACTED]".to_owned(),
                     _ => scrub_secrets(&package),
                 };
+                let summary = format!(
+                    "target verification failed: {}",
+                    scrub_secrets(&err.to_string())
+                );
                 VerifyReport {
                     target: redacted_target,
                     ecosystem,
                     resolved_repo: None,
                     status: VerifyStatus::Fail,
-                    checks: Vec::new(),
+                    checks: vec![VerifyCheck {
+                        name: "validation".to_owned(),
+                        status: VerifyStatus::Fail,
+                        detail: summary.clone(),
+                    }],
                     risk_flags: vec!["target_invalid".to_owned()],
-                    summary: format!(
-                        "target verification failed: {}",
-                        scrub_secrets(&err.to_string())
-                    ),
+                    summary,
                 }
             }
         };
@@ -1513,9 +1622,14 @@ async fn serve(engine: Engine, port: u16, idle_timeout: u64, host: &str) -> Exit
     let state = Arc::new(DaemonState::new(engine, token, actual_port));
     let router = build_router(Arc::clone(&state));
     let shutdown = shutdown_signal(state, idle_timeout);
-    if let Err(e) = axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown)
-        .await
+    if let Err(e) = crate::mcp::http::serve(
+        listener,
+        router,
+        HEADER_READ_TIMEOUT,
+        SHUTDOWN_GRACE,
+        shutdown,
+    )
+    .await
     {
         return fail(&format!("daemon error: {e}"));
     }
@@ -1553,6 +1667,9 @@ async fn idle_watchdog(state: Arc<DaemonState>, idle_timeout: u64) {
     }
     loop {
         tokio::time::sleep(Duration::from_secs(5)).await;
+        if state.in_flight() > 0 {
+            continue;
+        }
         let last = state.last_activity.load(Ordering::Relaxed);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2050,7 +2167,7 @@ fn local_artifact(
             "pdf" => "pdf",
             "png" | "jpg" | "jpeg" | "tif" | "tiff" | "gif" | "bmp" | "webp" => "image",
             "csv" | "tsv" => "csv",
-            "xml" | "nxml" => "jats",
+            "xml" | "nxml" => "xml",
             "py" | "r" | "jl" => "code",
             _ => "text",
         }
@@ -2063,6 +2180,12 @@ fn local_artifact(
         "xlsx" => forensics::scrutinize_xlsx_bytes(&source, &bytes),
         _ => {
             let text = std::str::from_utf8(&bytes).map_err(|_| "Expected UTF-8 text")?;
+            // Only articles get the JATS parser; it would skip other XML's text.
+            let kind = match kind {
+                "xml" if forensics::jats::is_article(text) => "jats",
+                "xml" => "text",
+                other => other,
+            };
             Ok(match kind {
                 "jats" => {
                     let (mut report, article) = forensics::examine_jats(&source, text);
@@ -2273,6 +2396,10 @@ async fn scrutinize_imozuru(
         .collect();
     if engine.cfg.privacy != PrivacyProfile::Offline {
         cross_verify_imozuru(engine, &mut report).await;
+    } else if has_online_refs(&report.extracted_refs) {
+        report
+            .warnings
+            .push("Online cross-verification of references skipped in offline mode".into());
     }
     crate::imozuru::refresh_verdict(&mut report);
     if let Some(path) = sarif {
@@ -2343,19 +2470,40 @@ async fn scrutinize_imozuru(
     }
 }
 
+fn has_online_refs(refs: &forensics::ExtractedRefs) -> bool {
+    [
+        &refs.dois,
+        &refs.arxiv_ids,
+        &refs.pmids,
+        &refs.cve_ids,
+        &refs.ghsa_ids,
+        &refs.nct_ids,
+    ]
+    .iter()
+    .any(|ids| !ids.is_empty())
+}
+
 async fn cross_verify_imozuru(engine: &Engine, report: &mut crate::imozuru::ImozuruAuditReport) {
     let mut paper_targets = Vec::new();
+    // Bare digits are ambiguous to the paper lookup, so PMIDs carry a prefix.
+    let pmids = report
+        .extracted_refs
+        .pmids
+        .iter()
+        .map(|id| format!("pmid:{id}"));
     for target in report
         .extracted_refs
         .dois
         .iter()
         .chain(&report.extracted_refs.arxiv_ids)
+        .cloned()
+        .chain(pmids)
     {
         if paper_targets.len() >= 5 {
             break;
         }
-        if !paper_targets.contains(target) {
-            paper_targets.push(target.clone());
+        if !paper_targets.contains(&target) {
+            paper_targets.push(target);
         }
     }
     for target in paper_targets {

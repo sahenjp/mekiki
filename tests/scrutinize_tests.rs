@@ -892,3 +892,718 @@ fn cli_setup_stack_and_doctor_json_expose_expected_fields() {
     assert_eq!(doctor_json["crawl_url_configured"], false);
     assert_eq!(doctor_json["search_url_configured"], false);
 }
+
+/// An offline-friendly `mekiki` command isolated to `dir`.
+fn mekiki(dir: &std::path::Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mekiki"));
+    command
+        .env("MEKIKI_CACHE", dir.join("cache.db"))
+        .env("XDG_CONFIG_HOME", dir);
+    for name in [
+        "MEKIKI_POLICY",
+        "MEKIKI_PRIVACY",
+        "MEKIKI_SEARCH_URL",
+        "RUSTXNG_URL",
+        "SEARXNG_URL",
+        "MEKIKI_CRAWL_URL",
+        "RUSTCRAWL_URL",
+    ] {
+        command.env_remove(name);
+    }
+    command
+}
+
+fn run_with_stdin(mut command: Command, input: Vec<u8>) -> std::process::Output {
+    use std::process::Stdio;
+
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    // Written concurrently so bounded transport queues cannot deadlock the test.
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(&input);
+    });
+    let output = child.wait_with_output().unwrap();
+    writer.join().unwrap();
+    output
+}
+
+fn json_stdout(output: &std::process::Output) -> Value {
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|e| panic!("{e}: {output:?}"))
+}
+
+fn rule_ids(report: &Value) -> Vec<&str> {
+    report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|finding| finding["rule_id"].as_str())
+        .collect()
+}
+
+fn jats_table(headers: &[&str], row: &[&str]) -> String {
+    let cells = |tag: &str, values: &[&str]| {
+        values
+            .iter()
+            .map(|v| format!("<{tag}>{v}</{tag}>"))
+            .collect::<String>()
+    };
+    format!(
+        "<?xml version=\"1.0\"?><article><body><sec><p>Results are tabulated.</p>\
+         <table-wrap><label>Table 1</label><table><thead><tr>{}</tr></thead>\
+         <tbody><tr>{}</tr></tbody></table></table-wrap></sec></body></article>",
+        cells("th", headers),
+        cells("td", row),
+    )
+}
+
+fn negative_mean_jats() -> String {
+    jats_table(
+        &["Variable", "Mean", "SD", "Min", "Max"],
+        &["Change", "-5.2", "1.0", "-8", "-1"],
+    )
+}
+
+#[test]
+fn deeply_nested_pdf_arrays_do_not_abort_the_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let nest = "[".repeat(200_000);
+    let content = format!("BT /F1 12 Tf {nest} TJ ET");
+    let pdf = build_pdf(&[
+        format!("<< /Type /Catalog /Pages 2 0 R /X {nest} >>").into_bytes(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>".to_vec(),
+        stream_object("", content.as_bytes()),
+    ]);
+    let path = dir.path().join("nested.pdf");
+    std::fs::write(&path, pdf).unwrap();
+
+    let output = mekiki(dir.path())
+        .args(["--privacy", "offline", "--json", "scrutinize"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    // A stack overflow would kill the process with no exit code at all.
+    assert!(
+        matches!(output.status.code(), Some(0 | 2)),
+        "{:?}",
+        output.status
+    );
+    assert!(json_stdout(&output)["verdict"].is_string());
+}
+
+#[test]
+fn mcp_stdio_survives_hostile_input_and_classifies_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut lines = vec![
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+            "name":"oss_scrutinize_artifact",
+            "arguments":{"kind":"jats","content":negative_mean_jats()}}})
+        .to_string(),
+        "{}".to_owned(),
+        json!({"jsonrpc":"2.0","id":2,"method":"no/such"}).to_string(),
+        json!({"jsonrpc":"2.0","id":3}).to_string(),
+        json!({"jsonrpc":"1.0","id":4,"method":"ping"}).to_string(),
+        json!({"jsonrpc":"2.0","method":7}).to_string(),
+        json!({"jsonrpc":"2.0","id":[1],"method":"ping"}).to_string(),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}).to_string(),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{
+            "name":"oss_discover","arguments":{"query":"csv parser","privcy":"offline"}}})
+        .to_string(),
+    ];
+    let checked = lines.len() - 1;
+    lines.extend((100..300).map(|id| json!({"jsonrpc":"2.0","id":id,"method":"ping"}).to_string()));
+    let mut command = mekiki(dir.path());
+    command.args(["--privacy", "offline", "mcp"]);
+    let output = run_with_stdin(command, (lines.join("\n") + "\n").into_bytes());
+    assert!(output.status.success(), "{:?}", output.status);
+
+    let replies: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(replies.len(), checked + 200);
+    assert_eq!(replies[0]["result"]["isError"], false, "{}", replies[0]);
+    let codes: Vec<(Value, i64)> = replies[1..checked]
+        .iter()
+        .map(|r| (r["id"].clone(), r["error"]["code"].as_i64().unwrap()))
+        .collect();
+    assert_eq!(
+        codes,
+        [
+            (Value::Null, -32600),
+            (json!(2), -32601),
+            (json!(3), -32600),
+            (json!(4), -32600),
+            (Value::Null, -32600),
+            (Value::Null, -32600),
+            (json!(5), -32602),
+        ]
+    );
+    let typo = replies[checked - 1]["error"]["message"].as_str().unwrap();
+    assert!(typo.contains("privcy"), "{typo}");
+    assert_eq!(replies.last().unwrap()["id"], 299);
+}
+
+#[tokio::test]
+async fn mcp_tool_schemas_are_closed_and_reject_bad_arguments() {
+    let engine = offline_engine();
+    let list = handle_request(
+        &engine,
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+    )
+    .await
+    .unwrap();
+    for tool in list["result"]["tools"].as_array().unwrap() {
+        assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+    }
+    for arguments in [json!({"id":"CVE-2021-44228","mode":"verify"}), json!(["x"])] {
+        let response = handle_request(
+            &engine,
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+                   "params":{"name":"oss_verify_advisory","arguments":arguments}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response["error"]["code"], -32602, "{response}");
+    }
+}
+
+#[tokio::test]
+async fn mcp_inline_image_jats_and_encrypted_pdf_dispatch() {
+    let engine = offline_engine();
+
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_fn(96, 96, |x, y| {
+        image::Rgb([
+            (x * 7 % 256) as u8,
+            (y * 11 % 256) as u8,
+            (x * y % 256) as u8,
+        ])
+    })
+    .write_to(&mut png, image::ImageFormat::Png)
+    .unwrap();
+    let result = call_tool(
+        &engine,
+        "oss_scrutinize_artifact",
+        json!({"kind":"image_base64","content":base64_encode(&png.into_inner())}),
+    )
+    .await;
+    assert_eq!(result["isError"], false, "{result}");
+    assert_eq!(result["structuredContent"]["artifact_kind"], "image");
+
+    let result = call_tool(
+        &engine,
+        "oss_scrutinize_artifact",
+        json!({"kind":"jats","content":negative_mean_jats()}),
+    )
+    .await;
+    let report = &result["structuredContent"];
+    assert_eq!(report["artifact_kind"], "jats", "{result}");
+    assert!(!rule_ids(report).contains(&"jats_incomplete"), "{result}");
+
+    let result = call_tool(
+        &engine,
+        "oss_scrutinize_artifact",
+        json!({"kind":"jats","content":"<results>ok</results>"}),
+    )
+    .await;
+    let report = &result["structuredContent"];
+    assert!(rule_ids(report).contains(&"jats_incomplete"), "{result}");
+    assert_eq!(report["verdict"], "Warn");
+
+    let encrypted = b"%PDF-1.7\n1 0 obj<</Type/Catalog/Encrypt 9 0 R>>endobj\n%%EOF";
+    let result = call_tool(
+        &engine,
+        "oss_scrutinize_artifact",
+        json!({"kind":"pdf_base64","content":base64_encode(encrypted)}),
+    )
+    .await;
+    let report = &result["structuredContent"];
+    assert!(
+        rule_ids(report).contains(&"pdf_encrypted_unexamined"),
+        "{result}"
+    );
+    assert_eq!(report["verdict"], "Warn");
+}
+
+#[test]
+fn cli_routes_only_articles_to_jats() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |name: &str, body: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, body).unwrap();
+        mekiki(dir.path())
+            .args(["--privacy", "offline", "--json", "scrutinize"])
+            .arg(&path)
+            .output()
+            .unwrap()
+    };
+
+    let output = run(
+        "results.xml",
+        "<results>OR = 2.50 (95% CI 3.10-4.20)</results>",
+    );
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let report = json_stdout(&output);
+    assert_eq!(report["artifact_kind"], "text", "{report}");
+    assert_eq!(report["verdict"], "Fail");
+
+    let report = json_stdout(&run("paper.nxml", &negative_mean_jats()));
+    assert_eq!(report["artifact_kind"], "jats", "{report}");
+}
+
+#[test]
+fn cli_directory_scrutiny_returns_a_corpus_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let corpus = dir.path().join("corpus");
+    std::fs::create_dir(&corpus).unwrap();
+    std::fs::write(corpus.join("a.txt"), "A short methods note.").unwrap();
+    std::fs::write(corpus.join("b.csv"), "a,b\n1.3,4.2\n2.9,7.4\n").unwrap();
+    let output = mekiki(dir.path())
+        .args(["--privacy", "offline", "--json", "scrutinize"])
+        .arg(&corpus)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report = json_stdout(&output);
+    assert_eq!(report["files_examined"], 2, "{report}");
+    assert_eq!(report["files"].as_array().unwrap().len(), 2);
+    assert_eq!(report["cross_file"]["artifact_kind"], "corpus");
+}
+
+#[test]
+fn cli_gencode_reference_checks_reagent_targets() {
+    const FORWARD: &str = "ACTGGACTTAACGTACGATC";
+    const REVERSE: &str = "AGCAAAGGCTATGGCACGTT";
+    const REVERSE_COMPLEMENT: &str = "AACGTGCCATAGCCTTTGCT";
+    let dir = tempfile::tempdir().unwrap();
+    let article = dir.path().join("paper.xml");
+    std::fs::write(
+        &article,
+        jats_table(
+            &["Gene", "Forward primer", "Reverse primer"],
+            &["TP53", FORWARD, REVERSE],
+        ),
+    )
+    .unwrap();
+    let filler = "C".repeat(80);
+    let reference = dir.path().join("transcripts.fa");
+    std::fs::write(
+        &reference,
+        format!(
+            ">t1|g|||t1|TP53|\n{filler}\n>t2|g|||t2|GAPDH|\n{FORWARD}{filler}{REVERSE_COMPLEMENT}\n"
+        ),
+    )
+    .unwrap();
+    let output = mekiki(dir.path())
+        .args(["--privacy", "offline", "--json", "scrutinize"])
+        .arg(&article)
+        .arg("--gencode")
+        .arg(&reference)
+        .output()
+        .unwrap();
+    let report = json_stdout(&output);
+    assert!(
+        rule_ids(&report).contains(&"reagent_targets_other_gene"),
+        "{report}"
+    );
+}
+
+#[test]
+fn cli_hook_json_always_emits_a_decision() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut command = mekiki(dir.path());
+    command.args([
+        "--privacy",
+        "offline",
+        "--json",
+        "hook",
+        "--command",
+        "echo hello",
+    ]);
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let decision = json_stdout(&output);
+    assert_eq!(decision["allowed"], true);
+    assert_eq!(decision["blocked"], json!([]));
+
+    for input in [
+        r#"{"tool_name":"Read","tool_input":{"command":"npm install x"}}"#,
+        "{",
+    ] {
+        let mut command = mekiki(dir.path());
+        command.args(["--privacy", "offline", "--json", "hook"]);
+        let output = run_with_stdin(command, input.as_bytes().to_vec());
+        assert_eq!(json_stdout(&output)["allowed"], true, "{input}");
+    }
+
+    let output = mekiki(dir.path())
+        .args(["--privacy", "offline", "--json", "hook", "--command"])
+        .arg("pip install requests AKIA1234567890ABCDEF")
+        .output()
+        .unwrap();
+    let decision = json_stdout(&output);
+    let rejected = decision["checked"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["risk_flags"] == json!(["target_invalid"]))
+        .unwrap_or_else(|| panic!("{decision}"));
+    assert_eq!(rejected["checks"][0]["name"], "validation");
+    assert_eq!(rejected["checks"][0]["status"], "Fail");
+}
+
+#[test]
+fn cli_hook_setup_failures_deny_with_exit_two() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = dir.path().join("broken.toml");
+    std::fs::write(&policy, "not = [valid").unwrap();
+    let hook = |extra: &[&str], privacy: Option<&str>| {
+        let mut command = mekiki(dir.path());
+        command.args(extra).args(["--command", "echo hello"]);
+        if let Some(privacy) = privacy {
+            command.env("MEKIKI_PRIVACY", privacy);
+        }
+        command.output().unwrap()
+    };
+
+    let output = hook(&["hook"], Some("ofline"));
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("unknown privacy profile"));
+
+    let output = hook(&["--json", "hook"], Some("ofline"));
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert_eq!(json_stdout(&output)["allowed"], false);
+
+    let output = hook(&["hook", "--format", "claude-code"], Some("ofline"));
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert_eq!(
+        json_stdout(&output)["hookSpecificOutput"]["permissionDecision"],
+        "deny"
+    );
+    assert!(!output.stderr.is_empty());
+
+    let policy = policy.to_str().unwrap();
+    let output = hook(&["--policy", policy, "hook"], None);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+}
+
+#[test]
+fn cli_hook_reads_requirements_from_the_command_working_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    let elsewhere = dir.path().join("elsewhere");
+    std::fs::create_dir_all(project.join("sub")).unwrap();
+    std::fs::create_dir(&elsewhere).unwrap();
+    std::fs::write(project.join("sub/requirements.txt"), "reqeusts==1.0\n").unwrap();
+
+    let hook = |payload: Value, fail_closed: bool| {
+        let mut command = mekiki(dir.path());
+        command
+            .current_dir(&elsewhere)
+            .args(["--privacy", "offline", "hook"]);
+        if fail_closed {
+            command.arg("--fail-closed");
+        }
+        run_with_stdin(command, payload.to_string().into_bytes())
+    };
+    let payload = |cwd: &std::path::Path, input: Value| json!({"tool_name":"Bash","cwd":cwd,"tool_input":input});
+
+    for request in [
+        payload(
+            &project,
+            json!({"command":"cd sub && pip install -r requirements.txt"}),
+        ),
+        payload(
+            &project,
+            json!({"command":"pip install -r requirements.txt","workdir":"sub"}),
+        ),
+    ] {
+        let output = hook(request, false);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("reqeusts"));
+    }
+
+    let missing = payload(
+        &project,
+        json!({"command":"pip install -r requirements.txt"}),
+    );
+    let output = hook(missing.clone(), false);
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("not found"));
+    let output = hook(missing, true);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+}
+
+#[test]
+fn cli_audit_fail_on_gates_the_exit_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let audit = |package: &str, extra: &[&str]| {
+        let path = dir.path().join("requirements.txt");
+        std::fs::write(&path, format!("{package}==1.0\n")).unwrap();
+        mekiki(dir.path())
+            .args(["--privacy", "offline", "--json", "audit"])
+            .arg(&path)
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+
+    // A cached registry 404 is the offline route to a Fail verdict.
+    let missing = mekiki::clients::registries::RegistryInfo {
+        ecosystem: "pypi".into(),
+        package: "ghost-package".into(),
+        exists: false,
+        fetch_attempted: true,
+        ..Default::default()
+    };
+    Cache::open(dir.path().join("cache.db"))
+        .unwrap()
+        .put(
+            "registry:pypi:ghost-package",
+            "registry",
+            &serde_json::to_string(&missing).unwrap(),
+            None,
+            3600,
+        )
+        .unwrap();
+
+    let output = audit("ghost-package", &[]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(json_stdout(&output)["failed"], 1);
+    for level in ["fail", "warn"] {
+        let output = audit("ghost-package", &["--fail-on", level]);
+        assert_eq!(output.status.code(), Some(1), "{level}: {output:?}");
+    }
+
+    let output = audit("requests", &["--fail-on", "fail"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(json_stdout(&output)["warned"], 1);
+    let output = audit("requests", &["--fail-on", "warn"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+}
+
+#[test]
+fn cli_imozuru_reports_skipped_and_pmid_cross_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let topic = dir.path().join("topic");
+    std::fs::create_dir_all(topic.join("sources")).unwrap();
+    std::fs::write(topic.join("map.md"), "# map\n\nPMID: 33301246\n").unwrap();
+    std::fs::write(topic.join("sources/note.txt"), "A plain note.\n").unwrap();
+    let cache = Cache::open(dir.path().join("cache.db")).unwrap();
+    put_paper(
+        &cache,
+        "pmid:33301246",
+        &cached_paper("pmid:33301246", "Trial"),
+    );
+    drop(cache);
+    let audit = |privacy: &str| {
+        let output = mekiki(dir.path())
+            .args(["--privacy", privacy, "--json", "scrutinize"])
+            .arg(&topic)
+            .output()
+            .unwrap();
+        json_stdout(&output)
+    };
+
+    let report = audit("offline");
+    assert_eq!(report["verified_papers"], json!([]), "{report}");
+    assert!(
+        report["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("offline")),
+        "{report}"
+    );
+
+    // The cache hit keeps this online-profile run off the network.
+    let report = audit("standard");
+    assert_eq!(
+        report["verified_papers"][0]["target"], "pmid:33301246",
+        "{report}"
+    );
+}
+
+const DAEMON_TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+struct Daemon {
+    addr: std::net::SocketAddr,
+    stop: tokio::sync::oneshot::Sender<()>,
+    stopped: std::sync::mpsc::Receiver<()>,
+}
+
+fn start_daemon(header_timeout: std::time::Duration, body_timeout: std::time::Duration) -> Daemon {
+    use mekiki::mcp::http::{DaemonState, build_router, serve};
+
+    let (ready, addr) = std::sync::mpsc::channel();
+    let (stop, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let (done, stopped) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut state =
+                DaemonState::new(offline_engine(), DAEMON_TOKEN.to_owned(), addr.port());
+            state.body_timeout = body_timeout;
+            let router = build_router(Arc::new(state));
+            ready.send(addr).unwrap();
+            let shutdown = async move {
+                let _ = stop_rx.await;
+            };
+            let grace = std::time::Duration::from_millis(300);
+            serve(listener, router, header_timeout, grace, shutdown)
+                .await
+                .unwrap();
+            done.send(()).unwrap();
+        });
+    });
+    Daemon {
+        addr: addr.recv().unwrap(),
+        stop,
+        stopped,
+    }
+}
+
+impl Daemon {
+    fn send(&self, bytes: &[u8]) -> std::net::TcpStream {
+        let mut stream = std::net::TcpStream::connect(self.addr).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        stream.write_all(bytes).unwrap();
+        stream
+    }
+
+    /// Sends `bytes` and returns everything received until the server closes.
+    fn exchange(&self, bytes: &[u8]) -> String {
+        use std::io::Read as _;
+
+        let mut reply = Vec::new();
+        if let Err(e) = self.send(bytes).read_to_end(&mut reply) {
+            assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset, "{e}");
+        }
+        String::from_utf8_lossy(&reply).into_owned()
+    }
+
+    /// Request head for `POST /mcp` announcing a body of `length` bytes.
+    fn head(&self, auth: bool, length: usize) -> String {
+        let auth = if auth {
+            format!("Authorization: Bearer {DAEMON_TOKEN}\r\n")
+        } else {
+            String::new()
+        };
+        format!(
+            "POST /mcp HTTP/1.1\r\nHost: {}\r\n{auth}Content-Length: {length}\r\n\r\n",
+            self.addr
+        )
+    }
+
+    fn ping(&self) -> String {
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        self.exchange((self.head(true, body.len()) + body).as_bytes())
+    }
+}
+
+#[test]
+fn http_daemon_rejects_bad_hosts_and_unauthenticated_bodies() {
+    let long = std::time::Duration::from_secs(60);
+    let daemon = start_daemon(long, long);
+    let port = daemon.addr.port();
+    let health = |host: &str| {
+        daemon.exchange(format!("GET /healthz HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes())
+    };
+    assert!(health(&format!("[::1]:{port}")).starts_with("HTTP/1.1 200"));
+    for host in ["[::1]evil.com".to_owned(), format!("[::1].evil.com:{port}")] {
+        let reply = health(&host);
+        assert!(reply.starts_with("HTTP/1.1 403"), "{host}: {reply}");
+    }
+
+    // No body is ever sent, so a reply proves auth precedes buffering it.
+    let reply = daemon.exchange(daemon.head(false, 1_000_000).as_bytes());
+    assert!(reply.starts_with("HTTP/1.1 401"), "{reply}");
+    assert!(reply.contains("connection: close"), "{reply}");
+    assert!(daemon.ping().starts_with("HTTP/1.1 200"));
+}
+
+#[test]
+fn http_daemon_bounds_slow_and_excess_requests() {
+    let short = std::time::Duration::from_millis(300);
+    let long = std::time::Duration::from_secs(60);
+
+    let daemon = start_daemon(short, long);
+    // Idle, partial-head, and HTTP/2 clients are all disconnected.
+    for bytes in [
+        &b""[..],
+        b"POST /mcp HTTP/1.1\r\nHost: 127",
+        b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
+    ] {
+        assert!(!daemon.exchange(bytes).starts_with("HTTP/1.1 200"));
+    }
+    assert!(daemon.ping().starts_with("HTTP/1.1 200"));
+
+    let daemon = start_daemon(long, short);
+    let reply = daemon.exchange(daemon.head(true, 10).as_bytes());
+    assert!(reply.starts_with("HTTP/1.1 408"), "{reply}");
+
+    let daemon = start_daemon(long, long);
+    let head = daemon.head(true, 10);
+    let _stalled: Vec<_> = (0..64).map(|_| daemon.send(head.as_bytes())).collect();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !daemon.ping().starts_with("HTTP/1.1 503") {
+        assert!(std::time::Instant::now() < deadline, "never saturated");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn http_daemon_shutdown_abandons_stalled_connections() {
+    let long = std::time::Duration::from_secs(60);
+    let daemon = start_daemon(long, long);
+    let _stalled = daemon.send(daemon.head(true, 10).as_bytes());
+    assert!(daemon.ping().starts_with("HTTP/1.1 200"));
+    daemon.stop.send(()).unwrap();
+    daemon
+        .stopped
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("shutdown must not wait for the stalled body");
+}
+
+#[cfg(unix)]
+#[test]
+fn daemon_token_must_be_long_and_private() {
+    use mekiki::mcp::http::load_or_create_token;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("daemon.token");
+    let write = |content: &str, mode: u32| {
+        std::fs::write(&path, content).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+
+    for content in ["short", "two words that together exceed thirty two"] {
+        write(content, 0o600);
+        let error = load_or_create_token(&path).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+    }
+
+    write(DAEMON_TOKEN, 0o600);
+    assert_eq!(load_or_create_token(&path).unwrap(), DAEMON_TOKEN);
+
+    write(DAEMON_TOKEN, 0o644);
+    let rotated = load_or_create_token(&path).unwrap();
+    assert_ne!(rotated, DAEMON_TOKEN);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), rotated);
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}

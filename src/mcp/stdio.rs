@@ -7,6 +7,10 @@ use tokio::sync::mpsc;
 /// Maximum accepted JSON-RPC line length: 1 MiB.
 const MAX_LINE_BYTES: usize = 1_048_576;
 
+/// Lines queued in each direction; a full queue stalls the producer so a
+/// flooding client cannot grow memory.
+const QUEUE_DEPTH: usize = 8;
+
 /// JSON-RPC error returned for lines above the cap. Rejected up front
 /// without buffering or parsing the oversized payload.
 const OVERSIZED_LINE_ERROR: &str = concat!(
@@ -82,8 +86,8 @@ fn read_bounded_line<R: BufRead + ?Sized>(
 /// line on stdin/stdout, with each line capped at [`MAX_LINE_BYTES`].
 /// stdout carries protocol traffic only; all diagnostics must go to stderr.
 pub async fn run_stdio(engine: Engine) {
-    let (line_tx, mut line_rx) = mpsc::unbounded_channel::<Incoming>();
-    let (resp_tx, mut resp_rx) = mpsc::unbounded_channel::<String>();
+    let (line_tx, mut line_rx) = mpsc::channel::<Incoming>(QUEUE_DEPTH);
+    let (resp_tx, mut resp_rx) = mpsc::channel::<String>(QUEUE_DEPTH);
 
     thread::spawn(move || {
         let stdin = std::io::stdin();
@@ -92,12 +96,12 @@ pub async fn run_stdio(engine: Engine) {
             match read_bounded_line(&mut lock, MAX_LINE_BYTES) {
                 Ok(BoundedLine::Eof) | Err(_) => break,
                 Ok(BoundedLine::Line(line)) => {
-                    if !line.is_empty() && line_tx.send(Incoming::Line(line)).is_err() {
+                    if !line.is_empty() && line_tx.blocking_send(Incoming::Line(line)).is_err() {
                         break;
                     }
                 }
                 Ok(BoundedLine::Oversized) => {
-                    if line_tx.send(Incoming::Oversized).is_err() {
+                    if line_tx.blocking_send(Incoming::Oversized).is_err() {
                         break;
                     }
                 }
@@ -118,17 +122,16 @@ pub async fn run_stdio(engine: Engine) {
     });
 
     while let Some(incoming) = line_rx.recv().await {
-        let line = match incoming {
-            Incoming::Line(line) => line,
-            Incoming::Oversized => {
-                let _ = resp_tx.send(OVERSIZED_LINE_ERROR.to_owned());
-                continue;
-            }
+        let response = match incoming {
+            Incoming::Line(line) => handle_jsonrpc_line(&engine, &line)
+                .await
+                .and_then(|resp| serde_json::to_string(&resp).ok()),
+            Incoming::Oversized => Some(OVERSIZED_LINE_ERROR.to_owned()),
         };
-        if let Some(resp) = handle_jsonrpc_line(&engine, &line).await
-            && let Ok(text) = serde_json::to_string(&resp)
+        if let Some(text) = response
+            && resp_tx.send(text).await.is_err()
         {
-            let _ = resp_tx.send(text);
+            break;
         }
     }
     drop(resp_tx);
