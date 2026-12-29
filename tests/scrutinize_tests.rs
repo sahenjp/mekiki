@@ -1553,10 +1553,12 @@ fn http_daemon_bounds_slow_and_excess_requests() {
 
     let daemon = start_daemon(long, long);
     let head = daemon.head(true, 10);
-    let _stalled: Vec<_> = (0..64).map(|_| daemon.send(head.as_bytes())).collect();
+    let mut stalled: Vec<_> = (0..64).map(|_| daemon.send(head.as_bytes())).collect();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while !daemon.ping().starts_with("HTTP/1.1 503") {
         assert!(std::time::Instant::now() < deadline, "never saturated");
+        // A probe may have held a permit that a stalled request then missed.
+        stalled.push(daemon.send(head.as_bytes()));
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
 }
@@ -1604,4 +1606,72 @@ fn daemon_token_must_be_long_and_private() {
     let mode = std::fs::metadata(&path).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn mcp_rejects_out_of_bounds_skill_paths_and_audit_arguments() {
+    let engine = offline_engine();
+    let text = |result: &Value| {
+        assert_eq!(result["isError"], true, "{result}");
+        result["content"][0]["text"].as_str().unwrap().to_owned()
+    };
+
+    let path = format!("{}x", ".a/".repeat(20_000));
+    let files = json!({"files": [{"path": path, "content": "y"}]});
+    let result = call_tool(&engine, "oss_scan_skill", files).await;
+    assert!(text(&result).contains("limit of 512 bytes"));
+
+    let package = json!({"ecosystem": "npm", "package": "lodash"});
+    let too_many = json!({"packages": vec![package.clone(); 101]});
+    let result = call_tool(&engine, "oss_audit", too_many).await;
+    assert!(text(&result).contains("at most 100"));
+    for limit in [json!(0), json!(101), json!("5")] {
+        let arguments = json!({"packages": [package.clone()], "limit": limit});
+        let result = call_tool(&engine, "oss_audit", arguments).await;
+        assert!(text(&result).contains("limit must be 1 to 100"), "{limit}");
+    }
+}
+
+#[test]
+fn cli_audit_fail_on_counts_unverified_sources_as_warnings() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = dir.path().join("package.json");
+    std::fs::write(&manifest, r#"{"dependencies":{"local":"file:../local"}}"#).unwrap();
+    for (level, code) in [("fail", 0), ("warn", 1)] {
+        let out = Command::new(env!("CARGO_BIN_EXE_mekiki"))
+            .args(["--privacy", "offline", "--json", "audit"])
+            .arg(&manifest)
+            .args(["--fail-on", level])
+            .env("MEKIKI_CACHE", dir.path().join("cache.db"))
+            .env("XDG_CONFIG_HOME", dir.path())
+            .env_remove("MEKIKI_POLICY")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{level}: {out:?}");
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            (&report["failed"], &report["warned"]),
+            (&json!(0), &json!(1))
+        );
+    }
+}
+
+#[test]
+fn json_manifests_keep_file_order_under_a_limit() {
+    for (name, content, expected) in [
+        (
+            "package.json",
+            r#"{"devDependencies":[],"dependencies":{"zz":"1.0.0","aa":"1.0.0"}}"#,
+            "zz",
+        ),
+        (
+            "composer.json",
+            r#"{"require":{"zz/zz":"1.0.0","aa/aa":"1.0.0"}}"#,
+            "zz/zz",
+        ),
+    ] {
+        let targets = mekiki::audit::parse_manifest_with_limit(name, content, 1).unwrap();
+        let names: Vec<_> = targets.iter().map(|t| t.package.as_str()).collect();
+        assert_eq!(names, [expected], "{name}");
+    }
 }

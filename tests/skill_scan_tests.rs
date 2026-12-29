@@ -617,3 +617,84 @@ fn bundled_manifests_and_hooks_are_inspected() {
         SkillVerdict::Pass
     );
 }
+
+#[test]
+fn inline_paths_are_bounded_before_expansion() {
+    let started = std::time::Instant::now();
+    let long = [input(&format!("{}x", ".a/".repeat(20_000)), "y")];
+    assert!(validate_inline_paths(&long).unwrap_err().contains("bytes"));
+    let report = scan_skill_files("test", &long);
+    assert_eq!(report.verdict, SkillVerdict::Fail);
+    assert_eq!(report.findings.len(), 1);
+    assert!(finding(&report, "skill_path_limit").file.len() <= 64);
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+
+    let deep = [input(&format!("{}x", "d/".repeat(MAX_SKILL_DEPTH + 1)), "")];
+    assert!(validate_inline_paths(&deep).unwrap_err().contains("depth"));
+    finding(&scan_skill_files("test", &deep), "skill_path_limit");
+    let allowed = [input(&format!("{}x", "d/".repeat(MAX_SKILL_DEPTH)), "")];
+    assert!(validate_inline_paths(&allowed).is_ok());
+
+    let wide: Vec<_> = (0..=MAX_SKILL_DIRS)
+        .map(|n| input(&format!("d{n}/x"), ""))
+        .collect();
+    assert!(
+        validate_inline_paths(&wide)
+            .unwrap_err()
+            .contains("directories")
+    );
+    finding(&scan_skill_files("test", &wide), "skill_path_limit");
+}
+
+#[test]
+fn python_shell_imports_are_found_in_every_spelling() {
+    for code in [
+        "from os import (\n path,\n system\n)\n",
+        "from os import path, \\\n    popen\n",
+        "from os import *\n",
+        "import os as o\no.system(cmd)\n",
+        "import sys, os as o\nvalue = o.popen(cmd)\n",
+    ] {
+        finding(&scan("run.py", code), "python_os_shell");
+        for fenced in [
+            format!("```python\n{code}```\n"),
+            format!(
+                "> ~~~py\n> {}\n> ~~~\n",
+                code.trim_end().replace('\n', "\n> ")
+            ),
+            format!("```python\n{code}"),
+        ] {
+            finding(&skill(&fenced), "python_os_shell");
+        }
+    }
+    let line = finding(
+        &skill("```python\nimport os as o\no.system(cmd)\n```\n"),
+        "python_os_shell",
+    )
+    .line;
+    assert_eq!(line, HEADER.lines().count() + 3);
+    for benign in [
+        "from os import (\n path,\n sep\n)\n",
+        "import os as o\nprint(o.sep)\nother.system(cmd)\n",
+    ] {
+        let report = scan("run.py", benign);
+        assert_eq!(report.verdict, SkillVerdict::Pass, "{report:#?}");
+    }
+}
+
+#[test]
+fn non_csi_and_c1_terminal_escapes_are_reported() {
+    for text in [
+        "a\u{1b}cb",
+        "a\u{1b}(0b",
+        "a\u{1b}(Bb",
+        "a\u{1b}7b\u{1b}8",
+        "a\u{9b}31mb",
+    ] {
+        let report = scan("notes.txt", text);
+        finding(&report, "ansi_escape_sequence");
+        let (plain, had) = mekiki::security::strip_ansi_escapes(text);
+        assert!(had, "{text:?}");
+        assert_eq!(plain, "ab", "{text:?}");
+    }
+}

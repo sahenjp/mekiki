@@ -254,11 +254,13 @@ fn hidden_html_block_pattern() -> &'static Regex {
 
 fn ansi_escape_pattern() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    // Covers OSC (including OSC 8 hyperlinks), CSI, DCS/APC/PM, and standalone ESC sequences.
+    // Covers OSC (including OSC 8 hyperlinks), 7-bit and C1 CSI, DCS/APC/PM, charset
+    // designation, and the remaining two-byte ESC sequences such as RIS (`ESC c`).
     R.get_or_init(|| {
-        Regex::new(
-            r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[PX^_][^\x1b]*\x1b\\|\x1b[@-Z\\-_]",
-        )
+        Regex::new(concat!(
+            r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|(?:\x1b\[|\x{9b})[0-?]*[ -/]*[@-~]|",
+            r"\x1b[PX^_][^\x1b]*\x1b\\|\x1b[ -/]+[0-~]|\x1b[@-Z\\-_0-?`-~]",
+        ))
         .expect("valid ansi regex")
     })
 }
@@ -276,7 +278,7 @@ pub fn strip_ansi_escapes(input: &str) -> (String, bool) {
         }
         text = re.replace_all(&text, "").into_owned();
     }
-    text.retain(|c| c != '\x1b');
+    text.retain(|c| !matches!(c, '\x1b' | '\u{9b}'));
     (text, true)
 }
 

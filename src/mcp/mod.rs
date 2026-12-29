@@ -558,17 +558,31 @@ async fn run_scrutiny(engine: &Engine, name: &str, args: Value) -> Result<Value,
     }
 }
 
+const MAX_AUDIT_PACKAGES: usize = 100;
+
 async fn run_audit(engine: &Engine, arguments: Value) -> Result<Value, String> {
-    let explicit_limit = arguments
-        .get("limit")
-        .and_then(Value::as_u64)
-        .map(|v| (v as usize).clamp(1, 100));
+    let explicit_limit = match arguments.get("limit") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .filter(|limit| (1..=MAX_AUDIT_PACKAGES as u64).contains(limit))
+                .ok_or_else(|| {
+                    format!("invalid argument: limit must be 1 to {MAX_AUDIT_PACKAGES}")
+                })? as usize,
+        ),
+    };
     let (source, mut targets, limit, mut truncated_count) =
         if let Some(items) = arguments.get("packages").and_then(Value::as_array) {
             if items.is_empty() {
                 return Err("oss_audit requires at least one package".to_owned());
             }
-            let limit = explicit_limit.unwrap_or_else(|| items.len().min(100));
+            if items.len() > MAX_AUDIT_PACKAGES {
+                return Err(format!(
+                    "invalid argument: packages supports at most {MAX_AUDIT_PACKAGES} entries"
+                ));
+            }
+            let limit = explicit_limit.unwrap_or(items.len());
             let mut targets = Vec::with_capacity(items.len());
             for item in items {
                 targets.push(
@@ -674,6 +688,7 @@ fn run_scan_skill(arguments: Value) -> Result<Value, String> {
         return Err("missing required argument: skill_content or files".to_owned());
     };
 
+    crate::skill_scan::validate_inline_paths(&files)?;
     let report = crate::skill_scan::scan_skill_files(&source, &files);
     serde_json::to_value(&report).map_err(|e| e.to_string())
 }

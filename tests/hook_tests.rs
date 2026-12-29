@@ -1860,3 +1860,133 @@ fn manifest_references_follow_cd_and_bundled_flags() {
         assert_eq!(paths, [path], "{command:?}");
     }
 }
+
+#[test]
+fn cli_hook_denies_padded_commands_in_every_mode() {
+    let padded = format!("{}; npm install lodahs", "a ".repeat(35_000));
+    for args in [&[][..], &["--strict"], &["--fail-closed"]] {
+        let out = run_mekiki_hook_with_stdin(args, padded.as_bytes());
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("command_too_large"), "{stderr}");
+    }
+    // Barely over the limit, so the writer does not hit a closed pipe.
+    let oversized = "a ".repeat(512 * 1024 + 1);
+    let out = run_mekiki_hook_with_stdin(&[], oversized.as_bytes());
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+}
+
+#[test]
+fn cli_hook_text_mode_prints_parse_gap_warnings() {
+    let out = run_mekiki_hook(&["--command", "echo evil | xargs npm install"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("warning: WARN: install command could not be resolved"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn installs_behind_shell_syntax_are_found() {
+    for command in [
+        // CRLF after a backslash, under either reading.
+        "echo a\\\r\nnpm install lodahs",
+        "npm install \\\r\nlodahs",
+        // `<<` inside arithmetic is a shift, not a heredoc.
+        "echo $((a<<b\n))\nnpm install lodahs",
+        "((a<<b\n))\nnpm install lodahs",
+        "echo \"$((1<<n\n))\"\nnpm install lodahs",
+        // An expanding body joins backslash-newline before the terminator.
+        "cat <<EOF\nEO\\\nF\nnpm install lodahs",
+        // Scripts written by one segment and run by a later one.
+        "cat > x.sh <<EOF\nnpm install lodahs\nEOF\nbash x.sh",
+        "cat <<'EOF' | tee x.sh\nnpm install lodahs\nEOF\nchmod +x x.sh && ./x.sh",
+        "echo 'npm install lodahs' > x.sh; . ./x.sh",
+        "echo 'npm install lodahs' > x.sh; cat x.sh | sh",
+        "echo 'npm install lodahs' > x.sh; bash < x.sh",
+        // Remote and container shells reading stdin.
+        "docker exec -i box sh <<EOF\nnpm install lodahs\nEOF",
+        "cat <<EOF | docker exec -i box bash\nnpm install lodahs\nEOF",
+        "ssh host <<EOF\nnpm install lodahs\nEOF",
+        "ssh -p 22 host 'bash -s' <<EOF\nnpm install lodahs\nEOF",
+        "echo 'npm install lodahs' | ssh host",
+        // Wrapper and assignment forms.
+        "env -iS \"npm install lodahs\"",
+        "sudo -Eu root npm install lodahs",
+        "A+=1 npm install lodahs",
+        "echo $(case x in x) npm install lodahs;; esac)",
+        "echo \"npm install lodahs\" | cat | sh",
+        "bash <(echo npm install lodahs)",
+        "bash < <(echo npm install lodahs)",
+    ] {
+        assert_eq!(
+            extract_install_targets(command),
+            [pkg("npm", "lodahs")],
+            "{command:?}"
+        );
+    }
+    assert_eq!(
+        extract_install_targets("python -Im pip install reqeusts"),
+        [pkg("pypi", "reqeusts")]
+    );
+}
+
+#[test]
+fn inert_heredocs_and_files_are_not_installs() {
+    for command in [
+        "cat > x.sh <<EOF\nnpm install lodahs\nEOF",
+        "cat <<'EOF'\nEO\\\nF\nnpm install lodahs\nEOF",
+        "ssh host cat <<EOF\nnpm install lodahs\nEOF",
+        "echo 'npm install lodahs' > x.sh; bash y.sh",
+    ] {
+        assert!(extract_install_targets(command).is_empty(), "{command:?}");
+    }
+}
+
+#[test]
+fn replaying_written_scripts_is_bounded() {
+    let started = std::time::Instant::now();
+    let many_runs = format!(
+        "cat > a.sh <<EOF\n{}\nEOF\n{}",
+        "true\n".repeat(4000),
+        "bash a.sh;".repeat(3000)
+    );
+    let self_runs = format!(
+        "cat > a.sh <<EOF\n{}EOF\nbash a.sh",
+        "bash a.sh\n".repeat(3000)
+    );
+    let many_cats = format!(
+        "cat > a.sh <<EOF\n{}\nEOF\ncat {}| sh",
+        "a".repeat(30_000),
+        "a.sh ".repeat(6000)
+    );
+    let empty_runs = format!(
+        "{}{}",
+        "echo -n x > a.sh;".repeat(1500),
+        "bash a.sh;".repeat(3000)
+    );
+    for command in [many_runs, self_runs, many_cats, empty_runs] {
+        let plan = extract_install_plan(&command);
+        assert!(has_flag(&plan, "indirection_depth_exceeded"));
+    }
+    // One body written to many files, and backslash-only heredoc lines.
+    let many_files = format!(
+        "tee {}<<EOF\n{}\nEOF\n",
+        "f ".repeat(10_000),
+        "a".repeat(30_000)
+    );
+    extract_install_plan(&many_files);
+    extract_install_plan(&format!("cat <<EOF\n{}", "\\\\\\\n".repeat(16_000)));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(20),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn a_case_word_in_a_list_does_not_open_a_case_statement() {
+    let plan = extract_install_plan("echo $(echo in case); npm install lodahs");
+    assert!(gaps(&plan).is_empty(), "{plan:?}");
+}

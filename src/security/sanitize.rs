@@ -3,13 +3,18 @@ use super::prompt_guard::{
     HIDDEN_HTML_PATTERN, PromptFinding, findings_suspect_injection, is_invisible_char,
     line_matches_prompt_rule, scan_prompt_injection, strip_ansi_escapes,
 };
-use regex::Regex;
+use regex::{Captures, Regex};
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::OnceLock;
 
 const MAX_SANITIZE_INPUT_BYTES: usize = 512 * 1024;
 const MAX_STRIP_PASSES: usize = 8;
 const MAX_REFERENCE_LABEL_BYTES: usize = 1000;
 const QUARANTINED: &str = "[QUARANTINED_SUSPICIOUS_TEXT]";
+// Indentation, blockquote markers and list markers that may precede a definition.
+const CONTAINER_PREFIX: &str = r"(?:[ \t]|>|(?:[-+*]|[0-9]{1,9}[.)])[ \t])*";
+const MAX_DESTINATION_HEAD_BYTES: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SanitizedText {
@@ -54,13 +59,16 @@ fn strip_patterns() -> &'static [(&'static str, Regex)] {
                 r"(?i)<(?:javascript|vbscript|data):[^<>\n]*>",
             ),
             ("img_tag", r"(?is)<img\b[^>]*>"),
-            (
-                "dangerous_ref_link",
-                r"(?im)^[ \t]{0,3}\[[^\]]+\]:[ \t]*<?[ \t]*(?:javascript|data|vbscript):[^\n]*",
-            ),
         ]
         .into_iter()
-        .map(|(name, pattern)| (name, Regex::new(pattern).expect("valid strip regex")))
+        .map(|(name, pattern)| (name, pattern.to_owned()))
+        .chain([(
+            "dangerous_ref_link",
+            format!(
+                r"(?im)^{CONTAINER_PREFIX}\[[^\]]+\]:[ \t]*<?[ \t]*(?:javascript|data|vbscript):[^\n]*"
+            ),
+        )])
+        .map(|(name, pattern)| (name, Regex::new(&pattern).expect("valid strip regex")))
         .collect()
     })
 }
@@ -88,19 +96,67 @@ fn strip_controls(text: &str) -> String {
     out
 }
 
+// Resolves the character references a Markdown renderer decodes inside a URL.
+fn decode_references(text: &str) -> Cow<'_, str> {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| {
+        Regex::new(concat!(
+            r"&(?:#([0-9]{1,7})|#[xX]([0-9A-Fa-f]{1,6})|",
+            r"((?i:colon|sol|bsol|period|tab|newline)));",
+        ))
+        .expect("valid character reference regex")
+    })
+    .replace_all(text, |caps: &Captures| {
+        let code = match (caps.get(1), caps.get(2)) {
+            (Some(decimal), _) => decimal.as_str().parse().ok(),
+            (_, Some(hex)) => u32::from_str_radix(hex.as_str(), 16).ok(),
+            _ => Some(u32::from(match caps[3].to_ascii_lowercase().as_str() {
+                "colon" => ':',
+                "sol" => '/',
+                "bsol" => '\\',
+                "period" => '.',
+                "tab" => '\t',
+                _ => '\n',
+            })),
+        };
+        code.and_then(char::from_u32)
+            .unwrap_or('\u{FFFD}')
+            .to_string()
+    })
+}
+
 fn has_unsafe_target(rest: &str, image: bool) -> bool {
     let rest = rest.trim_start();
     let rest = rest.strip_prefix('<').unwrap_or(rest).trim_start();
-    let head: String = rest
-        .chars()
-        .take(12)
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
+    // A bounded window keeps the check linear over many brackets.
+    let mut end = rest.len().min(MAX_DESTINATION_HEAD_BYTES);
+    while !rest.is_char_boundary(end) {
+        end -= 1;
+    }
+    let window = &rest[..end];
+    let mut decoded = String::new();
+    let references = decode_references(window);
+    let mut chars = references.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' && chars.peek().is_some_and(char::is_ascii_punctuation) {
+            continue;
+        }
+        decoded.push(c);
+    }
+    // Browsers drop tabs and newlines inside URLs.
+    decoded.retain(|c| !matches!(c, '\t' | '\r' | '\n'));
     let script = ["javascript:", "vbscript:", "data:"];
     // Images load on render, so any remote source (even protocol-relative) is a beacon.
     let remote = ["http:", "https:", "//", "\\\\", "/\\", "\\/"];
-    script.iter().any(|p| head.starts_with(p))
-        || (image && remote.iter().any(|p| head.starts_with(p)))
+    [window, decoded.trim_start()].iter().any(|target| {
+        let head: String = target
+            .chars()
+            .take(12)
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        script.iter().any(|p| head.starts_with(p))
+            || (image && remote.iter().any(|p| head.starts_with(p)))
+    })
 }
 
 // Returns the offset just past the `)` closing a destination that starts at `from`.
@@ -130,21 +186,63 @@ fn destination_end(bytes: &[u8], from: usize) -> usize {
 fn remote_definition_pattern() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
-        Regex::new(r"(?im)^[ \t]{0,3}\[[^\]\n]+\]:[ \t]*<?[ \t]*(?:https?:|//|data:)")
-            .expect("valid reference definition regex")
+        Regex::new(&format!(
+            r"(?im)^{CONTAINER_PREFIX}\[[^\]\n]+\]:[ \t]*(?:\n{CONTAINER_PREFIX})?<?[ \t]*(?:https?:|//|data:)"
+        ))
+        .expect("valid reference definition regex")
     })
 }
 
+// Maps each backtick run that opens a code span to the end of its closing run.
+fn code_span_ends(bytes: &[u8]) -> HashMap<usize, usize> {
+    let mut runs: Vec<(usize, usize, usize)> = Vec::new();
+    let mut block = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let start = i;
+            while bytes.get(i) == Some(&b'`') {
+                i += 1;
+            }
+            runs.push((start, i, block));
+            continue;
+        }
+        // A code span cannot cross a blank line.
+        block += usize::from(bytes[i] == b'\n' && bytes.get(i + 1) == Some(&b'\n'));
+        i += 1;
+    }
+    let mut closer = HashMap::new();
+    let mut ends = HashMap::new();
+    for &(start, end, block) in runs.iter().rev() {
+        if let Some(close) = closer.insert((end - start, block), end) {
+            ends.insert(start, close);
+        }
+    }
+    ends
+}
+
 // Removes auto-loading images and script links, tracking nested brackets.
-fn strip_markdown_targets(text: &str, indicators: &mut Vec<String>) -> String {
+// `opaque_code` reads code spans as opaque, so a bracket inside one closes nothing.
+fn strip_markdown_targets(text: &str, opaque_code: bool, indicators: &mut Vec<String>) -> String {
     let bytes = text.as_bytes();
-    let has_remote_definition = remote_definition_pattern().is_match(text);
+    let has_remote_definition = remote_definition_pattern().is_match(&decode_references(text));
+    let spans = if opaque_code {
+        code_span_ends(bytes)
+    } else {
+        HashMap::new()
+    };
     let mut open: Vec<(usize, bool)> = Vec::new();
     let mut removals: Vec<(usize, usize)> = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
             b'\\' => i += 1,
+            b'`' => {
+                if let Some(&end) = spans.get(&i) {
+                    i = end;
+                    continue;
+                }
+            }
             b'\n' if bytes.get(i + 1) == Some(&b'\n') => open.clear(),
             b'[' => {
                 let image = i > 0 && bytes[i - 1] == b'!';
@@ -221,13 +319,19 @@ fn strip_markup(text: &mut String, indicators: &mut Vec<String>) -> bool {
                 *text = re.replace_all(text, "").into_owned();
             }
         }
-        *text = strip_markdown_targets(text, indicators);
+        *text = strip_all_markdown_targets(text, indicators);
         if *text == before_pass {
             return true;
         }
     }
     !strip_patterns().iter().any(|(_, re)| re.is_match(text))
-        && strip_markdown_targets(text, indicators) == *text
+        && strip_all_markdown_targets(text, indicators) == *text
+}
+
+// Both readings of backticks run, since either can be the renderer's.
+fn strip_all_markdown_targets(text: &str, indicators: &mut Vec<String>) -> String {
+    let text = strip_markdown_targets(text, false, indicators);
+    strip_markdown_targets(&text, true, indicators)
 }
 
 // Returns the cleaned text and whether this pass found an injection.
@@ -444,6 +548,36 @@ mod tests {
             "![x](local.png) and [y](https://example.com)",
             "[Big data: a study](data.html)",
         ] {
+            assert_eq!(clean_text(benign), benign);
+        }
+    }
+
+    #[test]
+    fn disguised_beacon_destinations_and_definitions_are_removed() {
+        for input in [
+            "![x](&#104;ttps://evil.test/p)",
+            "![x](&#x68;ttps://evil.test/p)",
+            "![x](https&colon;//evil.test/p)",
+            "![x](&sol;&sol;evil.test/p)",
+            "![x](https\\://evil.test/p)",
+            "[go](&#106;avascript:evil.test/p)",
+            "![a`]`b](https://evil.test/p)",
+            "![a``]``b](https://evil.test/p)",
+        ] {
+            let out = clean_text(input);
+            assert!(!out.contains("evil.test"), "{input:?} -> {out:?}");
+        }
+        for definition in [
+            "> [r]: https://evil.test/p",
+            "- [r]: https://evil.test/p",
+            "1. > [r]: https://evil.test/p",
+            "[r]: &#104;ttps://evil.test/p",
+            "> [r]:\n> https://evil.test/p",
+        ] {
+            let out = clean_text(&format!("![r]\n\n{definition}"));
+            assert!(!out.contains("![r]"), "{definition:?} -> {out:?}");
+        }
+        for benign in ["![a `]` b](local.png)", "`a[0]` and `b]`"] {
             assert_eq!(clean_text(benign), benign);
         }
     }

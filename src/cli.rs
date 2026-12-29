@@ -7,7 +7,7 @@ use crate::engine::{
 };
 use crate::forensics::{self, ArtifactScrutinyReport, ForensicSeverity};
 use crate::hook::{
-    BlockedPackage, HookDecision, HookPackage, evaluate_hook_reports,
+    BlockedPackage, HookDecision, HookPackage, UNPARSED_ECOSYSTEM, evaluate_hook_reports,
     extract_install_plan_with_policy, format_block_message, format_claude_code_deny,
     parse_hook_stdin,
 };
@@ -707,7 +707,11 @@ pub async fn run() -> ExitCode {
                 Some(c) => c,
                 None => match read_hook_stdin() {
                     Ok(c) => c,
-                    Err(e) => return hook_input_error(&e, fail_closed, &format, json),
+                    Err(e) => {
+                        // Oversized input is denied in every mode, like a long command.
+                        let deny = fail_closed || e == HOOK_STDIN_TOO_LARGE;
+                        return hook_input_error(&e, deny, &format, json);
+                    }
                 },
             };
             let command = match parse_hook_stdin(&raw) {
@@ -824,12 +828,11 @@ pub async fn run() -> ExitCode {
                     } else {
                         print!("{}", crate::audit::render_audit_markdown(&report));
                     }
+                    let (warned, failed) = report.effective_counts();
                     let gated = match audit_fail_on.map(String::as_str) {
-                        Some("fail") => report.failed > 0,
+                        Some("fail") => failed > 0,
                         // Unaudited overflow cannot count as a clean result.
-                        Some("warn") => {
-                            report.failed > 0 || report.warned > 0 || report.truncated_count > 0
-                        }
+                        Some("warn") => failed > 0 || warned > 0 || report.truncated_count > 0,
                         _ => false,
                     };
                     if gated {
@@ -1089,16 +1092,19 @@ fn audit_file_size_limit(path: &std::path::Path) -> usize {
 fn read_hook_stdin() -> Result<String, String> {
     use std::io::Read as _;
 
-    let mut input = String::new();
+    let mut input = Vec::new();
     std::io::stdin()
-        .take(1024 * 1024 + 1)
-        .read_to_string(&mut input)
+        .take(MAX_HOOK_STDIN_BYTES as u64 + 1)
+        .read_to_end(&mut input)
         .map_err(|e| format!("failed to read hook stdin: {e}"))?;
-    if input.len() > 1024 * 1024 {
-        return Err("hook stdin exceeds 1 MiB limit".to_owned());
+    if input.len() > MAX_HOOK_STDIN_BYTES {
+        return Err(HOOK_STDIN_TOO_LARGE.to_owned());
     }
-    Ok(input)
+    String::from_utf8(input).map_err(|e| format!("failed to read hook stdin: {e}"))
 }
+
+const MAX_HOOK_STDIN_BYTES: usize = 1024 * 1024;
+const HOOK_STDIN_TOO_LARGE: &str = "hook stdin exceeds 1 MiB limit";
 
 #[derive(Default)]
 struct LoadedHookRequirements {
@@ -1368,6 +1374,14 @@ fn emit_hook_decision(decision: &HookDecision, format: &str, json: bool) -> Exit
             Err(e) => return fail(&e.to_string()),
         }
     } else if decision.allowed {
+        if format == "text" {
+            // Parse gaps let the command through, so say what was not inspected.
+            for report in &decision.checked {
+                if report.ecosystem == UNPARSED_ECOSYSTEM {
+                    eprintln!("warning: {}", report.summary);
+                }
+            }
+        }
         return hook_allow(format);
     } else {
         let message = format_block_message(decision);

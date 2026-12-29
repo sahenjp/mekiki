@@ -1,11 +1,13 @@
 use crate::verify::{VerifyCheck, VerifyReport, VerifyStatus};
 use regex::Regex;
+use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
+use std::marker::PhantomData;
 
 const MAX_AUDIT_PACKAGES: usize = 50;
 
@@ -61,21 +63,30 @@ pub(crate) fn unverified_report(label: &str) -> VerifyReport {
 }
 
 impl AuditReport {
-    /// Results with markers shown as warnings, plus how many changed from fail.
-    fn presented(&self) -> (Vec<Cow<'_, VerifyReport>>, usize) {
-        let mut moved = 0;
-        let results = self
+    /// Returns the warned and failed counts that reports and exit gates use.
+    pub fn effective_counts(&self) -> (usize, usize) {
+        let moved = self
             .results
+            .iter()
+            .filter(|result| {
+                result.ecosystem == UNVERIFIED_SOURCE_ECOSYSTEM
+                    && result.status == VerifyStatus::Fail
+            })
+            .count();
+        (self.warned + moved, self.failed.saturating_sub(moved))
+    }
+
+    /// Results with unverified-source markers shown as warnings.
+    fn presented(&self) -> Vec<Cow<'_, VerifyReport>> {
+        self.results
             .iter()
             .map(|result| {
                 if result.ecosystem != UNVERIFIED_SOURCE_ECOSYSTEM {
                     return Cow::Borrowed(result);
                 }
-                moved += usize::from(result.status == VerifyStatus::Fail);
                 Cow::Owned(unverified_report(&result.target))
             })
-            .collect();
-        (results, moved)
+            .collect()
     }
 }
 
@@ -84,17 +95,101 @@ impl Serialize for AuditReport {
     where
         S: serde::Serializer,
     {
-        let (results, moved) = self.presented();
+        let (warned, failed) = self.effective_counts();
+        let results = self.presented();
         let results: Vec<&VerifyReport> = results.iter().map(AsRef::as_ref).collect();
         let mut state = serializer.serialize_struct("AuditReport", 7)?;
         state.serialize_field("source", &self.source)?;
         state.serialize_field("total", &self.total)?;
         state.serialize_field("passed", &self.passed)?;
-        state.serialize_field("warned", &(self.warned + moved))?;
-        state.serialize_field("failed", &self.failed.saturating_sub(moved))?;
+        state.serialize_field("warned", &warned)?;
+        state.serialize_field("failed", &failed)?;
         state.serialize_field("results", &results)?;
         state.serialize_field("truncated_count", &self.truncated_count)?;
         state.end()
+    }
+}
+
+/// JSON object entries in file order, which `Value` would sort by key.
+/// Any other JSON type reads as empty; a repeated key keeps its first position.
+struct Entries<V>(Vec<(String, V)>);
+
+impl<V> Default for Entries<V> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<V> Entries<V> {
+    fn iter(&self, by_name: bool) -> impl Iterator<Item = &(String, V)> {
+        let mut entries: Vec<_> = self.0.iter().collect();
+        if by_name {
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        entries.into_iter()
+    }
+
+    fn get(&self, key: &str) -> Option<&V> {
+        self.0.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+}
+
+impl<'de, V: Deserialize<'de>> Deserialize<'de> for Entries<V> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(EntriesVisitor(PhantomData))
+    }
+}
+
+struct EntriesVisitor<V>(PhantomData<V>);
+
+impl<'de, V: Deserialize<'de>> Visitor<'de> for EntriesVisitor<V> {
+    type Value = Entries<V>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("any JSON value")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut entries: Vec<(String, V)> = Vec::new();
+        let mut positions = HashMap::new();
+        while let Some((key, value)) = map.next_entry::<String, V>()? {
+            if let Some(&at) = positions.get(&key) {
+                entries[at] = (key, value);
+            } else {
+                positions.insert(key.clone(), entries.len());
+                entries.push((key, value));
+            }
+        }
+        Ok(Entries(entries))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(Entries::default())
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(Entries::default())
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(Entries::default())
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(Entries::default())
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(Entries::default())
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(Entries::default())
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(Entries::default())
     }
 }
 
@@ -295,8 +390,12 @@ fn parse_cargo_lock(content: &str, max_packages: usize) -> Result<ParsedManifest
     Ok(collector.finish())
 }
 
-fn parse_package_json(content: &str, max_packages: usize) -> Result<ParsedManifest, String> {
-    let doc: Value =
+fn parse_package_json(
+    content: &str,
+    max_packages: usize,
+    by_name: bool,
+) -> Result<ParsedManifest, String> {
+    let doc: Entries<Entries<Value>> =
         serde_json::from_str(content).map_err(|e| format!("invalid package.json: {e}"))?;
     let mut collector = TargetCollector::new(max_packages);
     for section in [
@@ -305,8 +404,8 @@ fn parse_package_json(content: &str, max_packages: usize) -> Result<ParsedManife
         "optionalDependencies",
         "peerDependencies",
     ] {
-        if let Some(deps) = doc.get(section).and_then(Value::as_object) {
-            for (package, spec) in deps {
+        if let Some(deps) = doc.get(section) {
+            for (package, spec) in deps.iter(by_name) {
                 let Some(spec) = spec.as_str().map(str::trim) else {
                     continue;
                 };
@@ -917,13 +1016,17 @@ fn composer_platform(package: &str) -> bool {
             || lower.starts_with("lib-"))
 }
 
-fn parse_composer_json(content: &str, max_packages: usize) -> Result<ParsedManifest, String> {
-    let doc: Value =
+fn parse_composer_json(
+    content: &str,
+    max_packages: usize,
+    by_name: bool,
+) -> Result<ParsedManifest, String> {
+    let doc: Entries<Entries<Value>> =
         serde_json::from_str(content).map_err(|e| format!("invalid composer.json: {e}"))?;
     let mut collector = TargetCollector::new(max_packages);
     for section in ["require", "require-dev"] {
-        if let Some(deps) = doc.get(section).and_then(Value::as_object) {
-            for (package, spec) in deps {
+        if let Some(deps) = doc.get(section) {
+            for (package, spec) in deps.iter(by_name) {
                 if composer_platform(package) {
                     continue;
                 }
@@ -1309,8 +1412,9 @@ pub fn supported_manifest_types() -> &'static [&'static str] {
     ]
 }
 
+/// Lists JSON manifest dependencies by name; the audit paths keep file order.
 pub fn parse_manifest(filename: &str, content: &str) -> Result<Vec<AuditTarget>, String> {
-    Ok(parse_sources(filename, content, MAX_AUDIT_PACKAGES)?.targets)
+    Ok(parse_sources(filename, content, MAX_AUDIT_PACKAGES, true)?.targets)
 }
 
 pub fn parse_manifest_with_limit(
@@ -1318,7 +1422,7 @@ pub fn parse_manifest_with_limit(
     content: &str,
     max_packages: usize,
 ) -> Result<Vec<AuditTarget>, String> {
-    Ok(parse_sources(filename, content, max_packages)?.targets)
+    Ok(parse_sources(filename, content, max_packages, false)?.targets)
 }
 
 /// Parses a manifest for auditing, appending `unverified-source` markers to the
@@ -1328,7 +1432,7 @@ pub fn parse_manifest_counted(
     content: &str,
     max_packages: usize,
 ) -> Result<ParsedManifest, String> {
-    let mut parsed = parse_sources(filename, content, max_packages)?;
+    let mut parsed = parse_sources(filename, content, max_packages, false)?;
     for label in &parsed.unverified_sources {
         if parsed.targets.len() >= max_packages {
             parsed.truncated_count += 1;
@@ -1347,6 +1451,7 @@ fn parse_sources(
     filename: &str,
     content: &str,
     max_packages: usize,
+    by_name: bool,
 ) -> Result<ParsedManifest, String> {
     let name = filename
         .rsplit(['/', '\\'])
@@ -1356,7 +1461,7 @@ fn parse_sources(
     match name.as_str() {
         "cargo.toml" => parse_cargo(content, max_packages),
         "cargo.lock" => parse_cargo_lock(content, max_packages),
-        "package.json" => parse_package_json(content, max_packages),
+        "package.json" => parse_package_json(content, max_packages, by_name),
         "package-lock.json" => parse_package_lock(content, max_packages),
         "pnpm-lock.yaml" => Ok(parse_pnpm_lock(content, max_packages)),
         "yarn.lock" => Ok(parse_yarn_lock(content, max_packages)),
@@ -1364,7 +1469,7 @@ fn parse_sources(
         "requirements.txt" => Ok(parse_requirements(content, max_packages)),
         "uv.lock" => parse_uv_lock(content, max_packages),
         "poetry.lock" => parse_poetry_lock(content, max_packages),
-        "composer.json" => parse_composer_json(content, max_packages),
+        "composer.json" => parse_composer_json(content, max_packages, by_name),
         "composer.lock" => parse_composer_lock(content, max_packages),
         "gemfile.lock" => Ok(parse_gemfile_lock(content, max_packages)),
         "go.mod" => Ok(parse_go_mod(content, max_packages)),
@@ -1391,14 +1496,15 @@ fn markdown_cell(value: &str) -> String {
 }
 
 pub fn render_audit_markdown(report: &AuditReport) -> String {
-    let (results, moved) = report.presented();
+    let (warned, failed) = report.effective_counts();
+    let results = report.presented();
     let mut out = format!(
         "# Dependency audit: {}\n\n{} packages: {} passed, {} warned, {} failed\n\n",
         markdown_cell(&report.source),
         report.total,
         report.passed,
-        report.warned + moved,
-        report.failed.saturating_sub(moved)
+        warned,
+        failed
     );
     if report.truncated_count > 0 {
         let _ = writeln!(
@@ -1442,7 +1548,7 @@ fn sarif_level(status: VerifyStatus) -> &'static str {
 pub fn render_audit_sarif(report: &AuditReport) -> String {
     let uri = crate::skill_scan::artifact_uri(&report.source);
     let mut rule_ids = BTreeSet::new();
-    let (presented, _) = report.presented();
+    let presented = report.presented();
     let results: Vec<Value> = presented
         .iter()
         .filter(|r| matches!(r.status, VerifyStatus::Warn | VerifyStatus::Fail))

@@ -20,6 +20,7 @@ pub const MAX_SKILL_FILE_BYTES: usize = 512 * 1024;
 pub const MAX_SKILL_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_SKILL_DEPTH: usize = 5;
 pub const MAX_SKILL_DIRS: usize = 100;
+pub const MAX_SKILL_PATH_BYTES: usize = 512;
 pub const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", ".venv", "venv"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -252,6 +253,20 @@ impl Scan {
         }
     }
 
+    fn path_limit(&mut self, path: &str, severity: PromptSeverity, limit: String) {
+        // Truncated so that an oversized path is never copied into the report.
+        let file = redacted(&path.chars().take(64).collect::<String>());
+        self.findings.push(SkillFinding {
+            rule_id: "skill_path_limit".into(),
+            category: "file_layout".into(),
+            severity,
+            file: file.clone(),
+            line: 1,
+            excerpt: file,
+            remediation: format!("Shorten the inline path: it exceeds the {limit}."),
+        });
+    }
+
     fn directory(&mut self, path: &str) {
         let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
         let (rule, severity, remediation) = if name == "__pycache__" {
@@ -421,6 +436,8 @@ impl Scan {
             shell: bool,
         }
         let mut fence: Option<Fence> = None;
+        // Body and opener line of the Python fence being read.
+        let mut python: Option<(String, usize)> = None;
         let mut continued = String::new();
         let mut start = 0;
         let mut after_blank = true;
@@ -440,7 +457,14 @@ impl Scan {
                             continued.clear();
                         }
                         fence = None;
+                        if let Some((body, offset)) = python.take() {
+                            self.script(file, "py", &body, offset);
+                        }
                         continue;
+                    }
+                    if let Some((body, _)) = &mut python {
+                        body.push_str(strip_quote_markers(raw, open.quote_depth).1);
+                        body.push('\n');
                     }
                     let shell = open.shell;
                     cmd = strip_prompt(cmd);
@@ -460,6 +484,7 @@ impl Scan {
                             quote_depth,
                             shell: is_shell_fence(info),
                         });
+                        python = is_python_fence(info).then(|| (String::new(), index + 1));
                         indented_block = false;
                         continue;
                     }
@@ -498,6 +523,10 @@ impl Scan {
         }
         if !continued.is_empty() {
             self.command(file, start, &continued);
+        }
+        // An unterminated fence runs to the end of the document.
+        if let Some((body, offset)) = python {
+            self.script(file, "py", &body, offset);
         }
     }
 
@@ -540,6 +569,45 @@ impl Scan {
                     remediation: rule.remediation.into(),
                 });
             }
+        }
+        if language == "python" {
+            self.os_alias_calls(file, text, &lines, line_offset);
+        }
+    }
+
+    /// Reports shell calls made through an `import os as name` alias.
+    fn os_alias_calls(&mut self, file: &str, text: &str, lines: &[&str], line_offset: usize) {
+        static ALIAS: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"\bimport[ \t]+(?:[\w. \t,]*?,[ \t]*)?os[ \t]+as[ \t]+(\w+)").unwrap()
+        });
+        static CALL: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"\b(\w+)\.(?:system|popen)\s*\(").unwrap());
+        let aliases: BTreeSet<&str> = ALIAS
+            .captures_iter(text)
+            .filter_map(|c| c.get(1))
+            .map(|alias| alias.as_str())
+            .filter(|&alias| alias != "os")
+            .collect();
+        if aliases.is_empty() {
+            return;
+        }
+        for (index, source) in lines.iter().enumerate() {
+            if !CALL
+                .captures_iter(source)
+                .any(|c| aliases.contains(c.get(1).map_or("", |m| m.as_str())))
+            {
+                continue;
+            }
+            self.findings.push(SkillFinding {
+                rule_id: "python_os_shell".into(),
+                category: "helper_script".into(),
+                severity: PromptSeverity::High,
+                file: file.into(),
+                line: index + 1 + line_offset,
+                excerpt: redacted(source.trim()).chars().take(160).collect(),
+                remediation: "Use fixed executable names and validated arguments without a shell."
+                    .into(),
+            });
         }
     }
 }
@@ -590,15 +658,24 @@ fn fence_opener(line: &str) -> Option<(&str, &str)> {
     (length >= 3 && !(marker == '`' && info.contains('`'))).then(|| (&line[..length], info))
 }
 
-fn is_shell_fence(info: &str) -> bool {
-    let language = info
-        .split([' ', ',', '{', '}', '\t'])
+fn fence_language(info: &str) -> String {
+    info.split([' ', ',', '{', '}', '\t'])
         .find(|part| !part.is_empty())
         .unwrap_or_default()
         .trim_start_matches('.')
-        .to_ascii_lowercase();
+        .to_ascii_lowercase()
+}
+
+fn is_python_fence(info: &str) -> bool {
     matches!(
-        language.as_str(),
+        fence_language(info).as_str(),
+        "python" | "py" | "python3" | "pycon"
+    )
+}
+
+fn is_shell_fence(info: &str) -> bool {
+    matches!(
+        fence_language(info).as_str(),
         "sh" | "bash"
             | "zsh"
             | "shell"
@@ -725,7 +802,11 @@ static SCRIPT_RULES: LazyLock<Vec<ScriptRule>> = LazyLock::new(|| {
             "python",
             "python_os_shell",
             High,
-            r"\bos\.(?:system|popen)\s*\(|\bfrom\s+os\s+import\s+[^\n#]*\b(?:system|popen)\b",
+            concat!(
+                r"\bos\.(?:system|popen)\s*\(|\bfrom\s+os\s+import\s*",
+                r"(?:\*|\([^)]{0,1024}?\b(?:system|popen)\b|",
+                r"(?:\\\r?\n|[^\n#\\])*?\b(?:system|popen)\b)",
+            ),
             None,
             direct,
         ),
@@ -850,7 +931,7 @@ fn finding_line(text: &str, id: &str, line: usize) -> usize {
             |c| ('\u{E0020}'..='\u{E007E}').contains(&c)
         }
         Some("unicode_bidi_override") => is_bidi_control,
-        Some("ansi_escape_sequence") => |c| c == '\x1b',
+        Some("ansi_escape_sequence") => |c| matches!(c, '\x1b' | '\u{9b}'),
         Some("invisible_unicode_obfuscation") => |c| {
             is_invisible_char(c) && !is_bidi_control(c) && !('\u{E0000}'..='\u{E007F}').contains(&c)
         },
@@ -982,6 +1063,46 @@ fn is_binary(ext: &str, bytes: &[u8]) -> bool {
         )
 }
 
+fn path_depth(path: &str) -> usize {
+    path.split(['/', '\\'])
+        .filter(|part| !part.is_empty())
+        .count()
+        .saturating_sub(1)
+}
+
+fn parent_dirs(path: &str) -> impl Iterator<Item = &str> {
+    path.match_indices(['/', '\\'])
+        .map(|(end, _)| &path[..end])
+        .filter(|parent| !parent.is_empty())
+}
+
+/// Rejects inline paths whose length, depth or directory count is out of bounds.
+pub fn validate_inline_paths(files: &[SkillFileInput]) -> Result<(), String> {
+    let mut dirs = BTreeSet::new();
+    for file in files {
+        // The length check comes first: parent expansion is quadratic in it.
+        if file.path.len() > MAX_SKILL_PATH_BYTES {
+            return Err(format!(
+                "Skill path exceeds limit of {MAX_SKILL_PATH_BYTES} bytes"
+            ));
+        }
+        if path_depth(&file.path) > MAX_SKILL_DEPTH {
+            return Err(format!(
+                "Skill exceeds directory depth limit of {MAX_SKILL_DEPTH}"
+            ));
+        }
+        for dir in parent_dirs(&file.path) {
+            dirs.insert(dir);
+            if dirs.len() > MAX_SKILL_DIRS {
+                return Err(format!(
+                    "Skill exceeds limit of {MAX_SKILL_DIRS} directories"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn scan_bytes<'a>(
     source: &str,
     mut files: Vec<(&'a str, &[u8])>,
@@ -992,17 +1113,35 @@ fn scan_bytes<'a>(
     let mut hash = Sha256::new();
     let mut scan = Scan::default();
     let mut directories: BTreeSet<&str> = directories.into_iter().collect();
+    let mut too_many_dirs = None;
     for &(path, bytes) in &files {
         for field in [path.as_bytes(), bytes] {
             hash.update((field.len() as u64).to_be_bytes());
             hash.update(field);
         }
-        directories.extend(
-            path.match_indices(['/', '\\'])
-                .map(|(end, _)| &path[..end])
-                .filter(|parent| !parent.is_empty()),
-        );
+        if inline {
+            if path.len() > MAX_SKILL_PATH_BYTES {
+                let limit = format!("{MAX_SKILL_PATH_BYTES} byte limit");
+                scan.path_limit(path, PromptSeverity::High, limit);
+                continue;
+            }
+            if path_depth(path) > MAX_SKILL_DEPTH {
+                let limit = format!("depth limit of {MAX_SKILL_DEPTH}");
+                scan.path_limit(path, PromptSeverity::Medium, limit);
+            }
+        }
+        for dir in parent_dirs(path) {
+            if inline && directories.len() >= MAX_SKILL_DIRS && !directories.contains(dir) {
+                too_many_dirs = Some(path);
+                break;
+            }
+            directories.insert(dir);
+        }
         scan.file(path, bytes, inline);
+    }
+    if let Some(path) = too_many_dirs {
+        let limit = format!("limit of {MAX_SKILL_DIRS} directories");
+        scan.path_limit(path, PromptSeverity::Medium, limit);
     }
     for directory in directories {
         scan.directory(directory);

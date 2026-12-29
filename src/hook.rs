@@ -4,6 +4,7 @@ use crate::verify::{VerifyReport, VerifyStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
+use std::rc::Rc;
 use url::Url;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,12 +190,15 @@ struct SimpleCommand {
     heredocs: Vec<Heredoc>,
     herestrings: Vec<String>,
     stdin_redirected: bool,
+    stdin_file: Option<String>,
     stdout_file: Option<String>,
 }
 
 #[derive(Clone, Copy)]
 enum Frame {
     Paren,
+    /// Parentheses of `((...))`, where `<<` is a shift rather than a heredoc.
+    Arith,
     Brace,
     Double,
     Backtick,
@@ -282,19 +286,23 @@ fn decode_ansi_c(chars: &[char]) -> String {
     out
 }
 
-/// Returns the heredoc delimiter starting at `i` and the index after it.
-fn heredoc_delimiter(chars: &[char], mut i: usize) -> (String, usize) {
+/// Returns the heredoc delimiter at `i`, the index after it, and whether the
+/// body expands (an unquoted delimiter).
+fn heredoc_delimiter(chars: &[char], mut i: usize) -> (String, usize, bool) {
     let mut delimiter = String::new();
+    let mut expands = true;
     while chars.get(i).is_some_and(|c| matches!(c, ' ' | '\t')) {
         i += 1;
     }
     while i < chars.len() && !is_word_boundary(chars[i]) {
-        if !matches!(chars[i], '\'' | '"' | '\\') {
+        if matches!(chars[i], '\'' | '"' | '\\') {
+            expands = false;
+        } else {
             delimiter.push(chars[i]);
         }
         i += 1;
     }
-    (delimiter, i)
+    (delimiter, i, expands)
 }
 
 /// Returns a heredoc body and the index after its terminator line.
@@ -303,39 +311,101 @@ fn read_heredoc(
     mut i: usize,
     delimiter: &str,
     strip_tabs: bool,
+    expands: bool,
 ) -> (String, usize) {
     let mut body = String::new();
+    let mut line = String::new();
     while i < chars.len() {
         let end = find_char(chars, i, '\n').unwrap_or(chars.len());
-        let line: String = chars[i..end].iter().collect();
+        let segment = &chars[i..end];
+        line.extend(segment);
         i = (end + 1).min(chars.len());
+        // An expanding body joins backslash-newline before matching the terminator.
+        let escapes = segment.iter().rev().take_while(|&&c| c == '\\').count();
+        if expands && escapes % 2 == 1 {
+            line.pop();
+            continue;
+        }
         let mut candidate = line.trim_end_matches('\r');
         if strip_tabs {
             candidate = candidate.trim_start_matches('\t');
         }
         if candidate == delimiter {
-            break;
+            return (body, i);
         }
         body.push_str(&line);
         body.push('\n');
+        line.clear();
     }
+    body.push_str(&line);
     (body, i)
+}
+
+/// Whether the `(` at `i` is the second half of an arithmetic `((`.
+fn opens_arithmetic(chars: &[char], i: usize) -> bool {
+    i >= 1
+        && chars[i - 1] == '('
+        && (i < 2 || matches!(chars[i - 2], '$' | ' ' | '\t' | '\n' | ';' | '&' | '|'))
+}
+
+/// Whether the reserved word `keyword` starts at `i` in command position.
+fn keyword_at(chars: &[char], i: usize, keyword: &str) -> bool {
+    let mut end = i;
+    for expected in keyword.chars() {
+        if chars.get(end) != Some(&expected) {
+            return false;
+        }
+        end += 1;
+    }
+    if chars.get(end).is_some_and(|&c| !is_word_boundary(c)) {
+        return false;
+    }
+    let mut at = i;
+    while at > 0 && matches!(chars[at - 1], ' ' | '\t') {
+        at -= 1;
+    }
+    if at == 0 || matches!(chars[at - 1], '(' | ')' | ';' | '&' | '|' | '\n' | '{') {
+        return true;
+    }
+    if at == i {
+        return false;
+    }
+    // `in esac` closes an empty `case`; `in case` never opens one.
+    let preceding: &[&str] = if keyword == "esac" {
+        &["then", "do", "else", "in"]
+    } else {
+        &["then", "do", "else"]
+    };
+    preceding.iter().any(|word| {
+        at >= word.len()
+            && chars[at - word.len()..at].iter().copied().eq(word.chars())
+            && (at == word.len() || is_word_boundary(chars[at - word.len() - 1]))
+    })
 }
 
 /// Finds the character closing a construct opened just before `start`.
 /// A single forward pass with an explicit stack keeps this linear.
 fn find_close(chars: &[char], start: usize, outer: Frame) -> Option<usize> {
     let mut stack = vec![outer];
-    let mut heredocs: Vec<(String, bool)> = Vec::new();
+    let mut heredocs: Vec<(String, bool, bool)> = Vec::new();
+    // Stack depth of each open `case`, whose pattern `)` closes nothing.
+    let mut cases: Vec<usize> = Vec::new();
     let mut i = start;
     while i < chars.len() {
         let c = chars[i];
         let next = chars.get(i + 1).copied();
         match (*stack.last()?, c) {
             (_, '\\') => i += 1,
+            (Frame::Paren, ')') if cases.last() == Some(&stack.len()) => {}
+            (Frame::Paren, 'c') if keyword_at(chars, i, "case") => cases.push(stack.len()),
+            (Frame::Paren, 'e')
+                if cases.last() == Some(&stack.len()) && keyword_at(chars, i, "esac") =>
+            {
+                cases.pop();
+            }
             (Frame::Double, '"')
             | (Frame::Backtick, '`')
-            | (Frame::Paren, ')')
+            | (Frame::Paren | Frame::Arith, ')')
             | (Frame::Brace, '}') => {
                 stack.pop();
                 if stack.is_empty() {
@@ -356,7 +426,12 @@ fn find_close(chars: &[char], start: usize, outer: Frame) -> Option<usize> {
             (_, '"') => stack.push(Frame::Double),
             (_, '\'') => i = find_char(chars, i + 1, '\'')?,
             (_, '$') if next == Some('\'') => i = ansi_c_end(chars, i + 2)?,
-            (Frame::Paren, '(') => stack.push(Frame::Paren),
+            (Frame::Arith, '(') => stack.push(Frame::Arith),
+            (Frame::Paren, '(') => stack.push(if opens_arithmetic(chars, i) {
+                Frame::Arith
+            } else {
+                Frame::Paren
+            }),
             (Frame::Paren, '#') if i == 0 || is_word_boundary(chars[i - 1]) => {
                 i = find_char(chars, i, '\n').unwrap_or(chars.len());
                 continue;
@@ -366,10 +441,11 @@ fn find_close(chars: &[char], start: usize, outer: Frame) -> Option<usize> {
                     i += 2;
                 } else {
                     let strip = chars.get(i + 2) == Some(&'-');
-                    let (delimiter, end) = heredoc_delimiter(chars, i + 2 + usize::from(strip));
+                    let (delimiter, end, expands) =
+                        heredoc_delimiter(chars, i + 2 + usize::from(strip));
                     // A numeric "delimiter" is an arithmetic shift.
                     if delimiter.starts_with(|c: char| !c.is_ascii_digit()) {
-                        heredocs.push((delimiter, strip));
+                        heredocs.push((delimiter, strip, expands));
                     }
                     i = end;
                     continue;
@@ -377,8 +453,8 @@ fn find_close(chars: &[char], start: usize, outer: Frame) -> Option<usize> {
             }
             (Frame::Paren, '\n') if !heredocs.is_empty() => {
                 i += 1;
-                for (delimiter, strip) in heredocs.drain(..) {
-                    i = read_heredoc(chars, i, &delimiter, strip).1;
+                for (delimiter, strip, expands) in heredocs.drain(..) {
+                    i = read_heredoc(chars, i, &delimiter, strip, expands).1;
                 }
                 continue;
             }
@@ -392,7 +468,7 @@ fn find_close(chars: &[char], start: usize, outer: Frame) -> Option<usize> {
 /// Whether `inner` is one parenthesized group, as in `$((...))` arithmetic.
 fn is_arithmetic(inner: &[char]) -> bool {
     inner.first() == Some(&'(')
-        && find_close(inner, 1, Frame::Paren) == Some(inner.len().saturating_sub(1))
+        && find_close(inner, 1, Frame::Arith) == Some(inner.len().saturating_sub(1))
 }
 
 /// Collects `$(...)` and backtick scripts from text that is not a command.
@@ -540,7 +616,10 @@ impl Lexer<'_> {
                     .push((self.commands.len(), word.text, strip_tabs, !quoted));
             }
             Some(Redirect::Output) => self.current.stdout_file = Some(word.text),
-            Some(Redirect::Input) => self.current.stdin_redirected = true,
+            Some(Redirect::Input) => {
+                self.current.stdin_redirected = true;
+                self.current.stdin_file = Some(word.text);
+            }
             Some(Redirect::Discard) => {}
             None => {
                 self.has_case |= word.text == "case";
@@ -578,7 +657,7 @@ impl Lexer<'_> {
         self.end_command(false);
         self.pos += 1;
         for (owner, delimiter, strip_tabs, expands) in std::mem::take(&mut self.pending) {
-            let (body, next) = read_heredoc(self.chars, self.pos, &delimiter, strip_tabs);
+            let (body, next) = read_heredoc(self.chars, self.pos, &delimiter, strip_tabs, expands);
             self.pos = next;
             if let Some(command) = self.commands.get_mut(owner) {
                 command.heredocs.push(Heredoc { body, expands });
@@ -806,7 +885,8 @@ impl Lexer<'_> {
             match c {
                 '\\' => match self.peek(1) {
                     Some('\n') => self.pos += 2,
-                    Some('\r') if self.peek(2) == Some('\n') => self.pos += 3,
+                    // Bash escapes the CR only, so the newline still ends the command.
+                    Some('\r') if self.peek(2) == Some('\n') => self.pos += 2,
                     Some(next) => {
                         self.word().text.push(next);
                         self.quoted = true;
@@ -877,6 +957,7 @@ fn is_env_assignment(token: &str) -> bool {
     let Some((key, _)) = token.split_once('=') else {
         return false;
     };
+    let key = key.strip_suffix('+').unwrap_or(key);
     let mut chars = key.chars();
     matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
@@ -2586,6 +2667,8 @@ struct Session {
     cwd: Option<String>,
     /// Files fetched from the network by this script.
     downloads: Vec<String>,
+    /// Path and known content of files this script writes.
+    written: Rc<Vec<(String, Rc<str>)>>,
 }
 
 impl Session {
@@ -2702,6 +2785,27 @@ struct Invocation {
     chdir: Option<String>,
 }
 
+/// Whether a short-option cluster such as `-Eu` takes the next word as a value.
+fn cluster_takes_next(option: &str, takes_value: impl Fn(char) -> bool) -> bool {
+    let Some(cluster) = option.strip_prefix('-').filter(|c| !c.starts_with('-')) else {
+        return false;
+    };
+    cluster
+        .char_indices()
+        .find(|&(_, c)| takes_value(c))
+        .is_some_and(|(at, c)| at > 0 && at + c.len_utf8() == cluster.len())
+}
+
+/// Splits `env` options such as `-S`, `-iS` or `-vSnpm` into the attached script.
+fn env_split_cluster(option: &str) -> Option<&str> {
+    let cluster = option.strip_prefix('-')?;
+    let at = cluster.find('S')?;
+    cluster[..at]
+        .chars()
+        .all(|c| matches!(c, 'i' | '0' | 'v'))
+        .then(|| &cluster[at + 1..])
+}
+
 fn unwrap_invocation(words: &[Word]) -> Invocation {
     let mut out = Invocation::default();
     let mut i = 0;
@@ -2722,6 +2826,7 @@ fn unwrap_invocation(words: &[Word]) -> Invocation {
         }
         if is_env_assignment(token) {
             if let Some((key, value)) = token.split_once('=') {
+                let key = key.strip_suffix('+').unwrap_or(key);
                 out.env.push((key.to_owned(), value.to_owned()));
             }
             i += 1;
@@ -2761,14 +2866,17 @@ fn unwrap_invocation(words: &[Word]) -> Invocation {
             }
             let value = words.get(i + 1).map(|w| w.text.clone());
             if head == "env" {
-                let split = if option == "-S" || option == "--split-string" {
-                    i += 1;
-                    value.clone()
-                } else {
-                    option
-                        .strip_prefix("--split-string=")
-                        .or_else(|| option.strip_prefix("-S"))
-                        .map(str::to_owned)
+                let split = match env_split_cluster(option) {
+                    Some("") => {
+                        i += 1;
+                        value.clone()
+                    }
+                    Some(attached) => Some(attached.to_owned()),
+                    None if option == "--split-string" => {
+                        i += 1;
+                        value.clone()
+                    }
+                    None => option.strip_prefix("--split-string=").map(str::to_owned),
                 };
                 if let Some(mut script) = split {
                     for word in words.get(i + 1..).unwrap_or_default() {
@@ -2787,7 +2895,14 @@ fn unwrap_invocation(words: &[Word]) -> Invocation {
             } else if let Some(dir) = option.strip_prefix("--chdir=") {
                 out.chdir = Some(dir.to_owned());
             }
-            i += 1 + usize::from(wrapper.value_options.contains(&option));
+            let takes_next = wrapper.value_options.contains(&option)
+                || cluster_takes_next(option, |c| {
+                    wrapper
+                        .value_options
+                        .iter()
+                        .any(|o| o.len() == 2 && o.ends_with(c))
+                });
+            i += 1 + usize::from(takes_next);
         }
         i += wrapper.positionals;
         // `coproc NAME { cmd; }`
@@ -3001,6 +3116,91 @@ fn command_text(command: &SimpleCommand) -> String {
     words.join(" ")
 }
 
+/// Whether a remote or container launcher hands its stdin to a shell.
+fn forwards_stdin_to_shell(head: &str, args: &[String]) -> bool {
+    let reads_stdin =
+        |head: &str, args: &[String]| is_shell_head(head) && reads_stdin_script(head, args);
+    match head {
+        "ssh" => {
+            let mut at = 0;
+            while let Some(option) = args.get(at).filter(|a| a.starts_with('-')) {
+                let takes_value = |c| "bcDEeFIiJLlmOopQRSWw".contains(c);
+                let takes_next = option.len() == 2 && option[1..].chars().all(takes_value)
+                    || cluster_takes_next(option, takes_value);
+                at += 1 + usize::from(takes_next);
+            }
+            let Some(remote) = args.get(at + 1..) else {
+                return false;
+            };
+            // Without a remote command the login shell reads stdin.
+            remote.is_empty()
+                || lex(&remote.join(" ")).commands.first().is_some_and(|c| {
+                    command_parts(&c.words).is_some_and(|(h, a)| reads_stdin(&h, &a))
+                })
+        }
+        "docker" | "podman" | "nerdctl" | "kubectl" | "oc" | "lxc" => args
+            .iter()
+            .position(|a| a == "exec" || a == "run")
+            .is_some_and(|verb| {
+                (verb + 1..args.len())
+                    .any(|at| reads_stdin(&normalize_command_head(&args[at]), &args[at + 1..]))
+            }),
+        _ => false,
+    }
+}
+
+/// Text printed by `echo` or `printf`, with its flags dropped.
+fn printed_text(args: &[String]) -> String {
+    let words: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .skip_while(|a| matches!(*a, "-n" | "-e" | "-E" | "-ne" | "-en" | "--"))
+        .collect();
+    words.join(" ").replace("\\n", "\n")
+}
+
+/// Heredoc and here-string text of a command, else what was piped into it.
+fn stdin_text(command: &SimpleCommand, piped: Option<String>) -> Option<String> {
+    if command.heredocs.is_empty() && command.herestrings.is_empty() {
+        return piped;
+    }
+    let parts: Vec<&str> = command
+        .heredocs
+        .iter()
+        .map(|h| h.body.as_str())
+        .chain(command.herestrings.iter().map(String::as_str))
+        .collect();
+    Some(parts.join("\n"))
+}
+
+/// Script file a command asks a shell to run.
+fn executed_script(command: &SimpleCommand) -> Option<&str> {
+    let start = unwrap_invocation(&command.words).start;
+    let (program, args) = command.words.get(start..)?.split_first()?;
+    let head = normalize_command_head(&program.text);
+    if matches!(head.as_str(), "source" | ".") {
+        return args.first().map(|a| a.text.as_str());
+    }
+    if is_shell_head(&head) {
+        let mut at = 0;
+        while let Some(token) = args.get(at).map(|a| a.text.as_str()) {
+            if matches!(token, "-o" | "-O" | "+o" | "+O") {
+                at += 2;
+            } else if token.starts_with('-') || token.starts_with('+') {
+                // `-c` runs a string, so no operand is a script file.
+                if !token.starts_with("--") && token.contains('c') {
+                    return None;
+                }
+                at += 1;
+            } else {
+                return Some(token);
+            }
+        }
+        return command.stdin_file.as_deref();
+    }
+    program.text.contains('/').then_some(program.text.as_str())
+}
+
 /// Heads whose arguments mention package managers without running them.
 const INERT_HEADS: &[&str] = &[
     "echo",
@@ -3111,6 +3311,8 @@ struct Scanner<'a> {
     policy_blocks: Vec<BlockedPackage>,
     policy_seen: BTreeSet<(String, String)>,
     policy: &'a HookPolicy,
+    /// Bytes of written scripts that may still be read back.
+    replay_budget: usize,
 }
 
 impl Scanner<'_> {
@@ -3182,6 +3384,85 @@ impl Scanner<'_> {
         );
     }
 
+    /// Returns the content written to `path`, within the replay budget.
+    fn replay(&mut self, path: &str, session: &Session) -> Vec<Rc<str>> {
+        let mut out = Vec::new();
+        for (_, body) in session
+            .written
+            .iter()
+            .filter(|(written, _)| written == downloaded_name(path))
+        {
+            // The fixed part bounds the number of replays of tiny scripts.
+            let Some(left) = self.replay_budget.checked_sub(body.len() + 32) else {
+                self.depth_exceeded();
+                break;
+            };
+            self.replay_budget = left;
+            out.push(Rc::clone(body));
+        }
+        out
+    }
+
+    /// Returns what a command prints, when the script itself determines it.
+    fn known_output(
+        &mut self,
+        command: &SimpleCommand,
+        piped: Option<String>,
+        session: &Session,
+    ) -> Option<String> {
+        let (head, args) = command_parts(&command.words)?;
+        match head.as_str() {
+            "echo" | "printf" => Some(printed_text(&args)),
+            "tee" => stdin_text(command, piped),
+            "cat" => {
+                let files: Vec<&String> = args
+                    .iter()
+                    .filter(|a| *a == "-" || !a.starts_with('-'))
+                    .collect();
+                if files.iter().all(|f| *f == "-") {
+                    return stdin_text(command, piped);
+                }
+                let content: Vec<Rc<str>> = files
+                    .iter()
+                    .flat_map(|file| self.replay(file, session))
+                    .collect();
+                (!content.is_empty()).then(|| {
+                    let parts: Vec<&str> = content.iter().map(AsRef::as_ref).collect();
+                    parts.join("\n")
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Scans scripts a shell reads from a file or a process substitution.
+    fn shell_inputs(&mut self, command: &SimpleCommand, depth: usize, session: &Session) {
+        if let Some(path) = executed_script(command) {
+            for body in self.replay(path, session) {
+                self.nested(&body, depth, &mut session.clone());
+            }
+        }
+        let Some((head, args)) = command_parts(&command.words) else {
+            return;
+        };
+        if !is_shell_head(&head) && !matches!(head.as_str(), "source" | ".") {
+            return;
+        }
+        for word in args.iter().chain(&command.stdin_file) {
+            let Some(inner) = word.strip_prefix("<(").and_then(|w| w.strip_suffix(')')) else {
+                continue;
+            };
+            let printed: Vec<String> = lex(inner)
+                .commands
+                .iter()
+                .filter_map(|c| self.known_output(c, None, session))
+                .collect();
+            if !printed.is_empty() {
+                self.nested(&printed.join("\n"), depth, &mut session.clone());
+            }
+        }
+    }
+
     fn nested(&mut self, script: &str, depth: usize, session: &mut Session) {
         if depth >= MAX_INDIRECTION_DEPTH {
             self.depth_exceeded();
@@ -3208,6 +3489,7 @@ impl Scanner<'_> {
             command_parts(&command.words).is_some_and(|(head, args)| {
                 (is_shell_head(&head) || matches!(head.as_str(), "source" | "."))
                     && reads_stdin_script(&head, &args)
+                    || forwards_stdin_to_shell(&head, &args)
             })
         };
         // Whether a command's stdout eventually reaches a shell.
@@ -3256,15 +3538,26 @@ impl Scanner<'_> {
                     }
                 }
             }
+            let piped = piped_text.take();
             if is_shell {
-                for text in command.herestrings.iter().chain(&piped_text) {
+                for text in command.herestrings.iter().chain(&piped) {
                     self.nested(text, depth, &mut session.clone());
                 }
             }
-            piped_text = parts
-                .as_ref()
-                .filter(|(head, _)| matches!(head.as_str(), "echo" | "printf"))
-                .map(|(_, args)| args.join(" "));
+            self.shell_inputs(command, depth, session);
+            let output = self.known_output(command, piped, session);
+            if let Some(text) = output.as_deref().filter(|t| !t.is_empty()) {
+                let text: Rc<str> = Rc::from(text);
+                let tee_files = parts
+                    .iter()
+                    .filter(|(head, _)| head == "tee")
+                    .flat_map(|(_, args)| args.iter().filter(|a| !a.starts_with('-')));
+                for path in command.stdout_file.iter().chain(tee_files) {
+                    Rc::make_mut(&mut session.written)
+                        .push((downloaded_name(path).to_owned(), Rc::clone(&text)));
+                }
+            }
+            piped_text = output.filter(|_| command.stdout_file.is_none());
 
             self.words(&command.words, depth, session);
 
@@ -3326,6 +3619,7 @@ impl Scanner<'_> {
         match head.as_str() {
             "export" | "declare" | "typeset" | "readonly" => {
                 for (key, value) in texts.iter().filter_map(|t| t.split_once('=')) {
+                    let key = key.strip_suffix('+').unwrap_or(key);
                     self.untrusted_env(key);
                     session.set_env(key, value);
                 }
@@ -3431,17 +3725,28 @@ impl Scanner<'_> {
                 let Some(option) = texts.get(at) else {
                     return;
                 };
-                if option == "-m" {
-                    at += 1;
-                    break texts.get(at).cloned();
-                }
-                if let Some(module) = option.strip_prefix("-m") {
-                    break Some(module.to_owned());
-                }
-                if !option.starts_with('-') || option == "-c" {
+                let Some(cluster) = option.strip_prefix('-').filter(|c| !c.is_empty()) else {
                     return;
+                };
+                if cluster.starts_with('-') {
+                    at += 1;
+                    continue;
                 }
-                at += 1 + usize::from(option == "-W" || option == "-X");
+                // The first of these letters ends the flags of a cluster.
+                let Some(letter) = cluster.find(['m', 'c', 'W', 'X']) else {
+                    at += 1;
+                    continue;
+                };
+                let rest = &cluster[letter + 1..];
+                match &cluster[letter..=letter] {
+                    "m" if rest.is_empty() => {
+                        at += 1;
+                        break texts.get(at).cloned();
+                    }
+                    "m" => break Some(rest.to_owned()),
+                    "c" => return,
+                    _ => at += 1 + usize::from(rest.is_empty()),
+                }
             };
             let Some(module) = module else {
                 return;
@@ -3650,6 +3955,7 @@ pub fn extract_install_plan_with_policy(command: &str, policy: &HookPolicy) -> H
         policy_blocks: Vec::new(),
         policy_seen: BTreeSet::new(),
         policy,
+        replay_budget: 4 * MAX_COMMAND_BYTES,
     };
     let mut end = command.len().min(MAX_COMMAND_BYTES);
     while !command.is_char_boundary(end) {
@@ -3658,7 +3964,13 @@ pub fn extract_install_plan_with_policy(command: &str, policy: &HookPolicy) -> H
     if end < command.len() {
         scanner.unparsed("command_too_large");
     }
-    scanner.script(&command[..end], 0, &mut Session::default());
+    let inspected = &command[..end];
+    scanner.script(inspected, 0, &mut Session::default());
+    // A host that normalizes CRLF turns `\<CR><LF>` into a continuation.
+    if inspected.contains("\\\r\n") {
+        let joined = inspected.replace("\\\r\n", "");
+        scanner.script(&joined, 0, &mut Session::default());
+    }
     HookPlan {
         targets: scanner.targets,
         manifest_files: scanner.manifest_files,
@@ -3746,6 +4058,10 @@ fn existence_unverified(report: &VerifyReport) -> bool {
 
 fn should_block(report: &VerifyReport, strict: bool, fail_closed: bool) -> bool {
     if report.ecosystem == UNPARSED_ECOSYSTEM {
+        // Padding must not push an install past the inspected prefix.
+        if report.target == "command_too_large" {
+            return true;
+        }
         return strict || fail_closed;
     }
     if report.ecosystem == UNVERIFIED_SOURCE_ECOSYSTEM {
