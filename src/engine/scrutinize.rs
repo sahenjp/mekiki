@@ -1051,6 +1051,10 @@ pub fn scrutinize_artifact_inline(
             .map_err(EngineError::Invalid),
         "pdf_base64" => forensics::scrutinize_pdf_bytes(source, &decode_base64(content)?)
             .map_err(EngineError::Invalid),
+        "binary_base64" => forensics::scrutinize_binary_bytes(source, &decode_base64(content)?)
+            .map_err(EngineError::Invalid),
+        "model_base64" => forensics::scrutinize_model_bytes(source, &decode_base64(content)?)
+            .map_err(EngineError::Invalid),
         _ => Err(EngineError::Invalid(
             "unsupported inline artifact kind".into(),
         )),

@@ -80,3 +80,40 @@ theorem hamming64_symm (a b : UInt64) : hamming64 a b = hamming64 b a := by
 theorem hamming64_self (a : UInt64) : hamming64 a a = 0 := by
   simp only [hamming64, xorNat_self]
   exact popcountAux_zero 64
+
+/-- Bitwise XOR over a fixed bit-width is self-inverse modulo 2^fuel. -/
+theorem xorNat_involutive (fuel x k : Nat) :
+    xorNat fuel (xorNat fuel x k) k = x % 2 ^ fuel := by
+  induction fuel generalizing x k with
+  | zero =>
+    simp [xorNat, Nat.mod_one]
+  | succ fuel ih =>
+    have hdiv : ((if x % 2 = k % 2 then 0 else 1) + 2 * xorNat fuel (x / 2) (k / 2)) / 2 =
+        xorNat fuel (x / 2) (k / 2) := by
+      split <;> omega
+    have hlow : ((if x % 2 = k % 2 then 0 else 1) + 2 * xorNat fuel (x / 2) (k / 2)) % 2 =
+        if x % 2 = k % 2 then 0 else 1 := by
+      split <;> omega
+    have hbit : (if (if x % 2 = k % 2 then 0 else 1) = k % 2 then 0 else 1) = x % 2 := by
+      have hxb : x % 2 = 0 ∨ x % 2 = 1 := by omega
+      have hkb : k % 2 = 0 ∨ k % 2 = 1 := by omega
+      rcases hxb with hx | hx <;> rcases hkb with hk | hk <;> simp [hx, hk]
+    calc
+      xorNat (fuel + 1) (xorNat (fuel + 1) x k) k
+          = (if ((if x % 2 = k % 2 then 0 else 1) + 2 * xorNat fuel (x / 2) (k / 2)) % 2 = k % 2
+              then 0 else 1) +
+            2 * xorNat fuel
+              (((if x % 2 = k % 2 then 0 else 1) + 2 * xorNat fuel (x / 2) (k / 2)) / 2)
+              (k / 2) := rfl
+      _ = (if (if x % 2 = k % 2 then 0 else 1) = k % 2 then 0 else 1) +
+            2 * xorNat fuel (xorNat fuel (x / 2) (k / 2)) (k / 2) := by
+            simp only [hlow, hdiv]
+      _ = x % 2 + 2 * ((x / 2) % 2 ^ fuel) := by
+            rw [hbit, ih]
+      _ = x % 2 ^ (fuel + 1) := by
+            have hpow : 2 ^ (fuel + 1) = 2 * 2 ^ fuel := by
+              rw [Nat.pow_succ, Nat.mul_comm]
+            rw [hpow]
+            have h1 := Nat.mod_mul_right_div_self x 2 (2 ^ fuel)
+            have h2 := Nat.mod_mod_of_dvd x (Nat.dvd_mul_right 2 (2 ^ fuel))
+            omega

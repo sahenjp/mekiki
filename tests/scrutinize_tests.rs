@@ -1675,3 +1675,450 @@ fn json_manifests_keep_file_order_under_a_limit() {
         assert_eq!(names, [expected], "{name}");
     }
 }
+
+fn b64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn build_rwx_elf64() -> Vec<u8> {
+    let mut buf = vec![0u8; 64 + 56];
+    buf[0..4].copy_from_slice(b"\x7fELF");
+    buf[4] = 2;
+    buf[5] = 1;
+    buf[6] = 1;
+    buf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    buf[32..40].copy_from_slice(&64u64.to_le_bytes());
+    buf[54..56].copy_from_slice(&56u16.to_le_bytes());
+    buf[56..58].copy_from_slice(&1u16.to_le_bytes());
+    buf[64..68].copy_from_slice(&0x6474_e551u32.to_le_bytes()); // PT_GNU_STACK
+    buf[68..72].copy_from_slice(&7u32.to_le_bytes()); // PF_R | PF_W | PF_X
+    buf
+}
+
+fn build_malicious_pickle_proto4() -> Vec<u8> {
+    let mut pkl = vec![0x80, 0x04];
+    pkl.extend_from_slice(&[0x8c, 2, b'o', b's']);
+    pkl.extend_from_slice(&[0x8c, 6, b's', b'y', b's', b't', b'e', b'm']);
+    pkl.push(0x93);
+    pkl.extend_from_slice(&[0x8c, 2, b'i', b'd']);
+    pkl.push(0x85);
+    pkl.push(b'R');
+    pkl.push(b'.');
+    pkl
+}
+
+fn build_ssti_gguf() -> Vec<u8> {
+    let mut gguf = Vec::new();
+    gguf.extend_from_slice(b"GGUF");
+    gguf.extend_from_slice(&3u32.to_le_bytes());
+    gguf.extend_from_slice(&0u64.to_le_bytes());
+    gguf.extend_from_slice(&1u64.to_le_bytes());
+    let key = b"tokenizer.chat_template";
+    gguf.extend_from_slice(&(key.len() as u64).to_le_bytes());
+    gguf.extend_from_slice(key);
+    gguf.extend_from_slice(&8u32.to_le_bytes());
+    let val = b"{{ cycler.__init__.__globals__.os.popen('id').read() }}";
+    gguf.extend_from_slice(&(val.len() as u64).to_le_bytes());
+    gguf.extend_from_slice(val);
+    gguf
+}
+
+#[test]
+fn cli_scrutinizes_extensionless_elf_and_ml_models_with_supply_chain_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let elf_path = dir.path().join("suspicious_bin");
+    std::fs::write(&elf_path, build_rwx_elf64()).unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_mekiki"))
+        .args(["--privacy", "offline", "--json", "scrutinize"])
+        .arg(&elf_path)
+        .args(["--profile", "supply-chain"])
+        .env("MEKIKI_CACHE", dir.path().join("cache.db"))
+        .env("XDG_CONFIG_HOME", dir.path())
+        .env_remove("MEKIKI_POLICY")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["artifact_kind"], "binary");
+    assert!(
+        report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["rule_id"] == "binary_executable_stack")
+    );
+
+    let gguf_path = dir.path().join("adapter.gguf");
+    std::fs::write(&gguf_path, build_ssti_gguf()).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_mekiki"))
+        .args(["--privacy", "offline", "--json", "scrutinize"])
+        .arg(&gguf_path)
+        .env("MEKIKI_CACHE", dir.path().join("cache.db"))
+        .env("XDG_CONFIG_HOME", dir.path())
+        .env_remove("MEKIKI_POLICY")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["artifact_kind"], "model");
+    assert!(
+        report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["rule_id"] == "gguf_chat_template_injection")
+    );
+}
+
+#[tokio::test]
+async fn mcp_scrutinize_artifact_supports_binary_and_model_base64() {
+    let engine = offline_engine();
+
+    let bin_res = call_tool(
+        &engine,
+        "oss_scrutinize_artifact",
+        json!({
+            "kind": "binary_base64",
+            "source": "dropper.elf",
+            "content": b64_encode(&build_rwx_elf64()),
+            "profile": "supply-chain"
+        }),
+    )
+    .await;
+    assert_eq!(bin_res["isError"], false, "{bin_res}");
+    assert!(
+        bin_res["structuredContent"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["rule_id"] == "binary_executable_stack")
+    );
+
+    let model_res = call_tool(
+        &engine,
+        "oss_scrutinize_artifact",
+        json!({
+            "kind": "model_base64",
+            "source": "weights.pkl",
+            "content": b64_encode(&build_malicious_pickle_proto4())
+        }),
+    )
+    .await;
+    assert_eq!(model_res["isError"], false, "{model_res}");
+    assert!(
+        model_res["structuredContent"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["rule_id"] == "pickle_code_execution_risk")
+    );
+}
+
+#[test]
+fn corpus_and_adversarial_binary_model_inputs_fail_closed() {
+    use std::io::Write as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("model.gguf"), build_ssti_gguf()).unwrap();
+    // Adversarial PyTorch ZIP containing a path-traversal member and malicious pickle.
+    let pt_path = dir.path().join("ckpt.pt");
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut cursor);
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file("../escape.py", opts).unwrap();
+        zw.write_all(b"import os").unwrap();
+        zw.start_file("archive/data.pkl", opts).unwrap();
+        zw.write_all(&build_malicious_pickle_proto4()).unwrap();
+        zw.finish().unwrap();
+    }
+    std::fs::write(&pt_path, cursor.into_inner()).unwrap();
+
+    let corpus = mekiki::forensics::corpus::scrutinize_corpus(
+        dir.path(),
+        mekiki::forensics::ScrutinyProfile::SupplyChain,
+        |p| std::fs::read(p).map_err(|e| e.to_string()),
+    )
+    .unwrap();
+    assert_eq!(corpus.files_examined, 2);
+    let merged = corpus.merged();
+    assert!(
+        merged
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "gguf_chat_template_injection")
+    );
+    assert!(
+        merged
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "model_zip_path_traversal")
+    );
+    assert!(
+        merged
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "pickle_code_execution_risk")
+    );
+
+    // Adversarial truncated inputs must never silently pass.
+    for (name, bytes) in [
+        ("trunc.elf", &b"\x7fELF\x02\x01\x01"[..]),
+        ("trunc.wasm", &b"\0asm\x01\0\0\0\x02\xff\xff"[..]),
+    ] {
+        let rep = mekiki::forensics::scrutinize_binary_bytes(name, bytes).unwrap();
+        assert_ne!(rep.verdict, mekiki::verify::VerifyStatus::Pass, "{name}");
+    }
+    for (name, bytes) in [
+        ("trunc.pkl", &[0x80, 0x04, 0x8c, 0x20][..]),
+        (
+            "bad.gguf",
+            b"GGUF\x01\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
+        ),
+        ("bad.safetensors", &[0xff; 16][..]),
+    ] {
+        let rep = mekiki::forensics::scrutinize_model_bytes(name, bytes).unwrap();
+        assert_ne!(rep.verdict, mekiki::verify::VerifyStatus::Pass, "{name}");
+    }
+}
+
+fn build_pe_packed_rwx() -> Vec<u8> {
+    let pe_off = 0x80usize;
+    let opt_size = 0xf0usize;
+    let sec_off = pe_off + 4 + 20 + opt_size;
+    let raw_ptr = 0x400usize;
+    let raw_size = 4096usize;
+    let mut pe = vec![0u8; raw_ptr + raw_size];
+    pe[0..2].copy_from_slice(b"MZ");
+    pe[0x3c..0x40].copy_from_slice(&(pe_off as u32).to_le_bytes());
+    pe[pe_off..pe_off + 4].copy_from_slice(b"PE\0\0");
+    pe[pe_off + 4 + 2..pe_off + 4 + 4].copy_from_slice(&1u16.to_le_bytes());
+    pe[pe_off + 4 + 16..pe_off + 4 + 18].copy_from_slice(&(opt_size as u16).to_le_bytes());
+    let opt = pe_off + 24;
+    pe[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+    pe[sec_off..sec_off + 4].copy_from_slice(b"UPX0");
+    pe[sec_off + 16..sec_off + 20].copy_from_slice(&(raw_size as u32).to_le_bytes());
+    pe[sec_off + 20..sec_off + 24].copy_from_slice(&(raw_ptr as u32).to_le_bytes());
+    pe[sec_off + 36..sec_off + 40].copy_from_slice(&0xe000_0020u32.to_le_bytes());
+    for i in 0..raw_size {
+        pe[raw_ptr + i] = ((i * 131 + (i >> 8) * 17) & 0xff) as u8;
+    }
+    pe
+}
+
+fn build_macho64_fat_rwx() -> Vec<u8> {
+    let mut macho = vec![0u8; 32 + 72];
+    macho[0..4].copy_from_slice(&0xcffa_edfeu32.to_be_bytes());
+    macho[16..20].copy_from_slice(&1u32.to_le_bytes());
+    macho[24..28].copy_from_slice(&0x0002_0000u32.to_le_bytes());
+    macho[32..36].copy_from_slice(&0x19u32.to_le_bytes());
+    macho[36..40].copy_from_slice(&72u32.to_le_bytes());
+    macho[40..46].copy_from_slice(b"__TEXT");
+    macho[92..96].copy_from_slice(&7u32.to_le_bytes());
+
+    let slice_off = 32u32;
+    let mut fat = vec![0u8; slice_off as usize];
+    fat[0..4].copy_from_slice(&0xcafe_babeu32.to_be_bytes());
+    fat[4..8].copy_from_slice(&1u32.to_be_bytes());
+    fat[16..20].copy_from_slice(&slice_off.to_be_bytes());
+    fat[20..24].copy_from_slice(&(macho.len() as u32).to_be_bytes());
+    fat.extend_from_slice(&macho);
+    fat
+}
+
+fn build_wasm_with_path_open() -> Vec<u8> {
+    let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+    let mut sec = vec![1u8];
+    let module = b"wasi_snapshot_preview1";
+    sec.push(module.len() as u8);
+    sec.extend_from_slice(module);
+    let field = b"path_open";
+    sec.push(field.len() as u8);
+    sec.extend_from_slice(field);
+    sec.push(0);
+    sec.push(0);
+    wasm.push(2);
+    wasm.push(sec.len() as u8);
+    wasm.extend_from_slice(&sec);
+    wasm
+}
+
+#[test]
+fn binary_forensics_covers_pe_macho_fat_elf_relro_and_corpus_wasm() {
+    let pe_rep = mekiki::forensics::scrutinize_binary_bytes("packed.exe", &build_pe_packed_rwx())
+        .expect("pe");
+    for rule in [
+        "binary_missing_aslr",
+        "binary_missing_nx",
+        "binary_rwx_section",
+        "binary_packer_section",
+        "binary_packed_high_entropy",
+    ] {
+        assert!(
+            pe_rep.findings.iter().any(|f| f.rule_id == rule),
+            "missing {rule}: {:?}",
+            pe_rep.findings
+        );
+    }
+
+    let fat_rep = mekiki::forensics::scrutinize_binary_bytes("uni.dylib", &build_macho64_fat_rwx())
+        .expect("mach-o fat");
+    assert!(
+        fat_rep
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "binary_executable_stack")
+    );
+    assert!(
+        fat_rep
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "binary_rwx_segment")
+    );
+
+    let mut elf = vec![0u8; 64 + 56];
+    elf[0..4].copy_from_slice(b"\x7fELF");
+    elf[4] = 2;
+    elf[5] = 1;
+    elf[6] = 1;
+    elf[16..18].copy_from_slice(&3u16.to_le_bytes());
+    elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+    elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+    elf[56..58].copy_from_slice(&1u16.to_le_bytes());
+    elf[64..68].copy_from_slice(&2u32.to_le_bytes());
+    let elf_rep = mekiki::forensics::scrutinize_binary_bytes("libfoo.so", &elf).expect("elf");
+    assert!(
+        elf_rep
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "binary_missing_relro")
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("plugin.wasm"), build_wasm_with_path_open()).unwrap();
+    let corpus = mekiki::forensics::corpus::scrutinize_corpus(
+        dir.path(),
+        mekiki::forensics::ScrutinyProfile::SupplyChain,
+        |p| std::fs::read(p).map_err(|e| e.to_string()),
+    )
+    .unwrap();
+    assert_eq!(corpus.files_examined, 1);
+    assert!(
+        corpus
+            .merged()
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "wasm_sensitive_host_imports")
+    );
+}
+
+#[tokio::test]
+async fn mcp_binary_and_model_errors_and_safetensors_and_pickle_evasion() {
+    let engine = offline_engine();
+
+    for (kind, content) in [
+        ("binary_base64", "!!!not-base64!!!"),
+        ("model_base64", ""),
+        ("binary_base64", &"A".repeat(700 * 1024 + 4)),
+    ] {
+        let res = call_tool(
+            &engine,
+            "oss_scrutinize_artifact",
+            json!({"kind": kind, "source": "bad", "content": content}),
+        )
+        .await;
+        assert_eq!(res["isError"], true, "{kind}: {res}");
+    }
+
+    let header = br#"{"a":{"dtype":"F32","shape":[4],"data_offsets":[0,16]},"b":{"dtype":"F32","shape":[4],"data_offsets":[8,24]},"c":{"dtype":"F32","shape":[4],"data_offsets":[0,9999]}}"#;
+    let mut st = Vec::new();
+    st.extend_from_slice(&(header.len() as u64).to_le_bytes());
+    st.extend_from_slice(header);
+    st.extend_from_slice(&[0u8; 24]);
+    st.extend_from_slice(&[0x80, 0x04]);
+    st.extend_from_slice(&[0x42u8; 100]);
+    let st_res = call_tool(
+        &engine,
+        "oss_scrutinize_artifact",
+        json!({"kind": "model_base64", "source": "bad.safetensors", "content": b64_encode(&st)}),
+    )
+    .await;
+    assert_eq!(st_res["isError"], false, "{st_res}");
+    let rules: Vec<&str> = st_res["structuredContent"]["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["rule_id"].as_str())
+        .collect();
+    assert!(rules.contains(&"safetensors_out_of_bounds"), "{rules:?}");
+    assert!(rules.contains(&"safetensors_tensor_overlap"), "{rules:?}");
+    assert!(rules.contains(&"safetensors_trailing_payload"), "{rules:?}");
+
+    // Pickle STACK_GLOBAL with empty/evicted stack stays Critical (fail-closed).
+    let dynamic_pkl = [0x80, 0x04, 0x93, b'.'];
+    let pkl_rep = mekiki::forensics::scrutinize_model_bytes("dyn.pkl", &dynamic_pkl).unwrap();
+    assert!(
+        pkl_rep
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "pickle_code_execution_risk"
+                && f.severity == mekiki::forensics::ForensicSeverity::Critical),
+        "{:?}",
+        pkl_rep.findings
+    );
+
+    // Multi-member oversized ZIP must debit shared budget and stop early.
+    use std::io::Write as _;
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut cursor);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        let chunk = vec![b'A'; 8 * 1024 * 1024 + 64];
+        for i in 0..8 {
+            zw.start_file(format!("m{i}.pkl"), opts).unwrap();
+            zw.write_all(&chunk).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+    let bomb_rep =
+        mekiki::forensics::scrutinize_model_bytes("bomb.pt", &cursor.into_inner()).unwrap();
+    let budget_hits = bomb_rep
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "model_zip_budget_exceeded")
+        .count();
+    assert!(
+        (1..=4).contains(&budget_hits),
+        "expected shared budget cap, got {budget_hits}"
+    );
+}

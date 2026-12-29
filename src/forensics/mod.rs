@@ -1,8 +1,10 @@
+pub mod binary;
 mod closure;
 pub mod code_llm;
 pub mod corpus;
 pub mod figures;
 pub mod jats;
+pub mod ml_artifact;
 pub mod pdf;
 pub mod reagents;
 pub mod spreadsheet;
@@ -51,6 +53,8 @@ impl ScrutinyProfile {
             Self::Paper => finding.rule_id != "secret_exposure",
             Self::SupplyChain => {
                 finding.category == "prompt_injection"
+                    || finding.category == "binary"
+                    || finding.category == "model"
                     || matches!(
                         finding.rule_id.as_str(),
                         "secret_exposure"
@@ -537,6 +541,22 @@ pub fn scrutinize_xlsx_bytes(source: &str, bytes: &[u8]) -> Result<ArtifactScrut
 /// Audit a PDF at the byte and content-stream level without executing or writing.
 pub fn scrutinize_pdf_bytes(source: &str, bytes: &[u8]) -> Result<ArtifactScrutinyReport, String> {
     pdf::scrutinize_pdf_bytes(source, bytes)
+}
+
+/// Audit a native binary (ELF, PE, Mach-O) or WebAssembly module offline.
+pub fn scrutinize_binary_bytes(
+    source: &str,
+    bytes: &[u8],
+) -> Result<ArtifactScrutinyReport, String> {
+    binary::scrutinize_binary_bytes(source, bytes)
+}
+
+/// Audit a local ML model artifact (Pickle, PyTorch ZIP, Safetensors, GGUF) offline.
+pub fn scrutinize_model_bytes(
+    source: &str,
+    bytes: &[u8],
+) -> Result<ArtifactScrutinyReport, String> {
+    ml_artifact::scrutinize_model_bytes(source, bytes)
 }
 
 /// Audit source code for RNG-to-output synthesis without data ingestion.
